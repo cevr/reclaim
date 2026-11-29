@@ -1,0 +1,329 @@
+import json
+import rpc
+import scope
+import sync
+import github.com/cevr/reclaim/reclaim
+
+// Request is one call of reclaim.Reclaimer: a variant per operation, whose fields
+// are the operation's parameters. It is the request every transport carries.
+type Request = SurveyRequest{Ask reclaim.SurveyAsk} | ApplyRequest{Ask reclaim.ApplyAsk}
+
+// Op is an operation of reclaim.Reclaimer: what a policy matches on.
+type Op = SurveyOp{} | ApplyOp{}
+
+// Reply is the value of an operation: a variant per operation.
+type Reply = SurveyReply{Value reclaim.Report} | ApplyReply{Value reclaim.Applied}
+
+// Failure is a failure of an operation: a variant per failure type of
+// any row, named like the type (its JSON tag).
+type Failure = PlanFailed{E reclaim.PlanFailed} | NoPlan{E reclaim.NoPlan} | StalePlan{E reclaim.StalePlan} | BadPlan{E reclaim.BadPlan} | NeedsConsent{E reclaim.NeedsConsent} | Unknown{E reclaim.Unknown} | NotRemovable{E reclaim.NotRemovable} | Refused{E reclaim.Refused}
+
+// Outcome is what one call ends in: its operation's value or one of
+// its failures.
+type Outcome = Done{Reply Reply} | Rejected{Failure Failure}
+
+// OpOf is the operation r calls.
+func OpOf(r Request) Op {
+	match r {
+	case SurveyRequest:
+		SurveyOp
+	case ApplyRequest:
+		ApplyOp
+	}
+}
+
+// Name is op's name on every transport: the operation's, in kebab case.
+func Name(op Op) string {
+	match op {
+	case SurveyOp:
+		"survey"
+	case ApplyOp:
+		"apply"
+	}
+}
+
+// Doc is what op does: its doc comment, or its signature.
+func Doc(op Op) string {
+	match op {
+	case SurveyOp:
+		"Survey lists what this host can free (caches, trash, scratch, temp files) and the processes that hold the most memory, and saves the list as a plan: pass its plan id to apply. It changes nothing."
+	case ApplyOp:
+		"Apply removes the items of a saved plan: with yes the rules the config approves unattended, with force every regenerable rule, or the plan items whose ids items names (with yes); dryRun says what it would do and removes nothing. An item that changed since the survey is skipped as stale; a never-touch path is never removed."
+	}
+}
+
+// Schema is the JSON schema of op's arguments: an object whose keys are
+// its parameters' JSON keys, or the fields of its one record parameter.
+func Schema(op Op) json.Value {
+	match op {
+	case SurveyOp:
+		json.Literal("{\"type\":\"object\",\"properties\":{\"processes\":{\"type\":\"integer\"}},\"required\":[\"processes\"]}")
+	case ApplyOp:
+		json.Literal("{\"type\":\"object\",\"properties\":{\"plan\":{\"type\":\"string\"},\"yes\":{\"type\":\"boolean\"},\"force\":{\"type\":\"boolean\"},\"dryRun\":{\"type\":\"boolean\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"plan\",\"yes\",\"force\",\"dryRun\",\"items\"]}")
+	}
+}
+
+// Call answers r on the bound reclaim.Reclaimer: the operation's value as its
+// Reply, or its typed failure as its Failure. It fails nothing.
+func Call(r Request) Outcome needs reclaim.Reclaimer {
+	match r {
+	case SurveyRequest as x:
+		let v = reclaim.Reclaimer.Survey(x.Ask) catch {
+		case reclaim.PlanFailed as e:
+			return Rejected{Failure: PlanFailed{E: e}}
+		}
+		Done{Reply: SurveyReply{Value: v}}
+	case ApplyRequest as x:
+		let v = reclaim.Reclaimer.Apply(x.Ask) catch {
+		case reclaim.NoPlan as e:
+			return Rejected{Failure: NoPlan{E: e}}
+		case reclaim.StalePlan as e:
+			return Rejected{Failure: StalePlan{E: e}}
+		case reclaim.BadPlan as e:
+			return Rejected{Failure: BadPlan{E: e}}
+		case reclaim.NeedsConsent as e:
+			return Rejected{Failure: NeedsConsent{E: e}}
+		case reclaim.Unknown as e:
+			return Rejected{Failure: Unknown{E: e}}
+		case reclaim.NotRemovable as e:
+			return Rejected{Failure: NotRemovable{E: e}}
+		case reclaim.Refused as e:
+			return Rejected{Failure: Refused{E: e}}
+		}
+		Done{Reply: ApplyReply{Value: v}}
+	}
+}
+
+// Client provides reclaim.Reclaimer by invoking typed per-operation handlers directly:
+// a direct call returns its exact value or declared failure row with no Outcome boxing.
+type Client { opSurvey func(reclaim.SurveyAsk) reclaim.Report fails reclaim.PlanFailed, opApply func(reclaim.ApplyAsk) reclaim.Applied fails reclaim.NoPlan | reclaim.StalePlan | reclaim.BadPlan | reclaim.NeedsConsent | reclaim.Unknown | reclaim.NotRemovable | reclaim.Refused } implements reclaim.Reclaimer
+
+// NewClient is the reclaim.Reclaimer that invokes inner directly per operation.
+func NewClient(inner reclaim.Reclaimer) Client {
+	Client{
+		opSurvey: func(ask reclaim.SurveyAsk) reclaim.Report fails reclaim.PlanFailed { try inner.Survey(ask) },
+		opApply:  func(ask reclaim.ApplyAsk) reclaim.Applied fails reclaim.NoPlan | reclaim.StalePlan | reclaim.BadPlan | reclaim.NeedsConsent | reclaim.Unknown | reclaim.NotRemovable | reclaim.Refused { try inner.Apply(ask) },
+	}
+}
+
+// ClientInForce is the reclaim.Reclaimer that invokes the provider currently in force.
+func ClientInForce() Client needs reclaim.Reclaimer {
+	let held = scope.InForce[reclaim.Reclaimer]()
+	Client{
+		opSurvey: func(ask reclaim.SurveyAsk) reclaim.Report fails reclaim.PlanFailed { with held { try reclaim.Reclaimer.Survey(ask) } },
+		opApply:  func(ask reclaim.ApplyAsk) reclaim.Applied fails reclaim.NoPlan | reclaim.StalePlan | reclaim.BadPlan | reclaim.NeedsConsent | reclaim.Unknown | reclaim.NotRemovable | reclaim.Refused { with held { try reclaim.Reclaimer.Apply(ask) } },
+	}
+}
+
+// Survey invokes reclaim.Reclaimer's Survey directly.
+func Survey(client Client, ask reclaim.SurveyAsk) reclaim.Report fails reclaim.PlanFailed {
+	try client.opSurvey(ask)
+}
+
+// Apply invokes reclaim.Reclaimer's Apply directly.
+func Apply(client Client, ask reclaim.ApplyAsk) reclaim.Applied fails reclaim.NoPlan | reclaim.StalePlan | reclaim.BadPlan | reclaim.NeedsConsent | reclaim.Unknown | reclaim.NotRemovable | reclaim.Refused {
+	try client.opApply(ask)
+}
+
+// CheckedClient carries erased reclaim.Reclaimer requests over send and validates each
+// Outcome against the requested operation, failing rpc.Transport on a
+// sibling reply or a failure outside the operation's row.
+type CheckedClient { send func(r Request) Outcome fails rpc.Transport }
+
+// NewCheckedClient is the CheckedClient that send answers.
+func NewCheckedClient(send own func(r Request) Outcome fails rpc.Transport) CheckedClient { CheckedClient{send: send} }
+
+// SurveyChecked sends reclaim.Reclaimer's Survey over send and validates its Outcome.
+func SurveyChecked(client CheckedClient, ask reclaim.SurveyAsk) reclaim.Report fails reclaim.PlanFailed | rpc.Transport {
+	match try client.send(SurveyRequest{Ask: ask}) {
+	case Done as done:
+		match done.Reply {
+		case SurveyReply as reply:
+			reply.Value
+		case _:
+			return rpc.Transport{Reason: "reclaimapi: Survey was answered with the value of another operation"}
+		}
+	case Rejected as rejected:
+		match rejected.Failure {
+		case PlanFailed as failure:
+			return failure.E
+		case _:
+			return rpc.Transport{Reason: "reclaimapi: Survey was answered with a failure outside its row"}
+		}
+	}
+}
+
+// ApplyChecked sends reclaim.Reclaimer's Apply over send and validates its Outcome.
+func ApplyChecked(client CheckedClient, ask reclaim.ApplyAsk) reclaim.Applied fails reclaim.NoPlan | reclaim.StalePlan | reclaim.BadPlan | reclaim.NeedsConsent | reclaim.Unknown | reclaim.NotRemovable | reclaim.Refused | rpc.Transport {
+	match try client.send(ApplyRequest{Ask: ask}) {
+	case Done as done:
+		match done.Reply {
+		case ApplyReply as reply:
+			reply.Value
+		case _:
+			return rpc.Transport{Reason: "reclaimapi: Apply was answered with the value of another operation"}
+		}
+	case Rejected as rejected:
+		match rejected.Failure {
+		case NoPlan as failure:
+			return failure.E
+		case StalePlan as failure:
+			return failure.E
+		case BadPlan as failure:
+			return failure.E
+		case NeedsConsent as failure:
+			return failure.E
+		case Unknown as failure:
+			return failure.E
+		case NotRemovable as failure:
+			return failure.E
+		case Refused as failure:
+			return failure.E
+		case _:
+			return rpc.Transport{Reason: "reclaimapi: Apply was answered with a failure outside its row"}
+		}
+	}
+}
+
+// Values holds a value of each operation's value type, so a law can
+// answer any operation.
+type Values { Survey reclaim.Report, Apply reclaim.Applied }
+
+func inRow(op Op, f Failure) bool {
+	match op {
+	case SurveyOp:
+		match f {
+		case PlanFailed:
+			true
+		case _:
+			false
+		}
+	case ApplyOp:
+		match f {
+		case NoPlan, StalePlan, BadPlan, NeedsConsent, Unknown, NotRemovable, Refused:
+			true
+		case _:
+			false
+		}
+	}
+}
+
+// Given is what a law gives a call: a value of each operation's value
+// type, a failure, and whether the call fails with it.
+type Given { Values Values, Failure Failure, Failing bool }
+
+// OutcomeOf is the Outcome g gives r: its failure when g fails and the
+// failure is in the row of r's operation, else the operation's value
+// from g. It is always an Outcome r's operation can have.
+func OutcomeOf(r Request, g Given) Outcome {
+	if g.Failing && inRow(OpOf(r), g.Failure) {
+		return Rejected{Failure: g.Failure}
+	}
+	match r {
+	case SurveyRequest:
+		Done{Reply: SurveyReply{Value: g.Values.Survey}}
+	case ApplyRequest:
+		Done{Reply: ApplyReply{Value: g.Values.Apply}}
+	}
+}
+
+func scripted(g Given, sent sync.Ref[[]Request]) Client {
+	Client{
+		opSurvey: func(ask reclaim.SurveyAsk) reclaim.Report fails reclaim.PlanFailed {
+			sent.Update(func(rs []Request) []Request { rs.Append(SurveyRequest{Ask: ask}) })
+			if g.Failing {
+				match g.Failure {
+				case PlanFailed as err:
+					return err.E
+				case _:
+				}
+			}
+			g.Values.Survey
+		},
+		opApply: func(ask reclaim.ApplyAsk) reclaim.Applied fails reclaim.NoPlan | reclaim.StalePlan | reclaim.BadPlan | reclaim.NeedsConsent | reclaim.Unknown | reclaim.NotRemovable | reclaim.Refused {
+			sent.Update(func(rs []Request) []Request { rs.Append(ApplyRequest{Ask: ask}) })
+			if g.Failing {
+				match g.Failure {
+				case NoPlan as err:
+					return err.E
+				case StalePlan as err:
+					return err.E
+				case BadPlan as err:
+					return err.E
+				case NeedsConsent as err:
+					return err.E
+				case Unknown as err:
+					return err.E
+				case NotRemovable as err:
+					return err.E
+				case Refused as err:
+					return err.E
+				case _:
+				}
+			}
+			g.Values.Apply
+		},
+	}
+}
+
+func callChecked(client CheckedClient, r Request) Outcome fails rpc.Transport {
+	match r {
+	case SurveyRequest as x:
+		let v = SurveyChecked(client, x.Ask) catch {
+		case reclaim.PlanFailed as e:
+			return Rejected{Failure: PlanFailed{E: e}}
+		case rpc.Transport as t:
+			return t
+		}
+		Done{Reply: SurveyReply{Value: v}}
+	case ApplyRequest as x:
+		let v = ApplyChecked(client, x.Ask) catch {
+		case reclaim.NoPlan as e:
+			return Rejected{Failure: NoPlan{E: e}}
+		case reclaim.StalePlan as e:
+			return Rejected{Failure: StalePlan{E: e}}
+		case reclaim.BadPlan as e:
+			return Rejected{Failure: BadPlan{E: e}}
+		case reclaim.NeedsConsent as e:
+			return Rejected{Failure: NeedsConsent{E: e}}
+		case reclaim.Unknown as e:
+			return Rejected{Failure: Unknown{E: e}}
+		case reclaim.NotRemovable as e:
+			return Rejected{Failure: NotRemovable{E: e}}
+		case reclaim.Refused as e:
+			return Rejected{Failure: Refused{E: e}}
+		case rpc.Transport as t:
+			return t
+		}
+		Done{Reply: ApplyReply{Value: v}}
+	}
+}
+
+// CallIsTheOperation: Call(r) calls r's operation once, with r's
+// arguments, and answers its value or failure as r's own Outcome.
+law CallIsTheOperation(r Request, g Given) {
+	let want = OutcomeOf(r, g)
+	let sent = sync.NewRef[[]Request]([]Request{})
+	let got = with context { reclaim.Reclaimer: scripted(g, sent) } { Call(r) }
+	got == want && sent.Get() == []Request{r}
+}
+
+// ClientIsCall: a direct Client and a CheckedClient over Call both
+// answer each call as the provider Call is bound to does.
+law ClientIsCall(r Request, g Given) {
+	let want = OutcomeOf(r, g)
+	let sent = sync.NewRef[[]Request]([]Request{})
+	let inner = scripted(g, sent)
+	let outer = NewClient(inner)
+	let got = with context { reclaim.Reclaimer: outer } { Call(r) }
+	let sentChecked = sync.NewRef[[]Request]([]Request{})
+	let innerChecked = scripted(g, sentChecked)
+	let checked = NewCheckedClient(func(q Request) Outcome fails rpc.Transport {
+		with context { reclaim.Reclaimer: innerChecked } { Call(q) }
+	})
+	let gotChecked = callChecked(checked, r) catch {
+	case rpc.Transport:
+		return false
+	}
+	got == want && sent.Get() == []Request{r} && gotChecked == want && sentChecked.Get() == []Request{r}
+}

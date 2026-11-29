@@ -1,25 +1,32 @@
-// Package dry is the dry run: a reclaim.Remover that names what each
-// approved candidate's way would do and changes nothing. A binary binds
-// it unless the owner asks for removal (L6).
+// Package dry is the dry run: a reclaim.Remover and reclaim.Stopper that
+// names what each approved candidate's way would do and changes nothing
+// (L6). A binary binds it for --dry-run.
 
 import fs
 import github.com/cevr/reclaim/memory
 import github.com/cevr/reclaim/reclaim
+import option
 import os/host
 
-// Remover is the dry-run remover. It holds nothing and reaches nothing:
-// its Remove has an empty row, so it cannot write.
-type Remover {} implements reclaim.Remover
+// Remover is the dry run. It holds nothing and reaches nothing: its
+// methods have empty rows, so they cannot write or signal.
+type Remover {} implements reclaim.Remover, reclaim.Stopper, reclaim.Gauge
 
-// NewRemover is the dry-run remover.
+// NewRemover is the dry run.
 func NewRemover() Remover { Remover }
 
 // Remove is what c's way would do, as a dry run reports it.
 func Remove(_ Remover, c reclaim.Candidate) reclaim.Outcome { reclaim.WouldRemove{Action: reclaim.ActionOf(c)} }
 
+// Stop is what stopping c would do, as a dry run reports it.
+func Stop(_ Remover, c reclaim.Candidate) reclaim.Outcome { reclaim.WouldRemove{Action: reclaim.ActionOf(c)} }
+
+// FreeBytes reads nothing: a dry run measures no volume.
+func FreeBytes(_ Remover, _ string) option.Option[int] { option.None }
+
 // DryChangesNothing (L6): applying every removable candidate of a sample
-// survey with the dry remover leaves the disk as it was, and every result
-// is a WouldRemove.
+// survey with the dry run leaves the disk as it was, and every result is
+// a WouldRemove.
 law DryChangesNothing(n int, text string) {
 	let h = memory.NewHome(n, text) catch {
 	case memory.Broken:
@@ -27,7 +34,7 @@ law DryChangesNothing(n int, text string) {
 	}
 	let plan = reclaim.SamplePlan(reclaim.SampleConfig())
 	let before = memory.Snapshot(h.Disk)
-	let s = with context { fs.Scans: h.Disk, fs.Owns: h.Disk, host.System: h.Table, host.Volumes: h.Table } {
+	let s = with context { fs.Pages: h.Disk, fs.Owns: h.Disk, host.System: h.Table, host.Volumes: h.Table } {
 		reclaim.Survey(plan)
 	}
 	let mut ids = []string{}
@@ -40,8 +47,8 @@ law DryChangesNothing(n int, text string) {
 	case reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
 		return false
 	}
-	let receipt = with context { reclaim.Remover: NewRemover() } {
-		reclaim.Apply(a, plan.Guard)
+	let receipt = with context { reclaim.Remover: NewRemover(), reclaim.Stopper: NewRemover(), reclaim.Gauge: NewRemover() } {
+		reclaim.Apply(a, plan.Guard, false)
 	}
 	let mut dry = receipt.Results.Len() == ids.Len() && ids.Len() > 0
 	for r in receipt.Results {

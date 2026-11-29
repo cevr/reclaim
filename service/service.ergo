@@ -1,0 +1,63 @@
+// Package service is the reclaim.Reclaimer of one host: the survey and
+// the apply of package reclaim over the providers a binary hands it. A
+// dry run is always applied by package dry, whatever remover it holds.
+
+import fs
+import github.com/cevr/reclaim/dry
+import github.com/cevr/reclaim/reclaim
+import os/host
+import time
+
+// Service is a host's Reclaimer.
+type Service {
+	setup   reclaim.Setup,
+	pages   fs.Pages,
+	owns    fs.Owns,
+	system  host.System,
+	volumes host.Volumes,
+	plans   reclaim.Plans,
+	remover reclaim.Remover,
+	stopper reclaim.Stopper,
+	gauge   reclaim.Gauge,
+	clock   time.Clock,
+} implements reclaim.Reclaimer
+
+// Providers is what a Service reads and acts through.
+type Providers {
+	Pages   fs.Pages,
+	Owns    fs.Owns,
+	System  host.System,
+	Volumes host.Volumes,
+	Plans   reclaim.Plans,
+	Remover reclaim.Remover,
+	Stopper reclaim.Stopper,
+	Gauge   reclaim.Gauge,
+	Clock   time.Clock,
+}
+
+// New is the Service of setup over p.
+func New(setup reclaim.Setup, p Providers) Service {
+	Service{setup: setup, pages: p.Pages, owns: p.Owns, system: p.System, volumes: p.Volumes, plans: p.Plans, remover: p.Remover, stopper: p.Stopper, gauge: p.Gauge, clock: p.Clock}
+}
+
+// Survey surveys the host and saves the plan.
+func Survey(s Service, ask reclaim.SurveyAsk) reclaim.Report fails reclaim.PlanFailed {
+	with context { fs.Pages: s.pages, fs.Owns: s.owns, host.System: s.system, host.Volumes: s.volumes, reclaim.Plans: s.plans } {
+		try reclaim.SurveyPlan(s.setup, ask, int(s.clock.Now().UnixSeconds()))
+	}
+}
+
+// Apply applies a saved plan: by the dry run for DryRun, else by the
+// service's remover and stopper.
+func Apply(s Service, ask reclaim.ApplyAsk) reclaim.Applied fails reclaim.NoPlan | reclaim.StalePlan | reclaim.BadPlan | reclaim.NeedsConsent | reclaim.Unknown | reclaim.NotRemovable | reclaim.Refused {
+	let now = int(s.clock.Now().UnixSeconds())
+	if ask.DryRun {
+		let d = dry.NewRemover()
+		return with context { reclaim.Plans: s.plans, reclaim.Remover: d, reclaim.Stopper: d, reclaim.Gauge: d } {
+			try reclaim.ApplyPlan(s.setup, ask, now)
+		}
+	}
+	with context { reclaim.Plans: s.plans, reclaim.Remover: s.remover, reclaim.Stopper: s.stopper, reclaim.Gauge: s.gauge } {
+		try reclaim.ApplyPlan(s.setup, ask, now)
+	}
+}

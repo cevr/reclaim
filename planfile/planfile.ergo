@@ -1,0 +1,80 @@
+// Package planfile keeps survey plans as JSON files in one folder (the
+// binary's is `$XDG_STATE_HOME/reclaim/plans`), over any file system
+// provider: the host's, or a memory's in the laws.
+
+import codec
+import fs
+import fstest
+import github.com/cevr/reclaim/reclaim
+import json
+import option
+
+// Store is the plans folder dir of a file system.
+type Store { files fs.Files, writes fs.Writes, dir string } implements reclaim.Plans
+
+// NewStore is the store of the folder dir.
+func NewStore(files fs.Files, writes fs.Writes, dir string) Store { Store{files: files, writes: writes, dir: dir} }
+
+func savedCodec() json.Codec[reclaim.Saved] { json.Codec[reclaim.Saved]{MaxBytes: 0, MaxDepth: 0} }
+
+// Save writes saved to its plan's file.
+func Save(s Store, saved reclaim.Saved) fails reclaim.PlanFailed {
+	let name = match reclaim.PlanFile(saved.Report.Plan) {
+	case option.Some[string] as n:
+		n.Value
+	case option.None:
+		return reclaim.PlanFailed{Why: "plan id \(saved.Report.Plan) is not a survey's"}
+	}
+	s.writes.MkdirAll(s.dir) catch {
+	case fs.Denied, fs.Failed:
+		return reclaim.PlanFailed{Why: "cannot make \(s.dir)"}
+	}
+	s.writes.WriteFile(s.dir+"/"+name, json.Encode(savedCodec(), saved)) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return reclaim.PlanFailed{Why: "cannot write \(s.dir)/\(name)"}
+	}
+}
+
+// Load reads the plan plan's file; a missing or unreadable one, or an id
+// no survey makes, is NoPlan.
+func Load(s Store, plan string) reclaim.Saved fails reclaim.NoPlan {
+	let name = match reclaim.PlanFile(plan) {
+	case option.Some[string] as n:
+		n.Value
+	case option.None:
+		return reclaim.NoPlan{Plan: plan}
+	}
+	let text = s.files.ReadFile(s.dir + "/" + name) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return reclaim.NoPlan{Plan: plan}
+	}
+	json.Decode(savedCodec(), text) catch {
+	case json.Malformed, codec.WireMissingField, codec.WireWrongKind:
+		return reclaim.NoPlan{Plan: plan}
+	}
+}
+
+// SavedPlansLoad: a plan saved on a memory loads as it was saved; an id
+// no survey saved, and text that is no plan id, is NoPlan.
+law SavedPlansLoad(made int, why string) {
+	let m = fstest.NewMemory()
+	let s = NewStore(m, m, "/state/plans")
+	let saved = reclaim.Saved{Report: reclaim.Report{Plan: "p" + reclaim.Digest([]string{why}), Items: []reclaim.Item{}, Refused: []string{why}, Problems: []string{}}, Config: why, MadeUnix: made}
+	s.Save(saved) catch {
+	case reclaim.PlanFailed:
+		return false
+	}
+	let back = s.Load(saved.Report.Plan) catch {
+	case reclaim.NoPlan:
+		return false
+	}
+	back == saved && missing(s, "p0") && missing(s, "../etc/passwd")
+}
+
+func missing(s Store, plan string) bool {
+	let _ = s.Load(plan) catch {
+	case reclaim.NoPlan:
+		return true
+	}
+	false
+}

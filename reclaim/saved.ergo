@@ -1,0 +1,207 @@
+import fs
+import github.com/cevr/reclaim/memory
+import strconv
+import strings
+
+// Item is one candidate as an agent reads it (JSON, MCP) and as a plan
+// file keeps it: every field Restore needs to give the candidate back,
+// with the state the survey saw.
+type Item {
+	ID         string,
+	Rule       string,
+	Kind       string,
+	Path       string,
+	Tier       string,
+	How        string,
+	Argv       []string,
+	Action     string,
+	Removable  bool,
+	Why        string,
+	Allocated  int,
+	Own        int,
+	Method     string,
+	Files      int,
+	Dev        int,
+	Ino        int,
+	ModUnix    int,
+	Pid        int,
+	StartTicks int,
+	Comm       string,
+	RSS        int,
+	CPUTicks   int,
+}
+
+// Report is a survey as an agent reads it: the plan id to pass to apply,
+// the items, what the guard refused and what could not be read.
+type Report { Plan string, Items []Item, Refused []string, Problems []string }
+
+// Saved is a plan file: the report, the digest of the config it was made
+// under and when it was made (Unix seconds).
+type Saved { Report Report, Config string, MadeUnix int }
+
+// BadPlan is the failure of a plan file that does not restore: a field
+// Restore cannot read, or an id that is not its items' digest.
+type BadPlan { Plan string, Why string }
+
+// ItemOf is c as an Item.
+func ItemOf(c Candidate) Item {
+	let base = Item{ID: c.ID, Rule: c.Rule, Kind: "", Path: "", Tier: TierName(c.Tier), How: "", Argv: []string{}, Action: ActionOf(c), Removable: Removable(c), Why: c.Why, Allocated: 0, Own: 0, Method: "", Files: 0, Dev: 0, Ino: 0, ModUnix: 0, Pid: 0, StartTicks: 0, Comm: "", RSS: 0, CPUTicks: 0}
+	let how = match c.How {
+	case ByCommand as b:
+		Item{..base, How: "command", Argv: b.Argv}
+	case ByPath:
+		Item{..base, How: "path"}
+	case Held as h:
+		Item{..base, How: "held", Action: h.Reason}
+	}
+	match c.Target {
+	case Tree as t:
+		Item{..how, Kind: "tree", Path: t.Path.text, Allocated: t.Size.Allocated, Own: t.Size.Own, Method: MethodName(t.Size.Method), Files: t.Size.Files, Dev: int(fs.Dev(t.Identity.ID)), Ino: int(fs.Ino(t.Identity.ID)), ModUnix: int(t.Identity.ModUnix)}
+	case Proc as p:
+		Item{..how, Kind: "process", Path: p.Cmdline, Pid: p.Pid, StartTicks: int(p.StartTicks), Comm: p.Comm, RSS: int(p.RSSBytes), CPUTicks: int(p.CPUTicks)}
+	}
+}
+
+// MethodName is m's name as items print it.
+func MethodName(m Method) string {
+	match m {
+	case Exclusive:
+		"exclusive"
+	case Blocks:
+		"blocks"
+	}
+}
+
+// ReportOf is s as a Report.
+func ReportOf(s Surveyed) Report {
+	let mut items = []Item{}
+	for c in s.Candidates {
+		items = items.Append(ItemOf(c))
+	}
+	let mut refused = []string{}
+	for r in s.Refused {
+		refused = refused.Append("\(r.Path): \(r.Why)")
+	}
+	Report{Plan: PlanID(s), Items: items, Refused: refused, Problems: s.Problems}
+}
+
+// Restore is the survey a plan file holds: its candidates as the survey
+// saw them. A remover re-reads each one before it acts, so an item that
+// changed since is Stale, never removed.
+func Restore(saved Saved) Surveyed fails BadPlan {
+	let id = saved.Report.Plan
+	let mut out = Surveyed{made: true, Candidates: []Candidate{}, Refused: []Refusal{}, Problems: []string{}}
+	for it in saved.Report.Items {
+		out.Candidates = out.Candidates.Append(try candidateOf(id, it))
+	}
+	if PlanID(out) != id {
+		return BadPlan{Plan: id, Why: "its items are not the plan's (edited since the survey)"}
+	}
+	out
+}
+
+func candidateOf(id string, it Item) Candidate fails BadPlan {
+	let tier = match it.Tier {
+	case "regenerable":
+		Regenerable
+	case "costly":
+		Costly
+	case "user-data":
+		UserData
+	case _:
+		return BadPlan{Plan: id, Why: "item \(it.ID): tier \(it.Tier)"}
+	}
+	let how = match it.How {
+	case "command":
+		ByCommand{Argv: it.Argv}
+	case "path":
+		ByPath
+	case "held":
+		Held{Reason: it.Action}
+	case _:
+		return BadPlan{Plan: id, Why: "item \(it.ID): how \(it.How)"}
+	}
+	let target = match it.Kind {
+	case "tree":
+		let p = NewPath(it.Path) catch {
+		case BadPath as b:
+			return BadPlan{Plan: id, Why: "item \(it.ID): \(b.Reason)"}
+		}
+		let method = if it.Method == "exclusive" { Exclusive } else { Blocks }
+		Tree{Path: p, Size: Size{Allocated: it.Allocated, Own: it.Own, Method: method, Files: it.Files}, Identity: Identity{ID: fs.NewFileID(uint64(it.Dev), uint64(it.Ino)), ModUnix: int64(it.ModUnix)}}
+	case "process":
+		Proc{Pid: it.Pid, StartTicks: int64(it.StartTicks), Comm: it.Comm, Cmdline: it.Path, RSSBytes: int64(it.RSS), CPUTicks: int64(it.CPUTicks)}
+	case _:
+		return BadPlan{Plan: id, Why: "item \(it.ID): kind \(it.Kind)"}
+	}
+	Candidate{ID: it.ID, Rule: it.Rule, Target: target, Tier: tier, How: how, Why: it.Why}
+}
+
+// Digest is a short digest of parts, as plan ids and config digests are
+// written.
+func Digest(parts []string) string {
+	let mut h uint64 = 14695981039346656037
+	for p in parts {
+		h = fnv(h, p)
+	}
+	strings.FromBytes(strconv.AppendUint([]byte{}, h, 16))
+}
+
+// planLife is how long a plan stays good, in seconds: a day.
+let planLife = 86400
+
+// Fresh is the survey saved holds, if it is plan, made under the config
+// whose digest is config, and less than a day before now: else the plan
+// is stale and the agent surveys again.
+func Fresh(saved Saved, plan string, config string, now int) Surveyed fails StalePlan | BadPlan {
+	if saved.Report.Plan != plan {
+		return BadPlan{Plan: plan, Why: "the file holds plan \(saved.Report.Plan)"}
+	}
+	if saved.Config != config {
+		return StalePlan{Plan: plan, Why: "the config changed since the survey"}
+	}
+	if now-saved.MadeUnix >= planLife || now < saved.MadeUnix {
+		return StalePlan{Plan: plan, Why: "made \(now - saved.MadeUnix)s ago; a plan stays good a day"}
+	}
+	try Restore(saved)
+}
+
+// SavedRoundTrips: a sample survey's report restores to a survey of the
+// same plan id and the same report; a plan of another config or older
+// than a day is stale, and an edited item is a bad plan.
+law SavedRoundTrips(n int, text string, age int) {
+	let h = memory.NewHome(n, text) catch {
+	case memory.Broken:
+		return false
+	}
+	let s = surveyOf(h)
+	let saved = Saved{Report: ReportOf(s), Config: "c1", MadeUnix: 1000}
+	let back = Restore(saved) catch {
+	case BadPlan:
+		return false
+	}
+	let young = (if age < 0 { -(age % planLife) } else { age % planLife })
+	let fresh = Fresh(saved, saved.Report.Plan, "c1", 1000+young) catch {
+	case StalePlan, BadPlan:
+		return false
+	}
+	let roundTrip = ReportOf(back).Items == saved.Report.Items && ReportOf(back).Plan == saved.Report.Plan && ReportOf(fresh).Items == saved.Report.Items
+	let mut items = []Item{}.Concat(saved.Report.Items)
+	if items.Len() == 0 {
+		return false
+	}
+	items[0] = Item{..items[0], Own: items[0].Own + 1}
+	let edited = Saved{..saved, Report: Report{..saved.Report, Items: items}}
+	roundTrip && freshFails(saved, "c2", 1000) == 1 && freshFails(saved, "c1", 1000+planLife+young) == 1 && freshFails(edited, "c1", 1000) == 2
+}
+
+// freshFails is which failure Fresh gives: 0 none, 1 StalePlan, 2 BadPlan.
+func freshFails(saved Saved, config string, now int) int {
+	let _ = Fresh(saved, saved.Report.Plan, config, now) catch {
+	case StalePlan:
+		return 1
+	case BadPlan:
+		return 2
+	}
+	0
+}

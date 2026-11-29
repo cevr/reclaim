@@ -87,9 +87,17 @@ func dirOf(path string) string {
 	if last == 0 { "/" } else { path[0:last] }
 }
 
+// TableAt is the sample process table with every process started shift
+// ticks later: after a reboot, each pid names another process.
+func TableAt(shift int64) host.Static fails host.Malformed {
+	try tableOf(shift)
+}
+
 // staticTable is a mount table of one btrfs volume at / and three
 // processes: init, an agent and a worker.
-func staticTable() host.Static fails host.Malformed {
+func staticTable() host.Static fails host.Malformed { try tableOf(int64(0)) }
+
+func tableOf(shift int64) host.Static fails host.Malformed {
 	let base = try host.NewStatic(
 		host.Status{
 			Cores:   4,
@@ -98,9 +106,9 @@ func staticTable() host.Static fails host.Malformed {
 			Volumes: []host.Volume{},
 		},
 		[]host.Process{
-			proc(1, "systemd", int64(8388608)),
-			proc(40, "reclaim", int64(4194304)),
-			proc(77, "node", int64(536870912)),
+			proc(1, "systemd", int64(8388608), shift),
+			proc(40, "reclaim", int64(4194304), shift),
+			proc(77, "node", int64(536870912), shift),
 		},
 	)
 	try host.WithMounts(base, []host.Mount{
@@ -122,7 +130,7 @@ func staticTable() host.Static fails host.Malformed {
 	})
 }
 
-func proc(pid int, comm string, rss int64) host.Process {
+func proc(pid int, comm string, rss int64, shift int64) host.Process {
 	host.Process{
 		PID:        pid,
 		PPID:       if pid == 1 { 0 } else { 1 },
@@ -131,7 +139,7 @@ func proc(pid int, comm string, rss int64) host.Process {
 		Cmdline:    []string{comm},
 		UserTicks:  int64(10),
 		SysTicks:   int64(5),
-		StartTicks: int64(pid * 100),
+		StartTicks: int64(pid*100) + shift,
 		RSSBytes:   rss,
 		VSizeBytes: rss * int64(2),
 		Threads:    1,

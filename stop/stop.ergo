@@ -1,0 +1,125 @@
+// Package stop is the reclaim.Stopper that stops an approved process by
+// sending it SIGTERM with the host's kill command, after reading the
+// process table again: a process that is gone, or whose pid now names a
+// process started at another time, is Stale and nothing is sent.
+
+import exec
+import fs
+import github.com/cevr/reclaim/memory
+import github.com/cevr/reclaim/reclaim
+import option
+import os/host
+import slices
+import strconv
+
+// Signal stops processes of table through runner.
+type Signal { table host.System, runner exec.Runner } implements reclaim.Stopper
+
+// NewSignal is the stopper over table and runner.
+func NewSignal(table host.System, runner exec.Runner) Signal { Signal{table: table, runner: runner} }
+
+// Stop sends SIGTERM to c's process if the table still holds it as the
+// survey saw it (same pid, same start time).
+func Stop(s Signal, c reclaim.Candidate) reclaim.Outcome {
+	let p = match c.Target {
+	case reclaim.Proc as p:
+		p
+	case reclaim.Tree:
+		return reclaim.Skipped{Why: "this stopper removes no tree"}
+	}
+	match c.How {
+	case reclaim.ByPath:
+	case reclaim.ByCommand, reclaim.Held:
+		return reclaim.Skipped{Why: "not a process the plan stops"}
+	}
+	let live = s.table.Processes() catch {
+	case host.Unavailable, host.Malformed:
+		return reclaim.Broke{Reason: "cannot read the process table"}
+	}
+	let same = slices.IndexFunc(live, func(q host.Process) bool { q.PID == p.Pid && q.StartTicks == p.StartTicks }) >= 0
+	if !same {
+		return reclaim.Stale{Why: "pid \(p.Pid) exited, or names another process, since the survey"}
+	}
+	let r = s.runner.Run(Kill(p.Pid)) catch {
+	case exec.NotFound, exec.Denied, exec.Failed:
+		return reclaim.Broke{Reason: "cannot run kill"}
+	}
+	if r.Status != 0 { reclaim.Broke{Reason: "kill -TERM \(p.Pid) exited \(r.Status)"} } else { reclaim.Removed }
+}
+
+// Kill is the command that sends SIGTERM to pid.
+func Kill(pid int) exec.Command { exec.New("kill", []string{"-TERM", strconv.Itoa(pid)}) }
+
+// noRemove is the remover of the law, which removes no tree.
+type noRemove {} implements reclaim.Remover
+
+func Remove(_ noRemove, _ reclaim.Candidate) reclaim.Outcome { reclaim.Skipped{Why: "no remover"} }
+
+// noGauge is the gauge of the law.
+type noGauge {} implements reclaim.Gauge
+
+func FreeBytes(_ noGauge, _ string) option.Option[int] { option.None }
+
+// StopsOnlyTheApprovedProcess (owner: stop a process only after its own
+// approval): under a config that lets processes be stopped, no consent
+// flag takes a process (Force takes trees only); approving the worker by
+// its id sends SIGTERM to its pid and to nothing else (the runner knows
+// only that command); after a reboot, where its pid names a process
+// started at another time, it is Stale and nothing runs; init and the
+// tool itself are held and fail approval; without that config line no
+// process is approved.
+law StopsOnlyTheApprovedProcess(n int, text string) {
+	let h = memory.NewHome(n, text) catch {
+	case memory.Broken:
+		return false
+	}
+	let c = reclaim.Config{..reclaim.SampleConfig(), Stop: true}
+	let plan = reclaim.SamplePlan(c)
+	let s = with context { fs.Pages: h.Disk, fs.Owns: h.Disk, host.System: h.Table, host.Volumes: h.Table } {
+		reclaim.Survey(plan)
+	}
+	let worker = "proc:77:7700"
+	let noneByFlag = !slices.Contains(reclaim.Chosen(s, reclaim.Force, plan.Guard, plan.Policy), worker)
+	let a = reclaim.Approve(s, []string{worker}, plan.Guard, plan.Policy) catch {
+	case reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
+		return false
+	}
+	let script = exec.Script{Results: Map[string, exec.Result]{exec.Key(Kill(77)): exec.Result{Status: 0, Stdout: "", Stderr: ""}}}
+	let sent = outcomeOf(a, plan, NewSignal(h.Table, script))
+	let rebooted = memory.TableAt(int64(1)) catch {
+	case host.Malformed:
+		return false
+	}
+	let stale = outcomeOf(a, plan, NewSignal(rebooted, script))
+	let held = approvalFails(s, "proc:1:100", plan) && approvalFails(s, "proc:40:4000", plan)
+	let listOnly = reclaim.SamplePlan(reclaim.SampleConfig())
+	let notByDefault = approvalFails(s, worker, listOnly)
+	let ok = match sent {
+	case reclaim.Removed:
+		true
+	case reclaim.WouldRemove, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke:
+		false
+	}
+	let wasStale = match stale {
+	case reclaim.Stale:
+		true
+	case reclaim.Removed, reclaim.WouldRemove, reclaim.Blocked, reclaim.Skipped, reclaim.Broke:
+		false
+	}
+	noneByFlag && ok && wasStale && held && notByDefault
+}
+
+func outcomeOf(a reclaim.Approved, plan reclaim.Plan, s Signal) reclaim.Outcome {
+	let r = with context { reclaim.Remover: noRemove, reclaim.Stopper: s, reclaim.Gauge: noGauge } {
+		reclaim.Apply(a, plan.Guard, false)
+	}
+	if r.Results.Len() != 1 { reclaim.Broke{Reason: "one result expected"} } else { r.Results[0].Outcome }
+}
+
+func approvalFails(s reclaim.Surveyed, id string, plan reclaim.Plan) bool {
+	let _ = reclaim.Approve(s, []string{id}, plan.Guard, plan.Policy) catch {
+	case reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
+		return true
+	}
+	false
+}

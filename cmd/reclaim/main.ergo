@@ -1,34 +1,44 @@
-// reclaim lists what on this host can be freed: storage (caches, trash,
-// scratch) and the processes that hold the most memory, and says how
-// each would be reclaimed. It is agent-first: it never asks a question,
-// and every answer is a plan an agent can act on.
+// reclaim lists what on this host can be freed (caches, trash, scratch,
+// temp files, and the processes that hold the most memory) and frees it.
+// It is agent-first: it never asks a question. A survey saves a plan and
+// prints its id; apply takes that id and a consent flag, and a call that
+// would remove without one fails at once naming the flag.
 //
 //	reclaim survey [--json] [--processes N]
-//	    list the candidates and print the plan id
-//	reclaim apply --plan ID --dry-run [--ids ID,ID...] [--json]
-//	    survey again, check the plan id, and say what removing the listed
-//	    (or named) candidates would do; nothing is removed
+//	reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json]
+//	reclaim mcp
+//	    serve survey and apply as MCP tools on standard input and output
 //
 // This binary is the only place that picks providers: the host's file
-// system and process table, and the dry remover. A removing remover is
-// not bound in this version: apply without --dry-run is refused.
+// system, process table, kill and sync commands and clock, and the plans
+// folder `$XDG_STATE_HOME/reclaim/plans`. The host's own additions come
+// from `$XDG_CONFIG_HOME/reclaim/config` (see README).
 
+import exec
 import fs
-import github.com/cevr/reclaim/dry
+import github.com/cevr/reclaim/disk
+import github.com/cevr/reclaim/planfile
 import github.com/cevr/reclaim/reclaim
+import github.com/cevr/reclaim/reclaim/reclaimmcp
+import github.com/cevr/reclaim/service
+import github.com/cevr/reclaim/statfs
+import github.com/cevr/reclaim/stop
 import io
 import json
+import mcp
+import mcp/stdio
 import option
 import os
 import os/host
 import strconv
 import strings
+import time
 
 // Usage is the text of a usage failure.
-let Usage = "usage: reclaim survey [--json] [--processes N] | reclaim apply --plan ID --dry-run [--ids ID,ID...] [--json]"
+let Usage = "usage: reclaim survey [--json] [--processes N] | reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json] | reclaim mcp"
 
 // Command is what the arguments ask for.
-type Command = SurveyCmd{JSON bool, Processes int} | ApplyCmd{Plan string, IDs []string, DryRun bool, JSON bool}
+type Command = SurveyCmd{JSON bool, Ask reclaim.SurveyAsk} | ApplyCmd{JSON bool, Ask reclaim.ApplyAsk} | McpCmd{}
 
 // Parse is the command of args (without the program name).
 func Parse(args []string) Command fails os.Exit {
@@ -37,23 +47,25 @@ func Parse(args []string) Command fails os.Exit {
 	}
 	let mut asJSON = false
 	let mut processes = 15
-	let mut plan = ""
-	let mut ids = []string{}
-	let mut dryRun = false
+	let mut ask = reclaim.ApplyAsk{Plan: "", Yes: false, Force: false, DryRun: false, Items: []string{}}
 	let mut i = 1
 	for i < args.Len() {
 		let a = args[i]
 		if a == "--json" {
 			asJSON = true
 		} else if a == "--dry-run" {
-			dryRun = true
-		} else if (a == "--processes" || a == "--plan" || a == "--ids") && i+1 < args.Len() {
+			ask.DryRun = true
+		} else if a == "--yes" || a == "-y" {
+			ask.Yes = true
+		} else if a == "--force" {
+			ask.Force = true
+		} else if (a == "--processes" || a == "--plan" || a == "--items") && i+1 < args.Len() {
 			let v = args[i+1]
 			i = i + 1
 			if a == "--plan" {
-				plan = v
-			} else if a == "--ids" {
-				ids = strings.Split(v, ",")
+				ask.Plan = v
+			} else if a == "--items" {
+				ask.Items = strings.Split(v, ",")
 			} else {
 				processes = strconv.Atoi(v) catch {
 				case strconv.Malformed, strconv.OutOfRange:
@@ -67,78 +79,24 @@ func Parse(args []string) Command fails os.Exit {
 	}
 	match args[0] {
 	case "survey":
-		SurveyCmd{JSON: asJSON, Processes: processes}
+		SurveyCmd{JSON: asJSON, Ask: reclaim.SurveyAsk{Processes: processes}}
 	case "apply":
-		if plan == "" {
+		if ask.Plan == "" {
 			return os.Exit{Code: 2, Message: "reclaim: apply needs --plan ID (the id a survey printed)\n\(Usage)"}
 		}
-		ApplyCmd{Plan: plan, IDs: ids, DryRun: dryRun, JSON: asJSON}
+		ApplyCmd{JSON: asJSON, Ask: ask}
+	case "mcp":
+		McpCmd
 	case _:
 		os.Exit{Code: 2, Message: Usage}
 	}
 }
 
-// Line is one candidate as JSON and the table print it.
-type Line {
-	ID        string,
-	Rule      string,
-	Kind      string,
-	Path      string,
-	Pid       int,
-	Tier      string,
-	Own       int,
-	Allocated int,
-	Method    string,
-	Files     int,
-	RSS       int,
-	Action    string,
-	Removable bool,
-	Why       string,
-}
-
-// Report is a survey as JSON: its plan id, its lines, what the guard
-// refused and what could not be read.
-type Report { Plan string, Lines []Line, Refused []string, Problems []string }
-
-// Done is one result of a dry apply as JSON.
-type Done { ID string, Outcome string, Detail string }
-
-// Receipt is a dry apply as JSON.
-type Receipt { Plan string, DryRun bool, Results []Done }
-
-func lineOf(c reclaim.Candidate) Line {
-	let base = Line{ID: c.ID, Rule: c.Rule, Kind: "", Path: "", Pid: 0, Tier: reclaim.TierName(c.Tier), Own: 0, Allocated: 0, Method: "", Files: 0, RSS: 0, Action: reclaim.ActionOf(c), Removable: reclaim.Removable(c), Why: c.Why}
-	match c.Target {
-	case reclaim.Tree as t:
-		Line{..base, Kind: "tree", Path: reclaim.Text(t.Path), Own: t.Size.Own, Allocated: t.Size.Allocated, Method: methodName(t.Size.Method), Files: t.Size.Files}
-	case reclaim.Proc as p:
-		Line{..base, Kind: "process", Path: p.Cmdline, Pid: p.Pid, RSS: int(p.RSSBytes)}
-	}
-}
-
-func methodName(m reclaim.Method) string {
-	match m {
-	case reclaim.Exclusive:
-		"exclusive"
-	case reclaim.Blocks:
-		"blocks"
-	}
-}
-
-func reportOf(s reclaim.Surveyed) Report {
-	let mut lines = []Line{}
-	for c in s.Candidates {
-		lines = lines.Append(lineOf(c))
-	}
-	let mut refused = []string{}
-	for r in s.Refused {
-		refused = refused.Append("\(r.Path): \(r.Why)")
-	}
-	Report{Plan: reclaim.PlanID(s), Lines: lines, Refused: refused, Problems: s.Problems}
-}
-
 // human is n bytes in the largest unit that keeps it at least 1.
 func human(n int) string {
+	if n < 0 {
+		return "-" + human(-n)
+	}
 	if n >= 1<<30 {
 		return "\(n / (1 << 20) / 1024).\(n / (1 << 20) % 1024 * 10 / 1024) GiB"
 	}
@@ -151,19 +109,19 @@ func human(n int) string {
 	"\(n) B"
 }
 
-func printTable(r Report) needs io.Stdout {
+func printReport(r reclaim.Report) needs io.Stdout {
 	let mut total = 0
-	for l in r.Lines {
-		if l.Kind == "tree" {
-			total = total + l.Own
+	for it in r.Items {
+		if it.Kind == "tree" {
+			total = total + it.Own
 		}
 	}
-	io.Stdout.Println("plan \(r.Plan): \(r.Lines.Len()) candidates, \(human(total)) of storage")
-	for l in r.Lines {
-		if l.Kind == "tree" {
-			io.Stdout.Println("  \(human(l.Own))\t\(l.Tier)\t\(l.Method)\t\(l.ID)\t\(l.Action)")
+	io.Stdout.Println("plan \(r.Plan): \(r.Items.Len()) candidates, \(human(total)) of storage")
+	for it in r.Items {
+		if it.Kind == "tree" {
+			io.Stdout.Println("  \(human(it.Own))\t\(it.Tier)\t\(it.Method)\t\(it.ID)\t\(it.Action)")
 		} else {
-			io.Stdout.Println("  \(human(l.RSS)) rss\t\(l.Tier)\tpid \(l.Pid)\t\(l.Path)\t\(l.Action)")
+			io.Stdout.Println("  \(human(it.RSS)) rss\t\(it.Tier)\tpid \(it.Pid)\t\(it.Path)\t\(it.Action)")
 		}
 	}
 	for x in r.Refused {
@@ -174,20 +132,60 @@ func printTable(r Report) needs io.Stdout {
 	}
 }
 
-func outcomeOf(o reclaim.Outcome) (string, string) {
-	match o {
-	case reclaim.Removed:
-		("removed", "")
-	case reclaim.WouldRemove as w:
-		("would", w.Action)
-	case reclaim.Stale as s:
-		("stale", s.Why)
-	case reclaim.Blocked as b:
-		("blocked", b.Refusal.Why)
-	case reclaim.Skipped as s:
-		("skipped", s.Why)
-	case reclaim.Broke as b:
-		("failed", b.Reason)
+func printApplied(a reclaim.Applied) needs io.Stdout {
+	let kind = if a.DryRun { "dry run" } else { "applied" }
+	io.Stdout.Println("plan \(a.Plan), \(kind): \(a.Results.Len()) items, expected \(human(a.Expected)), the volume gained \(human(a.Freed))")
+	for d in a.Results {
+		let freed = if d.Measured { "\tfreed \(human(d.Freed))" } else { "" }
+		io.Stdout.Println("  \(d.Outcome)\t\(d.ID)\t\(d.Detail)\(freed)")
+	}
+	for r in a.ByRule {
+		io.Stdout.Println("  rule \(r.Rule): \(r.Removed) removed, expected \(human(r.Expected)), freed \(human(r.Freed))")
+	}
+}
+
+// setupOf is this host's setup: its home, temp folder, config and keep
+// files, and the folder of its plans.
+func setupOf() (reclaim.Setup, string) fails os.Exit needs os.Ambient | fs.Files {
+	let h = os.NewHost()
+	let homeText = h.HomeDir() catch {
+	case os.NoDir:
+		return os.Exit{Code: 1, Message: "reclaim: no home folder"}
+	}
+	let home = reclaim.NewPath(homeText) catch {
+	case reclaim.BadPath as b:
+		return os.Exit{Code: 1, Message: "reclaim: home \(b.Text): \(b.Reason)"}
+	}
+	let tmpText = strings.TrimSuffix(envOr(h, "TMPDIR", "/tmp"), "/")
+	let tmp = reclaim.NewPath(if tmpText == "" { "/tmp" } else { tmpText }) catch {
+	case reclaim.BadPath as b:
+		return os.Exit{Code: 1, Message: "reclaim: TMPDIR \(b.Text): \(b.Reason)"}
+	}
+	let configDir = h.ConfigDir() catch {
+	case os.NoDir:
+		reclaim.Text(home) + "/.config"
+	}
+	let dir = configDir + "/reclaim"
+	let text = fs.Files.ReadFile(dir + "/config") catch {
+	case fs.NotFound:
+		""
+	case fs.Denied, fs.Failed:
+		return os.Exit{Code: 1, Message: "reclaim: cannot read \(dir)/config"}
+	}
+	let setup = reclaim.NewSetup(home, tmp, text, keptPaths(dir+"/keep.d"), h.Pid()) catch {
+	case reclaim.BadConfig as b:
+		return os.Exit{Code: 2, Message: "reclaim: \(dir)/config:\(b.Line): \(b.Reason): \(b.Text)"}
+	}
+	let state = envOr(h, "XDG_STATE_HOME", reclaim.Text(home)+"/.local/state")
+	(setup, state + "/reclaim/plans")
+}
+
+func envOr(h os.Host, key string, otherwise string) string {
+	match h.Getenv(key) {
+	case option.Some[string] as v:
+		if v.Value == "" { otherwise } else { v.Value }
+	case option.None:
+		otherwise
 	}
 }
 
@@ -215,100 +213,77 @@ func keptPaths(dir string) []reclaim.Path needs fs.Files {
 	out
 }
 
-func planOf(cmdProcesses int) reclaim.Plan fails os.Exit needs os.Ambient | fs.Files {
-	let h = os.NewHost()
-	let homeText = h.HomeDir() catch {
-	case os.NoDir:
-		return os.Exit{Code: 1, Message: "reclaim: no home folder"}
+// failed is the exit of a failed apply: 2 for a call to fix (consent, an
+// item), 3 for a plan to make again (unknown, stale, edited).
+func failed(asJSON bool, code os.Code, tag string, message string) os.Exit needs io.Stdout {
+	if asJSON {
+		io.Stdout.Println("{\"error\":\(json.Encode(json.Codec[string]{MaxBytes: 0, MaxDepth: 0}, tag)),\"message\":\(json.Encode(json.Codec[string]{MaxBytes: 0, MaxDepth: 0}, message))}")
 	}
-	let home = reclaim.NewPath(homeText) catch {
-	case reclaim.BadPath as b:
-		return os.Exit{Code: 1, Message: "reclaim: home \(b.Text): \(b.Reason)"}
-	}
-	let tmpText = match h.Getenv("TMPDIR") {
-	case option.Some[string] as t:
-		strings.TrimSuffix(t.Value, "/")
-	case option.None:
-		"/tmp"
-	}
-	let tmp = reclaim.NewPath(if tmpText == "" { "/tmp" } else { tmpText }) catch {
-	case reclaim.BadPath as b:
-		return os.Exit{Code: 1, Message: "reclaim: TMPDIR \(b.Text): \(b.Reason)"}
-	}
-	let configDir = h.ConfigDir() catch {
-	case os.NoDir:
-		reclaim.Text(home) + "/.config"
-	}
-	let dir = configDir + "/reclaim"
-	let text = fs.Files.ReadFile(dir + "/config") catch {
-	case fs.NotFound:
-		""
-	case fs.Denied, fs.Failed:
-		return os.Exit{Code: 1, Message: "reclaim: cannot read \(dir)/config"}
-	}
-	let config = reclaim.ParseConfig(text, home) catch {
-	case reclaim.BadConfig as b:
-		return os.Exit{Code: 2, Message: "reclaim: \(dir)/config:\(b.Line): \(b.Reason): \(b.Text)"}
-	}
-	reclaim.NewPlan(home, tmp, config, keptPaths(dir+"/keep.d"), h.Pid(), cmdProcesses)
+	os.Exit{Code: code, Message: "reclaim: " + message}
 }
 
-func run(command Command) fails os.Exit needs os.Ambient | io.Stdout | fs.Files | fs.Scans | fs.Owns | host.System | host.Volumes | reclaim.Remover {
+func run(command Command, r reclaim.Reclaimer) fails os.Exit needs io.Stdout | os.Ambient {
 	match command {
 	case SurveyCmd as c:
-		let plan = try planOf(c.Processes)
-		let r = reportOf(reclaim.Survey(plan))
+		let report = r.Survey(c.Ask) catch {
+		case reclaim.PlanFailed as p:
+			return failed(c.JSON, 1, "PlanFailed", "cannot save the plan: \(p.Why)")
+		}
 		if c.JSON {
-			io.Stdout.Println(json.Encode(json.Codec[Report]{MaxBytes: 0, MaxDepth: 0}, r))
+			io.Stdout.Println(json.Encode(json.Codec[reclaim.Report]{MaxBytes: 0, MaxDepth: 0}, report))
 		} else {
-			printTable(r)
+			printReport(report)
 		}
 	case ApplyCmd as c:
-		if !c.DryRun {
-			return os.Exit{Code: 2, Message: "reclaim: removal is not built in this version; pass --dry-run to see what apply would do"}
-		}
-		let plan = try planOf(15)
-		let s = reclaim.Survey(plan)
-		let mut ids = c.IDs
-		if ids.Len() == 0 {
-			for cand in s.Candidates {
-				if reclaim.Removable(cand) {
-					ids = ids.Append(cand.ID)
-				}
-			}
-		}
-		let a = reclaim.ApprovePlan(s, c.Plan, ids, plan.Guard, plan.Policy) catch {
-		case reclaim.StalePlan as st:
-			return os.Exit{Code: 3, Message: "reclaim: plan \(st.Plan) is stale: the host now gives plan \(st.Now); survey again"}
+		let applied = r.Apply(c.Ask) catch {
+		case reclaim.NeedsConsent as n:
+			return failed(c.JSON, 2, "NeedsConsent", "\(n.Why) (\(n.Flag))")
+		case reclaim.NoPlan as n:
+			return failed(c.JSON, 3, "NoPlan", "no survey saved plan \(n.Plan); run reclaim survey")
+		case reclaim.StalePlan as s:
+			return failed(c.JSON, 3, "StalePlan", "plan \(s.Plan) is stale: \(s.Why); run reclaim survey")
+		case reclaim.BadPlan as b:
+			return failed(c.JSON, 3, "BadPlan", "plan \(b.Plan): \(b.Why); run reclaim survey")
 		case reclaim.Unknown as u:
-			return os.Exit{Code: 2, Message: "reclaim: \(u.ID) is not in plan \(c.Plan)"}
+			return failed(c.JSON, 2, "Unknown", "\(u.ID) is not in plan \(c.Ask.Plan)")
 		case reclaim.NotRemovable as n:
-			return os.Exit{Code: 2, Message: "reclaim: \(n.ID) is not removable: \(n.Reason)"}
-		case reclaim.Refused as r:
-			return os.Exit{Code: 2, Message: "reclaim: \(r.ID) is never touched: \(r.Refusal.Why)"}
-		}
-		let receipt = reclaim.Apply(a, plan.Guard)
-		let mut done = []Done{}
-		for res in receipt.Results {
-			let kind, detail = outcomeOf(res.Outcome)
-			done = done.Append(Done{ID: res.ID, Outcome: kind, Detail: detail})
+			return failed(c.JSON, 2, "NotRemovable", "\(n.ID) is not removable: \(n.Reason)")
+		case reclaim.Refused as x:
+			return failed(c.JSON, 2, "Refused", "\(x.ID) is never touched: \(x.Refusal.Why)")
 		}
 		if c.JSON {
-			io.Stdout.Println(json.Encode(json.Codec[Receipt]{MaxBytes: 0, MaxDepth: 0}, Receipt{Plan: c.Plan, DryRun: true, Results: done}))
+			io.Stdout.Println(json.Encode(json.Codec[reclaim.Applied]{MaxBytes: 0, MaxDepth: 0}, applied))
 		} else {
-			io.Stdout.Println("plan \(c.Plan), dry run: \(done.Len()) items")
-			for d in done {
-				io.Stdout.Println("  \(d.Outcome)\t\(d.ID)\t\(d.Detail)")
-			}
+			printApplied(applied)
+		}
+	case McpCmd:
+		with context { reclaim.Reclaimer: r } {
+			let _ = mcp.Serve(mcp.Server{Name: "reclaim", Version: "0.2.0", Tools: reclaimmcp.Tools()}, stdio.New())
 		}
 	}
 }
 
 func main() fails os.Exit needs os.Ambient {
 	let command = try Parse(os.NewHost().Args())
-	let disk = fs.NewHost()
+	let files = fs.NewHost()
 	let table = host.NewHost()
-	with context { io.Stdout: io.NewHost(), fs.Files: disk, fs.Scans: disk, fs.Owns: disk, host.System: table, host.Volumes: table, reclaim.Remover: dry.NewRemover() } {
-		try run(command)
+	let runner = exec.NewHost().InheritEnv(exec.PathOf(os.NewHost().Environ()))
+	let (setup, plans) = with context { fs.Files: files } {
+		try setupOf()
+	}
+	let guard = reclaim.PlanOf(setup, 0).Guard
+	let s = service.New(setup, service.Providers{
+		Pages:   files,
+		Owns:    files,
+		System:  table,
+		Volumes: table,
+		Plans:   planfile.NewStore(files, files, plans),
+		Remover: disk.NewRemover(files, files, files, files, guard),
+		Stopper: stop.NewSignal(table, runner),
+		Gauge:   statfs.NewGauge(table, runner),
+		Clock:   time.NewHost(),
+	})
+	with context { io.Stdout: io.NewHost() } {
+		try run(command, s)
 	}
 }

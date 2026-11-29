@@ -1,0 +1,185 @@
+import fs
+import option
+import os/host
+import slices
+import strings
+
+// SurveyAsk is what a survey is asked: how many processes to list (0 for
+// the default, 15).
+type SurveyAsk { Processes int }
+
+// ApplyAsk is what an apply is asked. Plan is the id a survey gave. Yes
+// removes the plan's items of the rules the config approves unattended;
+// Force removes those of every regenerable rule; Items names items one by
+// one instead (any tier, and a process when the config lets processes be
+// stopped), and needs Yes. DryRun says what either would do and changes
+// nothing. The never-touch list beats every flag.
+type ApplyAsk { Plan string, Yes bool, Force bool, DryRun bool, Items []string }
+
+// Done is one item of an apply: its outcome's name (removed, would,
+// stale, blocked, skipped, failed), why, the bytes the survey expected
+// and the bytes its volume gained (when measured).
+type Done { ID string, Rule string, Outcome string, Detail string, Expected int, Freed int, Measured bool }
+
+// RuleFreed is one rule's share of an apply: its items removed, the
+// bytes expected and the bytes the volume gained.
+type RuleFreed { Rule string, Removed int, Expected int, Freed int }
+
+// Applied is an apply's receipt: every item, each rule's share and the
+// totals. Freed is what the volume gained, read around each removal.
+type Applied { Plan string, DryRun bool, Results []Done, ByRule []RuleFreed, Expected int, Freed int }
+
+// NoPlan is the failure of an apply of a plan id no survey on this host
+// saved.
+type NoPlan { Plan string }
+
+// PlanFailed is the failure of a survey whose plan could not be saved.
+type PlanFailed { Why string }
+
+// NeedsConsent is the failure of an apply that removes without saying so:
+// Flag is what to pass. The tool never asks; an agent reads the flag.
+type NeedsConsent { Flag string, Why string }
+
+// Reclaimer is the tool as one contract: the command line and the MCP
+// tools both call it, so an agent sees one behaviour on either.
+type Reclaimer {
+	// Survey lists what this host can free (caches, trash, scratch, temp
+	// files) and the processes that hold the most memory, and saves the
+	// list as a plan: pass its plan id to apply. It changes nothing.
+	Survey(ask SurveyAsk) Report fails PlanFailed,
+	// Apply removes the items of a saved plan: with yes the rules the
+	// config approves unattended, with force every regenerable rule, or
+	// the plan items whose ids items names (with yes); dryRun says what it would do and removes nothing.
+	// An item that changed since the survey is skipped as stale; a
+	// never-touch path is never removed.
+	Apply(ask ApplyAsk) Applied fails NoPlan | StalePlan | BadPlan | NeedsConsent | Unknown | NotRemovable | Refused,
+}
+
+// Plans keeps the plans surveys saved, by id.
+type Plans {
+	Save(saved Saved) fails PlanFailed,
+	Load(plan string) Saved fails NoPlan,
+}
+
+// Setup is one host as the tool sees it: its home, temp folder, config
+// (and the config's digest, which a plan records), the paths sessions
+// keep, and the tool's own pid.
+type Setup { Home Path, Tmp Path, Config Config, ConfigDigest string, Kept []Path, SelfPid int }
+
+// NewSetup is the setup of a host whose config file holds configText.
+func NewSetup(home Path, tmp Path, configText string, kept []Path, selfPid int) Setup fails BadConfig {
+	let c = try ParseConfig(configText, home)
+	let mut parts = []string{configText}
+	for k in kept {
+		parts = parts.Append(k.text)
+	}
+	Setup{Home: home, Tmp: tmp, Config: c, ConfigDigest: Digest(parts), Kept: kept, SelfPid: selfPid}
+}
+
+// PlanOf is the survey plan of setup listing processes processes.
+func PlanOf(setup Setup, processes int) Plan {
+	NewPlan(setup.Home, setup.Tmp, setup.Config, setup.Kept, setup.SelfPid, if processes > 0 { processes } else { 15 })
+}
+
+// SurveyPlan surveys the host and saves the plan, made at now (Unix
+// seconds).
+func SurveyPlan(setup Setup, ask SurveyAsk, now int) Report fails PlanFailed needs fs.Pages | fs.Owns | host.System | host.Volumes | Plans {
+	let r = ReportOf(Survey(PlanOf(setup, ask.Processes)))
+	try Plans.Save(Saved{Report: r, Config: setup.ConfigDigest, MadeUnix: now})
+	r
+}
+
+// ApplyPlan applies the saved plan ask names, with the bound Remover and
+// Stopper (the dry ones for a dry run): it never prompts, and fails typed
+// when the ask removes without consent, names an unknown or stale plan,
+// or names an item that is not the plan's, not removable or never touched.
+func ApplyPlan(setup Setup, ask ApplyAsk, now int) Applied fails NoPlan | StalePlan | BadPlan | NeedsConsent | Unknown | NotRemovable | Refused needs Plans | Remover | Stopper | Gauge {
+	if !ask.DryRun && !ask.Yes && !ask.Force {
+		return NeedsConsent{Flag: "--yes", Why: "apply removes: pass --yes (the rules the config approves unattended), --force (every regenerable rule) or --dry-run"}
+	}
+	if !ask.DryRun && !ask.Yes && ask.Items.Len() > 0 {
+		return NeedsConsent{Flag: "--yes", Why: "items named by id are removed only with --yes"}
+	}
+	let saved = try Plans.Load(ask.Plan)
+	let s = try Fresh(saved, ask.Plan, setup.ConfigDigest, now)
+	let plan = PlanOf(setup, 0)
+	let ids = if ask.Items.Len() > 0 {
+		ask.Items
+	} else if ask.Force {
+		Chosen(s, Force, plan.Guard, plan.Policy)
+	} else if ask.Yes {
+		Chosen(s, Yes, plan.Guard, plan.Policy)
+	} else {
+		Chosen(s, Force, plan.Guard, plan.Policy)
+	}
+	let a = try Approve(s, ids, plan.Guard, plan.Policy)
+	AppliedOf(ask.Plan, ask.DryRun, Apply(a, plan.Guard, !ask.DryRun))
+}
+
+// AppliedOf is receipt as an agent reads it, with each rule's share.
+func AppliedOf(plan string, dryRun bool, receipt Receipt) Applied {
+	let mut done = []Done{}
+	let mut rules = []string{}
+	let mut byRule = Map[string, RuleFreed]{}
+	let mut expected = 0
+	let mut freed = 0
+	for r in receipt.Results {
+		let name, detail = outcomeOf(r.Outcome)
+		done = done.Append(Done{ID: r.ID, Rule: r.Rule, Outcome: name, Detail: detail, Expected: r.Expected, Freed: r.Freed, Measured: r.Measured})
+		if name != "removed" {
+			continue
+		}
+		if !slices.Contains(rules, r.Rule) {
+			rules = rules.Append(r.Rule)
+		}
+		let now = match byRule.Get(r.Rule) {
+		case option.Some[RuleFreed] as got:
+			got.Value
+		case option.None:
+			RuleFreed{Rule: r.Rule, Removed: 0, Expected: 0, Freed: 0}
+		}
+		byRule[r.Rule] = RuleFreed{..now, Removed: now.Removed + 1, Expected: now.Expected + r.Expected, Freed: now.Freed + r.Freed}
+		expected = expected + r.Expected
+		freed = freed + r.Freed
+	}
+	let mut shares = []RuleFreed{}
+	for rule in rules {
+		match byRule.Get(rule) {
+		case option.Some[RuleFreed] as got:
+			shares = shares.Append(got.Value)
+		case option.None:
+		}
+	}
+	Applied{Plan: plan, DryRun: dryRun, Results: done, ByRule: shares, Expected: expected, Freed: freed}
+}
+
+func outcomeOf(o Outcome) (string, string) {
+	match o {
+	case Removed:
+		("removed", "")
+	case WouldRemove as w:
+		("would", w.Action)
+	case Stale as s:
+		("stale", s.Why)
+	case Blocked as b:
+		("blocked", b.Refusal.Why)
+	case Skipped as s:
+		("skipped", s.Why)
+	case Broke as b:
+		("failed", b.Reason)
+	}
+}
+
+// PlanFile is the file name a plan id is kept under, if the id is one a
+// survey makes ("p" and hex digits): any other text names no plan.
+func PlanFile(plan string) option.Option[string] {
+	if plan.Len() < 2 || !strings.HasPrefix(plan, "p") {
+		return option.None
+	}
+	for r in strings.Slice(plan, 1, plan.Len()) {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return option.None
+		}
+	}
+	option.Some[string]{Value: plan + ".json"}
+}

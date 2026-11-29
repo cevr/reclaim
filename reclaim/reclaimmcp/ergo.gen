@@ -1,0 +1,5 @@
+kind mcp
+generator ergo gen mcp
+subject github.com/cevr/reclaim/reclaim.Reclaimer
+contract sha256:ae92cbf6438b9c8641918c2d28076c4731fb0a6e0f3466be52fa8803b67aeecd
+digest sha256:ec0ac0d88a4766f6b67b10d38733fb3a3344bbb8a4f642dec8a383696b59c9eb

@@ -3,7 +3,6 @@ import github.com/cevr/reclaim/memory
 import option
 import os/host
 import slices
-import strconv
 import strings
 
 // Plan is what a survey reads: the catalog, the home, the never-touch
@@ -58,7 +57,7 @@ let protectedProcesses = []string{"systemd", "init", "sshd", "tailscaled", "tmux
 // processes that hold the most memory. Its row has no fs.Writes and no
 // remover: a survey cannot change the disk (L1), and the law
 // SurveyChangesNothing holds it for every provider.
-func Survey(plan Plan) Surveyed needs fs.Scans | fs.Owns | host.System | host.Volumes {
+func Survey(plan Plan) Surveyed needs fs.Pages | fs.Owns | host.System | host.Volumes {
 	let mut out = Surveyed{made: true, Candidates: []Candidate{}, Refused: []Refusal{}, Problems: []string{}}
 	let mut roots = []string{}
 	for r in plan.Rules {
@@ -83,7 +82,7 @@ func Survey(plan Plan) Surveyed needs fs.Scans | fs.Owns | host.System | host.Vo
 		case Whole:
 			surveyTree(plan, r, root, &out)
 		case EachChild:
-			let children = fs.Scans.ReadDirEntries(root.text) catch {
+			let children = fs.Pages.ReadDirEntries(root.text) catch {
 			case fs.NotFound:
 				continue
 			case fs.Denied, fs.Failed:
@@ -118,22 +117,17 @@ func Survey(plan Plan) Surveyed needs fs.Scans | fs.Owns | host.System | host.Vo
 // has another id (owner, 2026-11-28: agent-first, never blocking on a
 // human).
 func PlanID(s Surveyed) string {
-	let mut h uint64 = 14695981039346656037
+	let mut parts = []string{}
 	for c in s.Candidates {
-		h = fnv(h, c.ID)
-		h = fnv(h, stateOf(c))
+		parts = parts.Append(stateOf(ItemOf(c)))
 	}
-	"p" + strings.FromBytes(strconv.AppendUint([]byte{}, h, 16))
+	"p" + Digest(parts)
 }
 
-// stateOf is the observed state of c that PlanID digests.
-func stateOf(c Candidate) string {
-	match c.Target {
-	case Tree as t:
-		"\(fs.Dev(t.Identity.ID)):\(fs.Ino(t.Identity.ID)):\(t.Identity.ModUnix):\(t.Size.Allocated):\(t.Size.Files)"
-	case Proc as p:
-		"\(p.StartTicks):\(p.RSSBytes)"
-	}
+// stateOf is every field of an item: what PlanID digests, so a plan file
+// whose item was edited is not its plan.
+func stateOf(it Item) string {
+	"\(it.ID)|\(it.Rule)|\(it.Kind)|\(it.Path)|\(it.Tier)|\(it.How)|\(strings.Join(it.Argv, " "))|\(it.Action)|\(it.Why)|\(it.Allocated)|\(it.Own)|\(it.Method)|\(it.Files)|\(it.Dev)|\(it.Ino)|\(it.ModUnix)|\(it.Pid)|\(it.StartTicks)|\(it.Comm)|\(it.RSS)|\(it.CPUTicks)"
 }
 
 func fnv(h uint64, s string) uint64 {
@@ -157,14 +151,14 @@ func claimedElsewhere(roots []string, self int, p string) bool {
 
 // surveyTree sizes the tree at p and lists it, or records why it is not
 // listed. A protected path is never sized.
-func surveyTree(plan Plan, r Rule, p Path, out mut Surveyed) needs fs.Scans | fs.Owns | host.Volumes {
+func surveyTree(plan Plan, r Rule, p Path, out mut Surveyed) needs fs.Pages | fs.Owns | host.Volumes {
 	match Protects(plan.Guard, p) {
 	case option.Some[Refusal] as hit:
 		out.Refused = out.Refused.Append(hit.Value)
 		return
 	case option.None:
 	}
-	let root = fs.Scans.ReadEntry(p.text) catch {
+	let root = fs.Pages.ReadEntry(p.text) catch {
 	case fs.NotFound:
 		return
 	case fs.Denied, fs.Failed:
@@ -250,7 +244,7 @@ func processHow(plan Plan, p host.Process) How {
 	case ListOnly:
 		Held{Reason: "processes are listed only (policy)"}
 	case StopApproved:
-		ByCommand{Argv: []string{"kill", "-TERM", strconv.Itoa(p.PID)}}
+		ByPath
 	}
 }
 
@@ -343,6 +337,18 @@ func SampleConfig() Config {
 // /home/u, temp folder /tmp) under config c, as the laws survey it.
 func SamplePlan(c Config) Plan { NewPlan(Path{text: "/home/u"}, Path{text: "/tmp"}, c, []Path{}, 40, 5) }
 
+// SampleSetup is the setup of the sample home (SampleConfig's lines, with
+// extra config text after them), for the laws of the agent's flow.
+func SampleSetup(extra string) Setup {
+	let text = "never ~/.cache/run-state\nscratch /tmp/opencode\n" + extra
+	let home = Path{text: "/home/u"}
+	let c = ParseConfig(text, home) catch {
+	case BadConfig:
+		SampleConfig()
+	}
+	Setup{Home: home, Tmp: Path{text: "/tmp"}, Config: c, ConfigDigest: Digest([]string{text}), Kept: []Path{}, SelfPid: 40}
+}
+
 // samplePlan is SamplePlan of SampleConfig.
 func samplePlan() Plan { SamplePlan(SampleConfig()) }
 
@@ -351,7 +357,7 @@ func surveyOf(h memory.Home) Surveyed { surveyWith(h, samplePlan()) }
 
 // surveyWith is the survey of plan on h.
 func surveyWith(h memory.Home, plan Plan) Surveyed {
-	with context { fs.Scans: h.Disk, fs.Owns: h.Disk, host.System: h.Table, host.Volumes: h.Table } {
+	with context { fs.Pages: h.Disk, fs.Owns: h.Disk, host.System: h.Table, host.Volumes: h.Table } {
 		Survey(plan)
 	}
 }

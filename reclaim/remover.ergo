@@ -1,43 +1,87 @@
+import filepath
 import option
 
-// Outcome is what applying one approved candidate did: removed it, would
-// have (a dry run, with the action it names), found it changed since the
-// survey (Stale, untouched), refused it (the guard), skipped it (a way
-// this remover does not take), or failed with the host's reason.
+// Outcome is what applying one approved candidate did: removed it (a
+// tree) or stopped it (a process), would have (a dry run, with the action
+// it names), found it changed since the survey (Stale, untouched, with
+// why), refused it (the guard), skipped it (a way this remover does not
+// take), or failed with the host's reason.
 type Outcome = Removed{} | WouldRemove{Action string} | Stale{Why string} | Blocked{Refusal Refusal} | Skipped{Why string} | Broke{Reason string}
 
-// Result is one candidate's outcome.
-type Result { ID string, Outcome Outcome }
+// Result is one candidate's outcome: Expected is the bytes the survey
+// said removing it frees (its exclusive bytes, by FS-OWN), Freed the
+// bytes its volume gained across the removal when Measured (L5).
+type Result { ID string, Rule string, Outcome Outcome, Expected int, Freed int, Measured bool }
 
 // Receipt is what Apply did, one Result per approved candidate.
 type Receipt { Results []Result }
 
-// Remover reclaims one candidate. Every provider re-reads the candidate's
-// identity and refuses a changed one (Stale), and leaves every other path
+// Remover reclaims one tree. Every provider re-reads the tree's identity
+// and size and refuses a changed one (Stale), and leaves every other path
 // as it was; the dry provider changes nothing at all.
 type Remover {
 	Remove(c Candidate) Outcome,
 }
 
-// Apply hands each candidate of a to the bound Remover, after the guard
-// has allowed it once more: a never-touch path is Blocked whatever the
-// remover would do (L3).
-func Apply(a Approved, g Guard) Receipt needs Remover {
+// Stopper stops one approved process. Every provider re-reads the process
+// table and refuses a process that is gone or whose pid now names another
+// (Stale); the dry provider stops nothing.
+type Stopper {
+	Stop(c Candidate) Outcome,
+}
+
+// Gauge reads the free bytes of the volume holding a path, after the
+// file system has written out what it freed.
+type Gauge {
+	FreeBytes(path string) option.Option[int],
+}
+
+// Apply hands each tree of a to the bound Remover and each process to the
+// bound Stopper, after the guard has allowed it once more: a never-touch
+// path is Blocked whatever the remover would do (L3). With measure, it
+// reads the Gauge at the tree's folder before and after each removal, so
+// the receipt says what the volume gained, item by item (L5).
+func Apply(a Approved, g Guard, measure bool) Receipt needs Remover | Stopper | Gauge {
 	let mut results = []Result{}
 	for c in a.picks {
-		let refusal = match c.Target {
+		let r = Result{ID: c.ID, Rule: c.Rule, Outcome: Skipped{Why: "not applied"}, Expected: 0, Freed: 0, Measured: false}
+		match c.Target {
 		case Tree as t:
-			Protects(g, t.Path)
+			match Protects(g, t.Path) {
+			case option.Some[Refusal] as hit:
+				results = results.Append(Result{..r, Outcome: Blocked{Refusal: hit.Value}})
+				continue
+			case option.None:
+			}
+			let at = filepath.Dir(t.Path.text)
+			let before = if measure { Gauge.FreeBytes(at) } else { option.None }
+			let outcome = Remover.Remove(c)
+			let after = match outcome {
+			case Removed:
+				if measure { Gauge.FreeBytes(at) } else { option.None }
+			case WouldRemove, Stale, Blocked, Skipped, Broke:
+				option.None
+			}
+			let freed = match before {
+			case option.Some[int] as b:
+				match after {
+				case option.Some[int] as f:
+					option.Some[int]{Value: f.Value - b.Value}
+				case option.None:
+					option.None
+				}
+			case option.None:
+				option.None
+			}
+			results = results.Append(match freed {
+			case option.Some[int] as d:
+				Result{..r, Outcome: outcome, Expected: t.Size.Own, Freed: d.Value, Measured: true}
+			case option.None:
+				Result{..r, Outcome: outcome, Expected: t.Size.Own}
+			})
 		case Proc:
-			option.None
+			results = results.Append(Result{..r, Outcome: Stopper.Stop(c)})
 		}
-		let outcome = match refusal {
-		case option.Some[Refusal] as hit:
-			Blocked{Refusal: hit.Value}
-		case option.None:
-			Remover.Remove(c)
-		}
-		results = results.Append(Result{ID: c.ID, Outcome: outcome})
 	}
 	Receipt{Results: results}
 }

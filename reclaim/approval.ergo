@@ -129,19 +129,10 @@ law ConfiguredNeverBeatsForce(n int, text string) {
 	forced && notYes && yes && refused && !slices.Contains(Chosen(t, Force, closed.Guard, closed.Policy), goBuild) && approvalFails(t, goBuild, closed.Guard, closed.Policy) != 0
 }
 
-// StalePlan is the failure of an approval of a plan id that is not the
-// survey's: what the agent saw has changed since; Now is the new id.
-type StalePlan { Plan string, Now string }
-
-// ApprovePlan is Approve of the survey s, for an agent that names the
-// plan id a survey gave it: the id must be s's own (PlanID).
-func ApprovePlan(s Surveyed, plan string, ids []string, g Guard, policy Policy) Approved fails StalePlan | Unknown | NotRemovable | Refused {
-	let now = PlanID(s)
-	if now != plan {
-		return StalePlan{Plan: plan, Now: now}
-	}
-	try Approve(s, ids, g, policy)
-}
+// StalePlan is the failure of an apply of a plan that is no longer good:
+// made under another config, or more than a day ago. The agent surveys
+// again.
+type StalePlan { Plan string, Why string }
 
 // ApproveNamesOnlySurveyed (L2, the approval half): of a sample survey,
 // a listed removable id is approved as listed; an id the survey did not

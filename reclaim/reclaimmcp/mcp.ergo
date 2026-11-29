@@ -1,0 +1,235 @@
+import api
+import json
+import mcp
+import rpc
+import scope
+import github.com/cevr/reclaim/reclaim
+import github.com/cevr/reclaim/reclaim/reclaimapi
+
+// Request is one call of reclaim.Reclaimer: the hub's Request.
+type Request = reclaimapi.Request
+
+func textOf(v json.Value) string { json.Encode(json.Codec[json.Value]{MaxBytes: 0, MaxDepth: 0}, v) }
+
+// Names are the tools' names, one per operation of reclaim.Reclaimer, in its order.
+let Names = []string{"survey", "apply"}
+
+// Description is what the tool name does: its operation's doc comment,
+// or its signature (the hub's Doc).
+func Description(name string) string {
+	match name {
+	case "survey":
+		reclaimapi.Doc(reclaimapi.SurveyOp)
+	case "apply":
+		reclaimapi.Doc(reclaimapi.ApplyOp)
+	case _:
+		""
+	}
+}
+
+// Input is the JSON schema of the tool name's arguments (the hub's
+// Schema; an object schema with no properties for a name that is no
+// tool's).
+func Input(name string) json.Value {
+	match name {
+	case "survey":
+		reclaimapi.Schema(reclaimapi.SurveyOp)
+	case "apply":
+		reclaimapi.Schema(reclaimapi.ApplyOp)
+	case _:
+		json.Literal("{\"type\":\"object\",\"properties\":{}}")
+	}
+}
+
+// Call is the Request that a call of the tool name with arguments asks
+// for: arguments that are not the tool's fail ToolError, a name that is
+// no tool's UnknownTool.
+func Call(name string, arguments json.Value) Request fails mcp.ToolError | mcp.UnknownTool {
+	let text = match name {
+	case "survey":
+		rpc.Tagged("SurveyRequest", "{\"ask\":"+textOf(arguments)+"}")
+	case "apply":
+		rpc.Tagged("ApplyRequest", "{\"ask\":"+textOf(arguments)+"}")
+	case _:
+		return mcp.UnknownTool{Name: name}
+	}
+	rpc.Decode[Request]("arguments of "+name, text) catch {
+	case rpc.Transport as e:
+		return mcp.ToolError{Message: e.Reason}
+	}
+}
+
+// Arguments is the tool and the arguments that ask for r: Call reads
+// them as r again.
+func Arguments(r Request) (string, json.Value) {
+	match r {
+	case reclaimapi.SurveyRequest as x:
+		("survey", json.Omit(json.Literal(rpc.Encode(x.Ask)), "_tag"))
+	case reclaimapi.ApplyRequest as x:
+		("apply", json.Omit(json.Literal(rpc.Encode(x.Ask)), "_tag"))
+	}
+}
+
+// Show is the outcome o as a tool's answer: its value as JSON (null for
+// none), or its typed failure as a ToolError whose message is the
+// failure's tagged JSON.
+func Show(o reclaimapi.Outcome) json.Value fails mcp.ToolError {
+	match o {
+	case reclaimapi.Done as done:
+		match done.Reply {
+		case reclaimapi.SurveyReply as reply:
+			json.Literal(rpc.Encode(reply.Value))
+		case reclaimapi.ApplyReply as reply:
+			json.Literal(rpc.Encode(reply.Value))
+		}
+	case reclaimapi.Rejected as rejected:
+		match rejected.Failure {
+		case reclaimapi.PlanFailed as failure:
+			return mcp.ToolError{Message: rpc.Tagged("PlanFailed", rpc.Encode(failure.E))}
+		case reclaimapi.NoPlan as failure:
+			return mcp.ToolError{Message: rpc.Tagged("NoPlan", rpc.Encode(failure.E))}
+		case reclaimapi.StalePlan as failure:
+			return mcp.ToolError{Message: rpc.Tagged("StalePlan", rpc.Encode(failure.E))}
+		case reclaimapi.BadPlan as failure:
+			return mcp.ToolError{Message: rpc.Tagged("BadPlan", rpc.Encode(failure.E))}
+		case reclaimapi.NeedsConsent as failure:
+			return mcp.ToolError{Message: rpc.Tagged("NeedsConsent", rpc.Encode(failure.E))}
+		case reclaimapi.Unknown as failure:
+			return mcp.ToolError{Message: rpc.Tagged("Unknown", rpc.Encode(failure.E))}
+		case reclaimapi.NotRemovable as failure:
+			return mcp.ToolError{Message: rpc.Tagged("NotRemovable", rpc.Encode(failure.E))}
+		case reclaimapi.Refused as failure:
+			return mcp.ToolError{Message: rpc.Tagged("Refused", rpc.Encode(failure.E))}
+		}
+	}
+}
+
+// Answer answers r through the hub's Call on the bound reclaim.Reclaimer (Show).
+func Answer(r Request) json.Value fails mcp.ToolError needs reclaim.Reclaimer {
+	try Show(reclaimapi.Call(r))
+}
+
+// ReadAnswer is the outcome of r that a tool's result says: its value's
+// JSON, or, when it is an error, an admitted failure's tagged JSON.
+// Invalid or missing replies fail Transport, outside the operation's own row.
+func ReadAnswer(r Request, result mcp.Called) reclaimapi.Outcome fails rpc.Transport {
+	if result.Content.Len() != 1 {
+		return rpc.Transport{Reason: "a tool answered \(result.Content.Len()) blocks, not one"}
+	}
+	let text = result.Content[0].Text
+	if !result.IsError {
+		match r {
+		case reclaimapi.SurveyRequest:
+			let v = try rpc.Decode[reclaim.Report]("value", text)
+			reclaimapi.Done{Reply: reclaimapi.SurveyReply{Value: v}}
+		case reclaimapi.ApplyRequest:
+			let v = try rpc.Decode[reclaim.Applied]("value", text)
+			reclaimapi.Done{Reply: reclaimapi.ApplyReply{Value: v}}
+		}
+	} else {
+		match r {
+		case reclaimapi.SurveyRequest:
+			match rpc.TagOf(text) {
+			case "PlanFailed":
+				let e = try rpc.Decode[reclaim.PlanFailed]("failure", text)
+				reclaimapi.Rejected{Failure: reclaimapi.PlanFailed{E: e}}
+			case _:
+				return rpc.Transport{Reason: "the tool survey answered an undeclared failure: " + text}
+			}
+		case reclaimapi.ApplyRequest:
+			match rpc.TagOf(text) {
+			case "NoPlan":
+				let e = try rpc.Decode[reclaim.NoPlan]("failure", text)
+				reclaimapi.Rejected{Failure: reclaimapi.NoPlan{E: e}}
+			case "StalePlan":
+				let e = try rpc.Decode[reclaim.StalePlan]("failure", text)
+				reclaimapi.Rejected{Failure: reclaimapi.StalePlan{E: e}}
+			case "BadPlan":
+				let e = try rpc.Decode[reclaim.BadPlan]("failure", text)
+				reclaimapi.Rejected{Failure: reclaimapi.BadPlan{E: e}}
+			case "NeedsConsent":
+				let e = try rpc.Decode[reclaim.NeedsConsent]("failure", text)
+				reclaimapi.Rejected{Failure: reclaimapi.NeedsConsent{E: e}}
+			case "Unknown":
+				let e = try rpc.Decode[reclaim.Unknown]("failure", text)
+				reclaimapi.Rejected{Failure: reclaimapi.Unknown{E: e}}
+			case "NotRemovable":
+				let e = try rpc.Decode[reclaim.NotRemovable]("failure", text)
+				reclaimapi.Rejected{Failure: reclaimapi.NotRemovable{E: e}}
+			case "Refused":
+				let e = try rpc.Decode[reclaim.Refused]("failure", text)
+				reclaimapi.Rejected{Failure: reclaimapi.Refused{E: e}}
+			case _:
+				return rpc.Transport{Reason: "the tool apply answered an undeclared failure: " + text}
+			}
+		}
+	}
+}
+
+func toolOver(name string, answer own func(r Request) reclaimapi.Outcome) mcp.Tool {
+	mcp.Tool{Name: name, Description: Description(name), Input: Input(name), Call: func(arguments json.Value) json.Value fails mcp.ToolError {
+		let r = Call(name, arguments) catch {
+		case mcp.ToolError as e:
+			return e
+		case mcp.UnknownTool as e:
+			return mcp.ToolError{Message: "no tool is named " + e.Name}
+		}
+		try Show(answer(r))
+	}}
+}
+
+func toolsOver(answer own func(r Request) reclaimapi.Outcome) []mcp.Tool {
+	let mut out = []mcp.Tool{}
+	for name in Names {
+		out = out.Append(toolOver(name, answer))
+	}
+	out
+}
+
+// Tools are the tools of the reclaim.Reclaimer in force, one per operation, in its order.
+func Tools() []mcp.Tool needs reclaim.Reclaimer {
+	let held = scope.InForce[reclaim.Reclaimer]()
+	toolsOver(func(r Request) reclaimapi.Outcome {
+		with held { reclaimapi.Call(r) }
+	})
+}
+
+func carry(c Request, answer own func(c Request) reclaimapi.Outcome) reclaimapi.Outcome fails rpc.Transport {
+	let (name, arguments) = Arguments(c)
+	let result = try mcp.CallThrough(mcp.Server{Name: "carry", Version: "1", Tools: toolsOver(answer)}, name, arguments)
+	try ReadAnswer(c, result)
+}
+
+// Wire is the protocol as a transport of the hub's calls.
+type Wire {} implements api.Transport[Request, reclaimapi.Outcome, rpc.Transport]
+
+// Carry is carry.
+func Carry(w Wire, c Request, answer own func(c Request) reclaimapi.Outcome) reclaimapi.Outcome fails rpc.Transport { try carry(c, answer) }
+
+// Agrees: the protocol carries every call and every outcome the call
+// can have unchanged.
+law Agrees(r Request, g reclaimapi.Given) { api.Agrees[Request, reclaimapi.Outcome, rpc.Transport](Wire, r, reclaimapi.OutcomeOf(r, g)) }
+
+// RoundTrips reports whether Call reads what Arguments writes of r as r.
+func RoundTrips(r Request) bool {
+	let (name, arguments) = Arguments(r)
+	let back = Call(name, arguments) catch {
+	case mcp.ToolError, mcp.UnknownTool:
+		return false
+	}
+	back == r
+}
+
+// FitsSchema reports whether the arguments that ask for r fit the
+// schema their tool lists.
+func FitsSchema(r Request) bool {
+	let (name, arguments) = Arguments(r)
+	mcp.Conforms(Input(name), arguments)
+}
+
+// ArgumentsRoundTrip: Call reads what Arguments writes as the same Request.
+law ArgumentsRoundTrip(r Request) { RoundTrips(r) }
+
+// ArgumentsFitTheSchema: the arguments of every Request fit the schema
+// of their tool.
+law ArgumentsFitTheSchema(r Request) { FitsSchema(r) }

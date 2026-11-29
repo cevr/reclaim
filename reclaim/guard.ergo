@@ -86,18 +86,6 @@ func Protects(g Guard, p Path) option.Option[Refusal] {
 	option.None
 }
 
-// ProtectsName is the refusal of a tree at root that holds an entry named
-// name at path inside it, if g protects that name: removing the tree
-// would remove it.
-func ProtectsName(g Guard, root Path, name string, path string) option.Option[Refusal] {
-	for n in g.names {
-		if name == n || (n == ".env" && strings.HasPrefix(name, ".env.")) {
-			return option.Some[Refusal]{Value: Refusal{Path: root.text, Entry: path, Why: "holds \(n) at \(path)"}}
-		}
-	}
-	option.None
-}
-
 // Forbids reports whether g refuses p.
 func Forbids(g Guard, p Path) bool { Protects(g, p) != option.None }
 

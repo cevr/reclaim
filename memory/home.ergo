@@ -7,12 +7,46 @@ import fs
 import fstest
 import option
 import os/host
+import strings
 
 // Home is a sample host: its disk, its static process table and mount
-// table, both of a home at /home/u.
+// table, both of a home at /home/u, and its symbolic links (a link's
+// path to its target; the disk itself holds none).
 type Home {
 	Disk  fstest.Memory,
 	Table host.Static,
+	Links Map[string, string],
+}
+
+// WithLink is h with a link at path to target.
+func WithLink(h Home, path string, target string) Home {
+	let mut links = Map[string, string]{}
+	for k, v in h.Links {
+		links[k] = v
+	}
+	links[path] = target
+	Home{..h, Links: links}
+}
+
+// Resolve is path with h's links in it replaced by their targets (at
+// most 40, as a kernel follows), and NotFound when it is not on the disk.
+func Resolve(h Home, path string) string fails fs.NotFound | fs.Denied | fs.Failed {
+	let mut p = path
+	for _ in 0..40 {
+		let mut moved = false
+		for k, v in h.Links {
+			if p == k || strings.HasPrefix(p, k+"/") {
+				p = v + strings.Slice(p, k.Len(), p.Len())
+				moved = true
+				break
+			}
+		}
+		if !moved {
+			break
+		}
+	}
+	let _ = try h.Disk.ReadEntry(p)
+	p
 }
 
 // Broken is the failure of a sample that could not be built.
@@ -63,8 +97,26 @@ func NewHome(n int, text string) Home fails Broken {
 	Home{
 		Disk:  m,
 		Table: table,
+		Links: Map[string, string]{},
 	}
 }
+
+// MakeGoCache makes root look as Go makes its build cache: its README
+// and the entry folders 00 to ff.
+func MakeGoCache(m fstest.Memory, root string) fails Broken {
+	try write(m, root+"/README", "This directory holds cached build artifacts from the Go build system.\n")
+	let hex = "0123456789abcdef"
+	for i in 0..256 {
+		let dir = root + "/" + strings.Slice(hex, i/16, i/16+1) + strings.Slice(hex, i%16, i%16+1)
+		m.MkdirAll(dir) catch {
+		case fs.Denied, fs.Failed:
+			return Broken{Reason: "mkdir \(dir)"}
+		}
+	}
+}
+
+// Write is write, for the laws that grow a sample home.
+func Write(m fstest.Memory, path string, text string) fails Broken { try write(m, path, text) }
 
 func write(m fstest.Memory, path string, text string) fails Broken {
 	m.MkdirAll(dirOf(path)) catch {

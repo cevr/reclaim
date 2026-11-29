@@ -1,0 +1,14 @@
+// Package links is the reclaim.Links of the host: a path's symbolic
+// links resolved by the host's file system (Go's filepath.EvalSymlinks).
+
+import fs
+import github.com/cevr/reclaim/reclaim
+
+// Host resolves links through the host's file system.
+type Host { files fs.Host } implements reclaim.Links
+
+// NewHost is the host's Links.
+func NewHost(files fs.Host) Host { Host{files: files} }
+
+// Resolve is path with every link in it replaced by its target.
+func Resolve(h Host, path string) string fails fs.NotFound | fs.Denied | fs.Failed { try h.files.Resolve(path) }

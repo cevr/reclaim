@@ -46,7 +46,7 @@ func Approve(s Surveyed, ids []string, g Guard, policy Policy) Approved fails Un
 		match c.How {
 		case Held as h:
 			return NotRemovable{ID: id, Reason: h.Reason}
-		case ByCommand, ByPath:
+		case ByCommand, ByPath, Contents, Trim:
 		}
 		match c.Target {
 		case Tree as t:
@@ -70,7 +70,9 @@ func Approve(s Surveyed, ids []string, g Guard, policy Policy) Approved fails Un
 // Consent is how an agent approves a plan without naming ids: Yes takes
 // the Regenerable rules the policy names for unattended removal, Force
 // takes every Regenerable rule. Neither ever takes a Costly or UserData
-// item or a process: those are approved by id.
+// item or a process, nor a Go cache's trim (the whole cache is the
+// rule's item; a trim is a choice between ages): those are approved by
+// id.
 type Consent = Yes{} | Force{}
 
 // Chosen is the ids of s that consent takes: removable Regenerable trees
@@ -78,6 +80,11 @@ type Consent = Yes{} | Force{}
 func Chosen(s Surveyed, consent Consent, g Guard, policy Policy) []string {
 	let mut ids = []string{}
 	for c in s.Candidates {
+		match c.How {
+		case Trim:
+			continue
+		case ByCommand, ByPath, Contents, Held:
+		}
 		let takes = match c.Tier {
 		case Regenerable:
 			match consent {

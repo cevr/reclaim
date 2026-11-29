@@ -29,11 +29,13 @@ type Item {
 	Comm       string,
 	RSS        int,
 	CPUTicks   int,
+	Cutoff     int,
 }
 
 // Report is a survey as an agent reads it: the plan id to pass to apply,
-// the items, what the guard refused and what could not be read.
-type Report { Plan string, Items []Item, Refused []string, Problems []string }
+// the items, what the guard refused, the cache lines that name no cache,
+// and what could not be read.
+type Report { Plan string, Items []Item, Refused []string, NotCaches []NotACache, Problems []string }
 
 // Saved is a plan file: the report, the digest of the config it was made
 // under and when it was made (Unix seconds).
@@ -45,12 +47,16 @@ type BadPlan { Plan string, Why string }
 
 // ItemOf is c as an Item.
 func ItemOf(c Candidate) Item {
-	let base = Item{ID: c.ID, Rule: c.Rule, Kind: "", Path: "", Tier: TierName(c.Tier), How: "", Argv: []string{}, Action: ActionOf(c), Removable: Removable(c), Why: c.Why, Allocated: 0, Own: 0, Method: "", Files: 0, Dev: 0, Ino: 0, ModUnix: 0, Pid: 0, StartTicks: 0, Comm: "", RSS: 0, CPUTicks: 0}
+	let base = Item{ID: c.ID, Rule: c.Rule, Kind: "", Path: "", Tier: TierName(c.Tier), How: "", Argv: []string{}, Action: ActionOf(c), Removable: Removable(c), Why: c.Why, Allocated: 0, Own: 0, Method: "", Files: 0, Dev: 0, Ino: 0, ModUnix: 0, Pid: 0, StartTicks: 0, Comm: "", RSS: 0, CPUTicks: 0, Cutoff: 0}
 	let how = match c.How {
 	case ByCommand as b:
 		Item{..base, How: "command", Argv: b.Argv}
 	case ByPath:
 		Item{..base, How: "path"}
+	case Contents:
+		Item{..base, How: "contents"}
+	case Trim as t:
+		Item{..base, How: "trim", Cutoff: t.Cutoff}
 	case Held as h:
 		Item{..base, How: "held", Action: h.Reason}
 	}
@@ -82,7 +88,7 @@ func ReportOf(s Surveyed) Report {
 	for r in s.Refused {
 		refused = refused.Append("\(r.Path): \(r.Why)")
 	}
-	Report{Plan: PlanID(s), Items: items, Refused: refused, Problems: s.Problems}
+	Report{Plan: PlanID(s), Items: items, Refused: refused, NotCaches: s.NotCaches, Problems: s.Problems}
 }
 
 // Restore is the survey a plan file holds: its candidates as the survey
@@ -90,7 +96,7 @@ func ReportOf(s Surveyed) Report {
 // changed since is Stale, never removed.
 func Restore(saved Saved) Surveyed fails BadPlan {
 	let id = saved.Report.Plan
-	let mut out = Surveyed{made: true, Candidates: []Candidate{}, Refused: []Refusal{}, Problems: []string{}}
+	let mut out = Surveyed{made: true, Candidates: []Candidate{}, Refused: []Refusal{}, NotCaches: []NotACache{}, Problems: []string{}}
 	for it in saved.Report.Items {
 		out.Candidates = out.Candidates.Append(try candidateOf(id, it))
 	}
@@ -116,6 +122,10 @@ func candidateOf(id string, it Item) Candidate fails BadPlan {
 		ByCommand{Argv: it.Argv}
 	case "path":
 		ByPath
+	case "contents":
+		Contents
+	case "trim":
+		Trim{Cutoff: it.Cutoff}
 	case "held":
 		Held{Reason: it.Action}
 	case _:

@@ -59,7 +59,7 @@ func Load(s Store, plan string) reclaim.Saved fails reclaim.NoPlan {
 law SavedPlansLoad(made int, why string) {
 	let m = fstest.NewMemory()
 	let s = NewStore(m, m, "/state/plans")
-	let saved = reclaim.Saved{Report: reclaim.Report{Plan: "p" + reclaim.Digest([]string{why}), Items: []reclaim.Item{}, Refused: []string{why}, Problems: []string{}}, Config: why, MadeUnix: made}
+	let saved = reclaim.Saved{Report: reclaim.Report{Plan: "p" + reclaim.Digest([]string{why}), Items: []reclaim.Item{}, Refused: []string{why}, NotCaches: []reclaim.NotACache{}, Problems: []string{}}, Config: why, MadeUnix: made}
 	s.Save(saved) catch {
 	case reclaim.PlanFailed:
 		return false

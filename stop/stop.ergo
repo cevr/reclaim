@@ -4,7 +4,6 @@
 // process started at another time, is Stale and nothing is sent.
 
 import exec
-import fs
 import github.com/cevr/reclaim/memory
 import github.com/cevr/reclaim/reclaim
 import option
@@ -29,7 +28,7 @@ func Stop(s Signal, c reclaim.Candidate) reclaim.Outcome {
 	}
 	match c.How {
 	case reclaim.ByPath:
-	case reclaim.ByCommand, reclaim.Held:
+	case reclaim.ByCommand, reclaim.Contents, reclaim.Trim, reclaim.Held:
 		return reclaim.Skipped{Why: "not a process the plan stops"}
 	}
 	let live = s.table.Processes() catch {
@@ -44,7 +43,7 @@ func Stop(s Signal, c reclaim.Candidate) reclaim.Outcome {
 	case exec.NotFound, exec.Denied, exec.Failed:
 		return reclaim.Broke{Reason: "cannot run kill"}
 	}
-	if r.Status != 0 { reclaim.Broke{Reason: "kill -TERM \(p.Pid) exited \(r.Status)"} } else { reclaim.Removed }
+	if r.Status != 0 { reclaim.Broke{Reason: "kill -TERM \(p.Pid) exited \(r.Status)"} } else { reclaim.Removed{Own: 0, Allocated: 0, Files: 0} }
 }
 
 // Kill is the command that sends SIGTERM to pid.
@@ -58,7 +57,7 @@ func Remove(_ noRemove, _ reclaim.Candidate) reclaim.Outcome { reclaim.Skipped{W
 // noGauge is the gauge of the law.
 type noGauge {} implements reclaim.Gauge
 
-func FreeBytes(_ noGauge, _ string) option.Option[int] { option.None }
+func FreeBytes(_ noGauge, _ string) option.Option[reclaim.Free] { option.None }
 
 // StopsOnlyTheApprovedProcess (owner: stop a process only after its own
 // approval): under a config that lets processes be stopped, no consent
@@ -75,9 +74,7 @@ law StopsOnlyTheApprovedProcess(n int, text string) {
 	}
 	let c = reclaim.Config{..reclaim.SampleConfig(), Stop: true}
 	let plan = reclaim.SamplePlan(c)
-	let s = with context { fs.Pages: h.Disk, fs.Owns: h.Disk, host.System: h.Table, host.Volumes: h.Table } {
-		reclaim.Survey(plan)
-	}
+	let s = reclaim.SurveyHome(h, plan)
 	let worker = "proc:77:7700"
 	let noneByFlag = !slices.Contains(reclaim.Chosen(s, reclaim.Force, plan.Guard, plan.Policy), worker)
 	let a = reclaim.Approve(s, []string{worker}, plan.Guard, plan.Policy) catch {

@@ -7,41 +7,67 @@ import strings
 
 // Plan is what a survey reads: the catalog, the home, the never-touch
 // list, the owner's policy, the processes the host holds, the surveying
-// process's own pid (never listed) and how many processes to list.
+// process's own pid (never listed), how many processes to list, the
+// config's cache lines and the survey's time (Unix seconds), from which a
+// Go cache's entries are aged.
 type Plan {
 	Rules        []Rule,
+	Caches       []NamedCache,
 	Home         Path,
 	Guard        Guard,
 	Policy       Policy,
 	Hold         []string,
 	SelfPid      int,
 	ProcessLimit int,
+	Now          int,
 }
 
 // NewPlan is the plan of a host whose home is home and temp folder tmp,
-// with its config c and the paths sessions keep.
-func NewPlan(home Path, tmp Path, c Config, kept []Path, selfPid int, processLimit int) Plan {
+// with its config c and the paths sessions keep, surveyed at now.
+func NewPlan(home Path, tmp Path, c Config, kept []Path, selfPid int, processLimit int, now int) Plan {
 	Plan{
 		Rules:        LinuxCatalog(c.Scratch, tmp),
+		Caches:       c.Caches,
 		Home:         home,
 		Guard:        NewGuard(home, c, kept),
 		Policy:       PolicyOf(c),
 		Hold:         c.Hold,
 		SelfPid:      selfPid,
 		ProcessLimit: processLimit,
+		Now:          now,
 	}
 }
 
+// Links resolves the symbolic links of a path. A rule's root may be a
+// link (a cache moved to a bigger volume): the survey judges the folder
+// it leads to by the guard, and lists that folder or refuses it.
+type Links {
+	// Resolve is path with every link in it replaced by its target, clean
+	// and absolute (Go's filepath.EvalSymlinks); a path that is not there
+	// fails NotFound.
+	Resolve(path string) string fails fs.NotFound | fs.Denied | fs.Failed,
+}
+
+// NotACache is a cache line whose folder does not look like its rule's
+// cache (Shape), or is a link: it is not surveyed, and why says so.
+type NotACache { Rule string, Path string, Why string }
+
 // Surveyed is one survey's result: its candidates, the protected paths it
-// met and did not list, and what it could not read. Its field made is
-// unexported, so only Survey builds one, and Approve takes only a
-// Surveyed: an approval names only what a survey listed.
+// met and did not list, the cache lines it did not take, and what it
+// could not read. Its field made is unexported, so only Survey builds
+// one, and Approve takes only a Surveyed: an approval names only what a
+// survey listed.
 type Surveyed {
 	made       bool,
 	Candidates []Candidate,
 	Refused    []Refusal,
+	NotCaches  []NotACache,
 	Problems   []string,
 }
+
+// rooted is a rule with its root: the folder At it surveys, and the path
+// Via the rule names when that is a link leading to At.
+type rooted { rule Rule, at Path, via option.Option[Path] }
 
 // sharingFileSystems are the file system types whose files can share
 // extents (reflinks, snapshots), where the bytes a removal frees are read
@@ -57,27 +83,75 @@ let protectedProcesses = []string{"systemd", "init", "sshd", "tailscaled", "tmux
 // processes that hold the most memory. Its row has no fs.Writes and no
 // remover: a survey cannot change the disk (L1), and the law
 // SurveyChangesNothing holds it for every provider.
-func Survey(plan Plan) Surveyed needs fs.Pages | fs.Owns | host.System | host.Volumes {
-	let mut out = Surveyed{made: true, Candidates: []Candidate{}, Refused: []Refusal{}, Problems: []string{}}
-	let mut roots = []string{}
+//
+// A rule's root that is a link is resolved first: the folder it leads to
+// is judged by the guard as itself (a never tree, a protected name, a
+// kept path) and then surveyed as that rule's root, or refused with the
+// link and the folder named; a root reached through a link gets the
+// answer the same folder gets reached directly (LinkedRootIsDirect). A
+// cache line's folder is surveyed as its rule's root when it looks like
+// that rule's cache, and is a NotACache otherwise.
+func Survey(plan Plan) Surveyed needs fs.Pages | fs.Owns | host.System | host.Volumes | Links {
+	let mut out = Surveyed{made: true, Candidates: []Candidate{}, Refused: []Refusal{}, NotCaches: []NotACache{}, Problems: []string{}}
+	let mut roots = []rooted{}
 	for r in plan.Rules {
-		let root = RootOf(r, plan.Home) catch {
+		let written = RootOf(r, plan.Home) catch {
 		case BadPath as b:
 			out.Problems = out.Problems.Append("rule \(r.Name): \(b.Text): \(b.Reason)")
 			continue
 		}
-		roots = roots.Append(root.text)
+		match resolveRoot(written, &out) {
+		case option.Some[Path] as at:
+			roots = roots.Append(rooted{rule: r, at: at.Value, via: if at.Value.text == written.text { option.None } else { option.Some[Path]{Value: written} }})
+		case option.None:
+		}
 	}
-	let mut listed = Map[string, bool]{}
-	for i, r in plan.Rules {
-		let root = RootOf(r, plan.Home) catch {
-		case BadPath:
+	for k in plan.Caches {
+		let r = match NamedRule(k.Rule) {
+		case option.Some[Rule] as got:
+			Rule{..got.Value, Root: k.Path.text, Why: "\(got.Value.Why) (a cache line)"}
+		case option.None:
 			continue
 		}
+		match resolveRoot(k.Path, &out) {
+		case option.Some[Path] as at:
+			if at.Value.text != k.Path.text {
+				out.NotCaches = out.NotCaches.Append(NotACache{Rule: k.Rule, Path: k.Path.text, Why: "a link to \(at.Value.text): name the folder itself"})
+				continue
+			}
+			match lacks(r.Shape, k.Path) {
+			case option.Some[string] as why:
+				out.NotCaches = out.NotCaches.Append(NotACache{Rule: k.Rule, Path: k.Path.text, Why: why.Value})
+				continue
+			case option.None:
+			}
+			roots = roots.Append(rooted{rule: r, at: k.Path, via: option.None})
+		case option.None:
+			out.NotCaches = out.NotCaches.Append(NotACache{Rule: k.Rule, Path: k.Path.text, Why: "not there"})
+		}
+	}
+	let mut claims = []string{}
+	for x in roots {
+		claims = claims.Append(x.at.text)
+	}
+	let mut listed = Map[string, bool]{}
+	for i, x in roots {
+		let r = x.rule
+		let root = x.at
 		if listed.Get(root.text) != option.None {
 			continue
 		}
 		listed[root.text] = true
+		match x.via {
+		case option.Some[Path] as link:
+			match linkRefusal(plan.Guard, link.Value, root) {
+			case option.Some[Refusal] as hit:
+				out.Refused = out.Refused.Append(hit.Value)
+				continue
+			case option.None:
+			}
+		case option.None:
+		}
 		match r.Spread {
 		case Whole:
 			surveyTree(plan, r, root, &out)
@@ -94,7 +168,7 @@ func Survey(plan Plan) Surveyed needs fs.Pages | fs.Owns | host.System | host.Vo
 				case BadPath:
 					continue
 				}
-				if claimedElsewhere(roots, i, p.text) || listed.Get(p.text) != option.None {
+				if claimedElsewhere(claims, i, p.text) || listed.Get(p.text) != option.None {
 					continue
 				}
 				listed[p.text] = true
@@ -127,7 +201,7 @@ func PlanID(s Surveyed) string {
 // stateOf is every field of an item: what PlanID digests, so a plan file
 // whose item was edited is not its plan.
 func stateOf(it Item) string {
-	"\(it.ID)|\(it.Rule)|\(it.Kind)|\(it.Path)|\(it.Tier)|\(it.How)|\(strings.Join(it.Argv, " "))|\(it.Action)|\(it.Why)|\(it.Allocated)|\(it.Own)|\(it.Method)|\(it.Files)|\(it.Dev)|\(it.Ino)|\(it.ModUnix)|\(it.Pid)|\(it.StartTicks)|\(it.Comm)|\(it.RSS)|\(it.CPUTicks)"
+	"\(it.ID)|\(it.Rule)|\(it.Kind)|\(it.Path)|\(it.Tier)|\(it.How)|\(strings.Join(it.Argv, " "))|\(it.Action)|\(it.Why)|\(it.Allocated)|\(it.Own)|\(it.Method)|\(it.Files)|\(it.Dev)|\(it.Ino)|\(it.ModUnix)|\(it.Pid)|\(it.StartTicks)|\(it.Comm)|\(it.RSS)|\(it.CPUTicks)|\(it.Cutoff)"
 }
 
 func fnv(h uint64, s string) uint64 {
@@ -136,6 +210,196 @@ func fnv(h uint64, s string) uint64 {
 		x = (x ^ uint64(b)) * uint64(1099511628211)
 	}
 	(x ^ uint64(10)) * uint64(1099511628211)
+}
+
+// resolveRoot is the folder written leads to, or None when it is not
+// there (or cannot be resolved: a problem).
+func resolveRoot(written Path, out mut Surveyed) option.Option[Path] needs Links {
+	let text = Links.Resolve(written.text) catch {
+	case fs.NotFound:
+		return option.None
+	case fs.Denied, fs.Failed:
+		out.Problems = out.Problems.Append("cannot resolve \(written.text)")
+		return option.None
+	}
+	let at = NewPath(text) catch {
+	case BadPath as b:
+		out.Problems = out.Problems.Append("\(written.text) leads to \(b.Text): \(b.Reason)")
+		return option.None
+	}
+	option.Some[Path]{Value: at}
+}
+
+// linkRefusal is why g refuses the link at link or the folder at it
+// leads to, naming both.
+func linkRefusal(g Guard, link Path, at Path) option.Option[Refusal] {
+	for p in []Path{link, at} {
+		match Protects(g, p) {
+		case option.Some[Refusal] as hit:
+			return option.Some[Refusal]{Value: Refusal{Path: link.text, Entry: hit.Value.Entry, Why: "a link to \(at.text), which is refused: \(hit.Value.Why)"}}
+		case option.None:
+		}
+	}
+	option.None
+}
+
+// lacks is what p lacks to look like a cache of shape, if anything.
+func lacks(shape Shape, p Path) option.Option[string] needs fs.Pages {
+	let mut dirs = []string{}
+	let mut files = []string{}
+	match shape {
+	case NoShape:
+		return option.Some[string]{Value: "its rule has no shape to recognize"}
+	case GoCacheShape:
+		files = []string{"README"}
+		dirs = GoEntryDirs()
+	case NpmCacheShape:
+		dirs = []string{"index-v5", "content-v2"}
+	}
+	for name in dirs.Concat(files) {
+		let e = fs.Pages.ReadEntry(p.text + "/" + name) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			return option.Some[string]{Value: "it has no \(name), so it is not a \(ShapeName(shape))"}
+		}
+		let isDir = match e.Kind {
+		case fs.DirEntry:
+			true
+		case fs.FileEntry, fs.SymlinkEntry, fs.OtherEntry:
+			false
+		}
+		if isDir != slices.Contains(dirs, name) {
+			return option.Some[string]{Value: "its \(name) is not a \(if isDir { "file" } else { "folder" }), so it is not a \(ShapeName(shape))"}
+		}
+	}
+	option.None
+}
+
+// ShapeName is shape as messages name it.
+func ShapeName(shape Shape) string {
+	match shape {
+	case NoShape:
+		"cache"
+	case GoCacheShape:
+		"Go build cache"
+	case NpmCacheShape:
+		"npm cache"
+	}
+}
+
+// GoEntryDirs is the 256 folders 00 to ff a Go build cache keeps its
+// entries in.
+func GoEntryDirs() []string {
+	let hex = "0123456789abcdef"
+	let mut out = []string{}
+	for i in 0..256 {
+		out = out.Append(strings.Slice(hex, i/16, i/16+1) + strings.Slice(hex, i%16, i%16+1))
+	}
+	out
+}
+
+// GoEntry reports whether name is a Go build cache entry (an action
+// "-a" or an output "-d" file): the only files Go's own trim removes.
+func GoEntry(name string) bool { strings.HasSuffix(name, "-a") || strings.HasSuffix(name, "-d") }
+
+// trimAges are the ages, in days, a Go cache is offered trimmed at: a
+// day, Go's own five, two weeks and a month.
+let trimAges = []int{1, 5, 14, 30}
+
+// daySeconds is a day in seconds.
+let daySeconds = 86400
+
+// goTrims lists, for each of trimAges with entries that old, a Trim of
+// the Go cache at p: the entries last used (their modification time,
+// which Go moves forward on use) more than that many days before the
+// survey, their bytes and count. Its id names the age as a word
+// (go-build:<root>:trim-5d), so an agent picks a trim by id, no flag.
+func goTrims(plan Plan, r Rule, p Path, root fs.Entry, out mut Surveyed) needs fs.Pages | fs.Owns | host.Volumes {
+	let exclusive = sharesExtents(p.text)
+	let mut measured = exclusive
+	let mut alloc = []int{0, 0, 0, 0}
+	let mut own = []int{0, 0, 0, 0}
+	let mut files = []int{0, 0, 0, 0}
+	for name in GoEntryDirs() {
+		let dir = p.text + "/" + name
+		let mut from = fs.DirStart()
+		let mut more = true
+		for more {
+			let page = fs.Pages.ReadDirPage(dir, from, pageLimit) catch {
+			case fs.NotFound, fs.Denied, fs.Failed:
+				break
+			}
+			for c in page.Children {
+				if !GoEntry(c.Name) {
+					continue
+				}
+				match c.Entry.Kind {
+				case fs.FileEntry:
+				case fs.DirEntry, fs.SymlinkEntry, fs.OtherEntry:
+					continue
+				}
+				let used = int(c.Entry.ModTime.UnixSeconds())
+				let a = c.Entry.AllocatedBytes
+				let o = if exclusive { exclusiveOf(dir + "/" + c.Name) } else { option.Some[int]{Value: a} }
+				let mine = match o {
+				case option.Some[int] as got:
+					got.Value
+				case option.None:
+					measured = false
+					a
+				}
+				for j, d in trimAges {
+					if used < plan.Now-d*daySeconds {
+						alloc[j] = alloc[j] + a
+						own[j] = own[j] + mine
+						files[j] = files[j] + 1
+					}
+				}
+			}
+			match page.Next {
+			case option.Some[fs.DirCursor] as next:
+				from = next.Value
+			case option.None:
+				more = false
+			}
+		}
+	}
+	let trimmed = fs.Pages.ReadEntry(p.text + "/trim.txt") catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		goTrimsOf(plan, r, p, root, alloc, own, files, measured, "Go has not trimmed it", out)
+		return
+	}
+	goTrimsOf(plan, r, p, root, alloc, own, files, measured, "Go last trimmed it \((plan.Now - int(trimmed.ModTime.UnixSeconds())) / 3600)h before the survey", out)
+}
+
+func goTrimsOf(plan Plan, r Rule, p Path, root fs.Entry, alloc []int, own []int, files []int, measured bool, trimmed string, out mut Surveyed) {
+	for j, d in trimAges {
+		if files[j] == 0 {
+			continue
+		}
+		out.Candidates = out.Candidates.Append(Candidate{
+			ID:     "\(r.Name):\(p.text):trim-\(d)d",
+			Rule:   r.Name,
+			Target: Tree{Path: p, Size: Size{Allocated: alloc[j], Own: own[j], Method: if measured { Exclusive } else { Blocks }, Files: files[j]}, Identity: Identity{ID: root.ID, ModUnix: root.ModTime.UnixSeconds()}},
+			Tier:   r.Tier,
+			How:    Trim{Cutoff: plan.Now - d*daySeconds},
+			Why:    "the Go cache entries unused for \(d) days or more (Go's own trim removes them past 5); \(trimmed)",
+		})
+	}
+}
+
+// exclusiveOf is the bytes of the file at path no other file shares, or
+// None when its extent map cannot be read.
+func exclusiveOf(path string) option.Option[int] needs fs.Owns {
+	let o = fs.Owns.ReadOwnership(path) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return option.None
+	}
+	match o.Method {
+	case fs.Extents:
+		option.Some[int]{Value: fs.Exclusive(o)}
+	case fs.Unmeasured:
+		option.None
+	}
 }
 
 // claimedElsewhere reports whether p is the root of another rule than the
@@ -170,7 +434,7 @@ func surveyTree(plan Plan, r Rule, p Path, out mut Surveyed) needs fs.Pages | fs
 		return
 	case fs.FileEntry, fs.DirEntry:
 	}
-	let m = Measure(plan.Guard, p, sharesExtents(p.text)) catch {
+	let m = Measure(plan.Guard, p, sharesExtents(p.text), IsCache(r.Tier)) catch {
 	case fs.NotFound:
 		return
 	case fs.Denied, fs.Failed:
@@ -183,7 +447,12 @@ func surveyTree(plan Plan, r Rule, p Path, out mut Surveyed) needs fs.Pages | fs
 		return
 	case option.None:
 	}
-	let size = m.Size
+	let size = match r.How {
+	case Contents:
+		Size{..m.Size, Allocated: m.Size.Allocated - root.AllocatedBytes, Own: m.Size.Own - root.AllocatedBytes}
+	case ByCommand, ByPath, Trim, Held:
+		m.Size
+	}
 	let why = if m.Unreadable > 0 { "\(r.Why) (\(m.Unreadable) folders unreadable: size is a lower bound)" } else { r.Why }
 	out.Candidates = out.Candidates.Append(Candidate{
 		ID:     "\(r.Name):\(p.text)",
@@ -193,6 +462,24 @@ func surveyTree(plan Plan, r Rule, p Path, out mut Surveyed) needs fs.Pages | fs
 		How:    r.How,
 		Why:    why,
 	})
+	match r.Shape {
+	case GoCacheShape:
+		if lacks(r.Shape, p) == option.None {
+			goTrims(plan, r, p, root, out)
+		}
+	case NoShape, NpmCacheShape:
+	}
+}
+
+// IsCache reports whether a tree of tier t is a tool's own cache, where
+// secret names protect only as files.
+func IsCache(t Tier) bool {
+	match t {
+	case Regenerable:
+		true
+	case Costly, UserData:
+		false
+	}
 }
 
 // sharesExtents reports whether the file system holding path can share
@@ -311,6 +598,66 @@ law SurveyListsOnlyAllowed(n int, text string) {
 	ok && goCache && refused.Get("/home/u/.cache/run-state") != option.None && refused.Get("/tmp/opencode/repo") != option.None
 }
 
+// LinkedRootIsDirect: on a sample home whose Go cache lives at
+// /data/gocache, with ~/.cache/go-build a link to it, the go-build rule
+// lists that folder exactly as a go-build rule rooted at /data/gocache
+// lists it; once the config says `never /data`, both refuse it and list
+// nothing of it, the link's refusal naming the link and the folder.
+law LinkedRootIsDirect(n int, text string) {
+	let h0 = memory.NewHome(n, text) catch {
+	case memory.Broken:
+		return false
+	}
+	memory.Write(h0.Disk, "/data/gocache/00/a", text+"cached") catch {
+	case memory.Broken:
+		return false
+	}
+	with context { fs.Files: h0.Disk, fs.Writes: h0.Disk } {
+		fs.RemoveAll("/home/u/.cache/go-build") catch {
+		case fs.Denied, fs.Failed:
+			return false
+		}
+	}
+	let h = memory.WithLink(h0, "/home/u/.cache/go-build", "/data/gocache")
+	let linked = SamplePlan(SampleConfig())
+	let direct = Plan{..linked, Rules: rootedAt(linked.Rules, "go-build", "/data/gocache")}
+	let listed = goAnswer(SurveyHome(h, linked))
+	let open = listed != "" && listed == goAnswer(SurveyHome(h, direct))
+	let lc = SamplePlan(Config{..SampleConfig(), Never: SampleConfig().Never.Append(Path{text: "/data"})})
+	let ls = SurveyHome(h, lc)
+	let ds = SurveyHome(h, Plan{..lc, Rules: rootedAt(lc.Rules, "go-build", "/data/gocache")})
+	let mut linkRefused = false
+	for r in ls.Refused {
+		linkRefused = linkRefused || (r.Path == "/home/u/.cache/go-build" && strings.Contains(r.Why, "/data/gocache"))
+	}
+	let mut directRefused = false
+	for r in ds.Refused {
+		directRefused = directRefused || r.Path == "/data/gocache"
+	}
+	open && linkRefused && directRefused && goAnswer(ls) == "" && goAnswer(ds) == ""
+}
+
+// rootedAt is rules with the rule named name rooted at root.
+func rootedAt(rules []Rule, name string, root string) []Rule {
+	let mut out = []Rule{}
+	for r in rules {
+		out = out.Append(if r.Name == name { Rule{..r, Root: root} } else { r })
+	}
+	out
+}
+
+// goAnswer is every go-build item of s, each with all its fields.
+func goAnswer(s Surveyed) string {
+	let mut parts = []string{}
+	for c in s.Candidates {
+		if c.Rule == "go-build" {
+			let it = ItemOf(c)
+			parts = parts.Append(stateOf(it))
+		}
+	}
+	strings.Join(parts, "\n")
+}
+
 // PlanIDTracksState: two surveys of an unchanged home have one plan id;
 // a write into a listed tree gives another.
 law PlanIDTracksState(n int, text string) {
@@ -335,7 +682,23 @@ func SampleConfig() Config {
 
 // SamplePlan is the plan of the sample home of package memory (at
 // /home/u, temp folder /tmp) under config c, as the laws survey it.
-func SamplePlan(c Config) Plan { NewPlan(Path{text: "/home/u"}, Path{text: "/tmp"}, c, []Path{}, 40, 5) }
+func SamplePlan(c Config) Plan { NewPlan(Path{text: "/home/u"}, Path{text: "/tmp"}, c, []Path{}, 40, 5, 1000) }
+
+// HomeLinks is the Links of a sample home: its links map.
+type HomeLinks { home memory.Home } implements Links
+
+// LinksOf is the Links of the sample home h.
+func LinksOf(h memory.Home) HomeLinks { HomeLinks{home: h} }
+
+// Resolve is path through the sample home's links.
+func Resolve(l HomeLinks, path string) string fails fs.NotFound | fs.Denied | fs.Failed { try memory.Resolve(l.home, path) }
+
+// SurveyHome is the survey of plan on the sample home h.
+func SurveyHome(h memory.Home, plan Plan) Surveyed {
+	with context { fs.Pages: h.Disk, fs.Owns: h.Disk, host.System: h.Table, host.Volumes: h.Table, Links: LinksOf(h) } {
+		Survey(plan)
+	}
+}
 
 // SampleSetup is the setup of the sample home (SampleConfig's lines, with
 // extra config text after them), for the laws of the agent's flow.
@@ -356,8 +719,4 @@ func samplePlan() Plan { SamplePlan(SampleConfig()) }
 func surveyOf(h memory.Home) Surveyed { surveyWith(h, samplePlan()) }
 
 // surveyWith is the survey of plan on h.
-func surveyWith(h memory.Home, plan Plan) Surveyed {
-	with context { fs.Pages: h.Disk, fs.Owns: h.Disk, host.System: h.Table, host.Volumes: h.Table } {
-		Survey(plan)
-	}
-}
+func surveyWith(h memory.Home, plan Plan) Surveyed { SurveyHome(h, plan) }

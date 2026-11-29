@@ -48,7 +48,7 @@ func Doc(op Op) string {
 	case SurveyOp:
 		"Survey lists what this host can free (caches, trash, scratch, temp files) and the processes that hold the most memory, and saves the list as a plan: pass its plan id to apply. It changes nothing."
 	case ApplyOp:
-		"Apply removes the items of a saved plan: with yes the rules the config approves unattended, with force every regenerable rule, or the plan items whose ids items names (with yes); dryRun says what it would do and removes nothing. An item that changed since the survey is skipped as stale; a never-touch path is never removed."
+		"Apply removes the items of a saved plan: with yes the rules the config approves unattended, with force every regenerable rule, or the plan items whose ids items names (with yes); a Go cache's trims (ids ending :trim-5d and the like) are taken by id only. dryRun says what it would do and removes nothing. An item that changed since the survey is skipped as stale; a never-touch path is never removed."
 	}
 }
 

@@ -1,5 +1,7 @@
 import filepath
+import github.com/cevr/reclaim/memory
 import option
+import slices
 import strings
 
 // Guard is the never-touch list: one value, consulted by the survey, by
@@ -7,11 +9,16 @@ import strings
 // the laws of the others. Exact paths may not be removed, nor may any
 // folder above them; tree paths may not be removed, nor anything above or
 // below them; a path with a protected name anywhere in it is refused.
+// The config's never trees are kept apart from the built-in ones: a
+// config cache line opens its own folder and what is inside it, in a
+// config never tree only, and nothing else.
 type Guard {
-	exact []string,
-	trees []string,
-	names []string,
-	kept  []string,
+	exact  []string,
+	trees  []string,
+	nevers []string,
+	caches []string,
+	names  []string,
+	kept   []string,
 }
 
 // Refusal says why Guard refuses a path: the protected entry it hits.
@@ -37,6 +44,14 @@ let homeTrees = []string{
 // version control, environment, credential and lock files.
 let protectedNames = []string{".git", ".env", ".envrc", ".lock", "credentials", "id_rsa", "id_ed25519"}
 
+// secretNames are the protected names that hold a secret only as a file:
+// a credentials file, a key, an environment file. Inside a Regenerable
+// cache (a tool's own store of downloaded packages and build output) a
+// folder of that name is a package's code (aws-sdk's lib/credentials),
+// not a secret, so there they protect a tree only as a file; everywhere
+// else, and always for .git and .lock, a name protects as any kind.
+let secretNames = []string{".env", ".envrc", "credentials", "id_rsa", "id_ed25519"}
+
 // NewGuard is the never-touch list of a host whose home is home, with the
 // config's never trees and names, and kept (the paths sessions listed in
 // their keep files), added.
@@ -46,14 +61,45 @@ func NewGuard(home Path, c Config, kept []Path) Guard {
 	for t in homeTrees {
 		trees = trees.Append(filepath.Join([]string{home.text, t}))
 	}
+	let mut nevers = []string{}
 	for t in c.Never {
-		trees = trees.Append(t.text)
+		nevers = nevers.Append(t.text)
+	}
+	let mut caches = []string{}
+	for k in c.Caches {
+		caches = caches.Append(k.Path.text)
 	}
 	let mut keptText = []string{}
 	for k in kept {
 		keptText = keptText.Append(k.text)
 	}
-	Guard{exact: exact, trees: trees, names: protectedNames.Concat(c.Names), kept: keptText}
+	Guard{exact: exact, trees: trees, nevers: nevers, caches: caches, names: protectedNames.Concat(c.Names), kept: keptText}
+}
+
+// opened reports whether q is a config cache line's folder or inside it.
+func opened(g Guard, q string) bool {
+	for k in g.caches {
+		if Within(q, k) {
+			return true
+		}
+	}
+	false
+}
+
+// StopNames is what a tally of a tree stops at, as names of any kind and
+// as names of files only: in a Regenerable cache the secret names stop
+// it only as files; elsewhere every protected name stops it as any kind.
+func StopNames(g Guard, cache bool) ([]string, []string) {
+	if !cache {
+		return (g.names, []string{})
+	}
+	let mut any = []string{}
+	for n in g.names {
+		if !slices.Contains(secretNames, n) {
+			any = any.Append(n)
+		}
+	}
+	(any, secretNames)
 }
 
 // Protects is the reason g refuses p, if it does: p is an exact entry or
@@ -68,6 +114,12 @@ func Protects(g Guard, p Path) option.Option[Refusal] {
 	}
 	for e in g.trees {
 		if Within(e, q) || Within(q, e) {
+			return option.Some[Refusal]{Value: Refusal{Path: q, Entry: e, Why: "never-touch \(e)"}}
+		}
+	}
+	let open = opened(g, q)
+	for e in g.nevers {
+		if Within(e, q) || (Within(q, e) && !open) {
 			return option.Some[Refusal]{Value: Refusal{Path: q, Entry: e, Why: "never-touch \(e)"}}
 		}
 	}
@@ -88,6 +140,44 @@ func Protects(g Guard, p Path) option.Option[Refusal] {
 
 // Forbids reports whether g refuses p.
 func Forbids(g Guard, p Path) bool { Protects(g, p) != option.None }
+
+// CacheSecretsAreFiles: a package in the bun cache that ships code in
+// lib/credentials/ leaves the cache listed; an npm cache holding a file
+// named credentials is refused whole; a scratch folder (not a cache)
+// holding a credentials folder is refused, as before.
+law CacheSecretsAreFiles(n int, text string) {
+	let h = memory.NewHome(n, text) catch {
+	case memory.Broken:
+		return false
+	}
+	let files = []string{
+		"/home/u/.bun/install/cache/sdk@2.0.0@@@1/lib/credentials/index.js",
+		"/home/u/.npm/_cacache/tmp/credentials",
+		"/tmp/opencode/sdk/lib/credentials/index.js",
+	}
+	for f in files {
+		memory.Write(h.Disk, f, text+"code") catch {
+		case memory.Broken:
+			return false
+		}
+	}
+	let s = SurveyHome(h, SamplePlan(SampleConfig()))
+	let mut bun = false
+	let mut npm = false
+	let mut scratch = false
+	for c in s.Candidates {
+		bun = bun || c.ID == "bun:/home/u/.bun/install/cache"
+		npm = npm || c.ID == "npm:/home/u/.npm/_cacache"
+		scratch = scratch || c.ID == "scratch:/tmp/opencode/sdk"
+	}
+	let mut npmRefused = false
+	let mut scratchRefused = false
+	for r in s.Refused {
+		npmRefused = npmRefused || r.Path == "/home/u/.npm/_cacache"
+		scratchRefused = scratchRefused || r.Path == "/tmp/opencode/sdk"
+	}
+	bun && !npm && npmRefused && !scratch && scratchRefused
+}
 
 // GuardRefusesAncestorsAndInsides: for a name below a home, the home and
 // its parents are refused, ~/.ssh, anything above it and anything inside

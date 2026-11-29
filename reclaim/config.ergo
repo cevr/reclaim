@@ -1,3 +1,6 @@
+import github.com/cevr/reclaim/memory
+import option
+import slices
 import strings
 
 // Config is one host's own additions to the built-in catalog and
@@ -14,6 +17,13 @@ import strings
 //	hold COMM         a process the tool never offers to stop
 //	unattended RULE   a Regenerable rule `apply --yes` removes without naming ids
 //	processes stop    processes may be stopped, each after its own approval
+//	cache RULE PATH   the folder PATH is a cache of RULE (go-build, npm),
+//	                  surveyed as that rule's root even inside a never tree
+//
+// A cache line opens exactly its folder and what is inside it, nothing
+// else of a never tree: the folder must look like the rule's cache (its
+// Shape) when surveyed, and may not be a never line, nor above one, nor
+// hold a protected name.
 type Config {
 	Never      []Path,
 	Names      []string,
@@ -21,14 +31,18 @@ type Config {
 	Hold       []string,
 	Unattended []string,
 	Stop       bool,
+	Caches     []NamedCache,
 }
+
+// NamedCache is a cache line: the folder Path is a cache of the rule Rule.
+type NamedCache { Rule string, Path Path, Line int }
 
 // BadConfig is the failure of a config line that is not an entry.
 type BadConfig { Line int, Text string, Reason string }
 
 // EmptyConfig is the config of a host with no config file.
 func EmptyConfig() Config {
-	Config{Never: []Path{}, Names: []string{}, Scratch: []Path{}, Hold: []string{}, Unattended: []string{}, Stop: false}
+	Config{Never: []Path{}, Names: []string{}, Scratch: []Path{}, Hold: []string{}, Unattended: []string{}, Stop: false, Caches: []NamedCache{}}
 }
 
 // ParseConfig is the config text says, with `~/` read as home.
@@ -40,8 +54,17 @@ func ParseConfig(text string, home Path) Config fails BadConfig {
 			continue
 		}
 		let f = strings.Fields(line)
+		if f.Len() == 3 && f[0] == "cache" {
+			match NamedRule(f[1]) {
+			case option.Some[Rule]:
+			case option.None:
+				return BadConfig{Line: i + 1, Text: raw, Reason: "cache names a rule whose cache the tool can recognize (go-build, npm), not \(f[1])"}
+			}
+			c.Caches = c.Caches.Append(NamedCache{Rule: f[1], Path: try configPath(f[2], home, i+1), Line: i + 1})
+			continue
+		}
 		if f.Len() != 2 {
-			return BadConfig{Line: i + 1, Text: raw, Reason: "an entry is a keyword and one value"}
+			return BadConfig{Line: i + 1, Text: raw, Reason: "an entry is a keyword and one value (cache takes a rule and a path)"}
 		}
 		let v = f[1]
 		match f[0] {
@@ -64,7 +87,26 @@ func ParseConfig(text string, home Path) Config fails BadConfig {
 			return BadConfig{Line: i + 1, Text: raw, Reason: "unknown keyword \(f[0])"}
 		}
 	}
+	for k in c.Caches {
+		try openable(c, k)
+	}
 	c
+}
+
+// openable is k if it opens no more than its own folder: it is no never
+// line and holds none (so no never tree is opened whole), and no segment
+// of it is a protected name.
+func openable(c Config, k NamedCache) fails BadConfig {
+	for n in c.Never {
+		if Within(n.text, k.Path.text) {
+			return BadConfig{Line: k.Line, Text: k.Path.text, Reason: "a cache line may not be a never line or above one (\(n.text))"}
+		}
+	}
+	for seg in strings.Split(k.Path.text, "/") {
+		if slices.Contains(protectedNames, seg) || slices.Contains(c.Names, seg) || strings.HasPrefix(seg, ".env.") {
+			return BadConfig{Line: k.Line, Text: k.Path.text, Reason: "a cache line may not hold the protected name \(seg)"}
+		}
+	}
 }
 
 func configPath(v string, home Path, line int) Path fails BadConfig {
@@ -82,6 +124,70 @@ func configPath(v string, home Path, line int) Path fails BadConfig {
 		}
 	}
 	p
+}
+
+// CacheLineOpensOnlyItsFolder: with `never /work` and a cache line for
+// the Go cache /work/gocache, the survey lists that cache (and --force
+// takes it) and nothing else of /work: every other path below /work
+// stays refused, /work itself too; a cache line for /work/notgo, which
+// does not look like a Go cache, is a NotACache and lists nothing; and a
+// cache line that is a never line, above one, holds a protected name or
+// names a rule with no shape fails BadConfig.
+law CacheLineOpensOnlyItsFolder(name string) {
+	let h = memory.NewHome(1, "x") catch {
+	case memory.Broken:
+		return false
+	}
+	memory.MakeGoCache(h.Disk, "/work/gocache") catch {
+	case memory.Broken:
+		return false
+	}
+	for f in []string{"/work/gocache/00/e1-a", "/work/other/data", "/work/notgo/00/e2-a"} {
+		memory.Write(h.Disk, f, "entry") catch {
+		case memory.Broken:
+			return false
+		}
+	}
+	let home = Path{text: "/home/u"}
+	let c = ParseConfig("never ~/.cache/run-state\nscratch /tmp/opencode\nnever /work\ncache go-build /work/gocache\ncache go-build /work/notgo\n", home) catch {
+	case BadConfig:
+		return false
+	}
+	let plan = SamplePlan(c)
+	let s = SurveyHome(h, plan)
+	let mut listed = false
+	let mut onlyIt = true
+	for x in s.Candidates {
+		match x.Target {
+		case Tree as t:
+			if Within(t.Path.text, "/work") {
+				onlyIt = onlyIt && t.Path.text == "/work/gocache"
+				listed = listed || x.ID == "go-build:/work/gocache"
+			}
+		case Proc:
+		}
+	}
+	let notGo = s.NotCaches.Len() == 1 && s.NotCaches[0].Path == "/work/notgo"
+	let forced = slices.Contains(Chosen(s, Force, plan.Guard, plan.Policy), "go-build:/work/gocache")
+	let below = Join(Path{text: "/work"}, name) catch {
+	case BadPath:
+		Path{text: "/work/other"}
+	}
+	let stillNever = Forbids(plan.Guard, Path{text: "/work"}) && Forbids(plan.Guard, Path{text: "/work/other/data"}) &&
+		(Within(below.text, "/work/gocache") || Forbids(plan.Guard, below)) && !Forbids(plan.Guard, Path{text: "/work/gocache/00/e1-a"})
+	let refused = configFails("never /work\ncache go-build /work\n") && configFails("never /work\ncache go-build /\n") &&
+		configFails("never /work/gocache/keep\ncache go-build /work/gocache\n") && configFails("cache go-build /x/.git/c\n") &&
+		configFails("cache bun /x\n") && configFails("cache go-build\n")
+	listed && onlyIt && notGo && forced && stillNever && refused
+}
+
+// configFails reports whether text is a BadConfig.
+func configFails(text string) bool {
+	let _ = ParseConfig(text, Path{text: "/home/u"}) catch {
+	case BadConfig:
+		return true
+	}
+	false
 }
 
 // PolicyOf is the policy config sets: no trash on Linux, the unattended

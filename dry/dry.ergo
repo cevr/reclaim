@@ -2,11 +2,9 @@
 // names what each approved candidate's way would do and changes nothing
 // (L6). A binary binds it for --dry-run.
 
-import fs
 import github.com/cevr/reclaim/memory
 import github.com/cevr/reclaim/reclaim
 import option
-import os/host
 
 // Remover is the dry run. It holds nothing and reaches nothing: its
 // methods have empty rows, so they cannot write or signal.
@@ -22,7 +20,7 @@ func Remove(_ Remover, c reclaim.Candidate) reclaim.Outcome { reclaim.WouldRemov
 func Stop(_ Remover, c reclaim.Candidate) reclaim.Outcome { reclaim.WouldRemove{Action: reclaim.ActionOf(c)} }
 
 // FreeBytes reads nothing: a dry run measures no volume.
-func FreeBytes(_ Remover, _ string) option.Option[int] { option.None }
+func FreeBytes(_ Remover, _ string) option.Option[reclaim.Free] { option.None }
 
 // DryChangesNothing (L6): applying every removable candidate of a sample
 // survey with the dry run leaves the disk as it was, and every result is
@@ -34,9 +32,7 @@ law DryChangesNothing(n int, text string) {
 	}
 	let plan = reclaim.SamplePlan(reclaim.SampleConfig())
 	let before = memory.Snapshot(h.Disk)
-	let s = with context { fs.Pages: h.Disk, fs.Owns: h.Disk, host.System: h.Table, host.Volumes: h.Table } {
-		reclaim.Survey(plan)
-	}
+	let s = reclaim.SurveyHome(h, plan)
 	let mut ids = []string{}
 	for c in s.Candidates {
 		if reclaim.Removable(c) {

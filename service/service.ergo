@@ -15,6 +15,7 @@ type Service {
 	owns    fs.Owns,
 	system  host.System,
 	volumes host.Volumes,
+	links   reclaim.Links,
 	plans   reclaim.Plans,
 	remover reclaim.Remover,
 	stopper reclaim.Stopper,
@@ -28,6 +29,7 @@ type Providers {
 	Owns    fs.Owns,
 	System  host.System,
 	Volumes host.Volumes,
+	Links   reclaim.Links,
 	Plans   reclaim.Plans,
 	Remover reclaim.Remover,
 	Stopper reclaim.Stopper,
@@ -37,12 +39,12 @@ type Providers {
 
 // New is the Service of setup over p.
 func New(setup reclaim.Setup, p Providers) Service {
-	Service{setup: setup, pages: p.Pages, owns: p.Owns, system: p.System, volumes: p.Volumes, plans: p.Plans, remover: p.Remover, stopper: p.Stopper, gauge: p.Gauge, clock: p.Clock}
+	Service{setup: setup, pages: p.Pages, owns: p.Owns, system: p.System, volumes: p.Volumes, links: p.Links, plans: p.Plans, remover: p.Remover, stopper: p.Stopper, gauge: p.Gauge, clock: p.Clock}
 }
 
 // Survey surveys the host and saves the plan.
 func Survey(s Service, ask reclaim.SurveyAsk) reclaim.Report fails reclaim.PlanFailed {
-	with context { fs.Pages: s.pages, fs.Owns: s.owns, host.System: s.system, host.Volumes: s.volumes, reclaim.Plans: s.plans } {
+	with context { fs.Pages: s.pages, fs.Owns: s.owns, host.System: s.system, host.Volumes: s.volumes, reclaim.Links: s.links, reclaim.Plans: s.plans } {
 		try reclaim.SurveyPlan(s.setup, ask, int(s.clock.Now().UnixSeconds()))
 	}
 }

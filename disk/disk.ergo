@@ -7,11 +7,13 @@
 
 import fs
 import fstest
+import github.com/cevr/reclaim/dry
 import github.com/cevr/reclaim/memory
 import github.com/cevr/reclaim/planfile
 import github.com/cevr/reclaim/reclaim
 import option
 import os/host
+import slices
 import strings
 
 // Remover removes ByPath trees through files, pages, owns and writes,
@@ -29,9 +31,11 @@ func NewRemover(files fs.Files, pages fs.Pages, owns fs.Owns, writes fs.Writes, 
 	Remover{files: files, pages: pages, owns: owns, writes: writes, guard: guard}
 }
 
-// Remove removes c's tree if it is a ByPath tree whose root, size and
-// file count are what the survey saw and which holds nothing the guard
-// protects.
+// Remove removes c's tree if it is a ByPath or Contents tree whose root,
+// size and file count are what the survey saw and which holds nothing
+// the guard protects (Contents keeps the root folder), or trims a Go
+// cache whose root is the folder the survey saw (Trim). The outcome
+// carries the bytes and files measured from the tree as it was removed.
 func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 	let tree = match c.Target {
 	case reclaim.Tree as t:
@@ -39,8 +43,11 @@ func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 	case reclaim.Proc:
 		return reclaim.Skipped{Why: "this remover stops no process"}
 	}
-	match c.How {
+	let keepRoot = match c.How {
 	case reclaim.ByPath:
+		false
+	case reclaim.Contents, reclaim.Trim:
+		true
 	case reclaim.ByCommand:
 		return reclaim.Skipped{Why: "this remover runs no command"}
 	case reclaim.Held as h:
@@ -53,11 +60,19 @@ func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 	case fs.Denied, fs.Failed:
 		return reclaim.Broke{Reason: "cannot read \(path)"}
 	}
+	match c.How {
+	case reclaim.Trim as t:
+		if now.ID != tree.Identity.ID {
+			return reclaim.Stale{Why: "replaced since the survey"}
+		}
+		return trimmed(r, path, t.Cutoff)
+	case reclaim.ByPath, reclaim.Contents, reclaim.ByCommand, reclaim.Held:
+	}
 	if now.ID != tree.Identity.ID || now.ModTime.UnixSeconds() != tree.Identity.ModUnix {
 		return reclaim.Stale{Why: "replaced or changed since the survey"}
 	}
 	let m = with context { fs.Pages: r.pages, fs.Owns: r.owns } {
-		reclaim.Measure(r.guard, tree.Path, false) catch {
+		reclaim.Measure(r.guard, tree.Path, true, reclaim.IsCache(c.Tier)) catch {
 		case fs.NotFound:
 			return reclaim.Stale{Why: "gone since the survey"}
 		case fs.Denied, fs.Failed:
@@ -72,17 +87,88 @@ func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 	if m.Unreadable > 0 {
 		return reclaim.Broke{Reason: "cannot read all of \(path)"}
 	}
-	if m.Size.Allocated != tree.Size.Allocated || m.Size.Files != tree.Size.Files {
-		return reclaim.Stale{Why: "its size changed since the survey (\(tree.Size.Allocated) -> \(m.Size.Allocated) bytes, \(tree.Size.Files) -> \(m.Size.Files) files)"}
+	let root = if keepRoot { now.AllocatedBytes } else { 0 }
+	if m.Size.Allocated-root != tree.Size.Allocated || m.Size.Files != tree.Size.Files {
+		return reclaim.Stale{Why: "its size changed since the survey (\(tree.Size.Allocated) -> \(m.Size.Allocated - root) bytes, \(tree.Size.Files) -> \(m.Size.Files) files)"}
+	}
+	let targets = if keepRoot {
+		let children = r.pages.ReadDirEntries(path) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			return reclaim.Broke{Reason: "cannot list \(path)"}
+		}
+		let mut out = []string{}
+		for ch in children {
+			out = out.Append(path + "/" + ch.Name)
+		}
+		out
+	} else {
+		[]string{path}
 	}
 	let mut removed = true
 	with context { fs.Files: r.files, fs.Writes: r.writes } {
-		fs.RemoveAll(path) catch {
-		case fs.Denied, fs.Failed:
-			removed = false
+		for t in targets {
+			fs.RemoveAll(t) catch {
+			case fs.Denied, fs.Failed:
+				removed = false
+			}
 		}
 	}
-	if removed { reclaim.Removed } else { reclaim.Broke{Reason: "cannot remove all of \(path)"} }
+	if removed { reclaim.Removed{Own: m.Size.Own - root, Allocated: m.Size.Allocated - root, Files: m.Size.Files} } else { reclaim.Broke{Reason: "cannot remove all of \(path)"} }
+}
+
+// trimmed removes the Go cache entries of the cache at root last used
+// before cutoff, a folder at a time as Go's own trim does (each folder's
+// names read before any is removed), and is what they held. An entry Go
+// used since the survey has a later time and stays; one gone already is
+// passed over.
+func trimmed(r Remover, root string, cutoff int) reclaim.Outcome {
+	let mut own = 0
+	let mut allocated = 0
+	let mut files = 0
+	let mut failed = 0
+	for name in reclaim.GoEntryDirs() {
+		let dir = root + "/" + name
+		let children = r.pages.ReadDirEntries(dir) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			continue
+		}
+		for ch in children {
+			if !reclaim.GoEntry(ch.Name) || int(ch.Entry.ModTime.UnixSeconds()) >= cutoff {
+				continue
+			}
+			match ch.Entry.Kind {
+			case fs.FileEntry:
+			case fs.DirEntry, fs.SymlinkEntry, fs.OtherEntry:
+				continue
+			}
+			let p = dir + "/" + ch.Name
+			let mine = r.owns.ReadOwnership(p) catch {
+			case fs.NotFound:
+				continue
+			case fs.Denied, fs.Failed:
+				fs.Ownership{Allocated: ch.Entry.AllocatedBytes, Shared: 0, Method: fs.Unmeasured}
+			}
+			r.writes.Remove(p) catch {
+			case fs.NotFound:
+				continue
+			case fs.Denied, fs.Failed:
+				failed = failed + 1
+				continue
+			}
+			own = own + (match mine.Method {
+			case fs.Extents:
+				fs.Exclusive(mine)
+			case fs.Unmeasured:
+				ch.Entry.AllocatedBytes
+			})
+			allocated = allocated + ch.Entry.AllocatedBytes
+			files = files + 1
+		}
+	}
+	if failed > 0 {
+		return reclaim.Broke{Reason: "cannot remove \(failed) entries of \(root) (\(files) removed)"}
+	}
+	reclaim.Removed{Own: own, Allocated: allocated, Files: files}
 }
 
 // memGauge reads a memory's free bytes for the laws: a volume of 1 TiB
@@ -90,7 +176,23 @@ func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 // shared bytes once).
 type memGauge { disk fstest.Memory } implements reclaim.Gauge
 
-func FreeBytes(g memGauge, _ string) option.Option[int] { option.Some[int]{Value: 1099511627776 - fstest.UsedBytes(g.disk)} }
+func FreeBytes(g memGauge, _ string) option.Option[reclaim.Free] {
+	option.Some[reclaim.Free]{Value: reclaim.Free{Volume: "memory", Bytes: 1099511627776 - fstest.UsedBytes(g.disk)}}
+}
+
+// noisy is a remover under which another writer changes the volume: after
+// each removal it writes noise bytes to a file of its own, as other
+// processes write the host's volume while an apply runs.
+type noisy { inner Remover, disk fstest.Memory, noise string } implements reclaim.Remover
+
+func Remove(n noisy, c reclaim.Candidate) reclaim.Outcome {
+	let o = n.inner.Remove(c)
+	n.disk.AppendFile("/var/other-writer.log", n.noise) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return reclaim.Broke{Reason: "the other writer failed"}
+	}
+	o
+}
 
 // noStop is the stopper of the laws that apply no process.
 type noStop {} implements reclaim.Stopper
@@ -178,15 +280,91 @@ func blocksNewGit(n int, text string) bool {
 	false
 }
 
-// ReceiptIsTheVolumeDelta (L5): applying every regenerable tree of a
-// sample survey, the receipt's Freed for each removed tree is what the
-// volume gained across its removal, the totals are the volume's gain over
-// the apply, and each tree frees no less than the exclusive bytes the
-// survey expected (FS-OWN) and no more than its allocated bytes; the Go
-// cache, whose reflinked pair shares its bytes, expected less than it
-// allocates.
-law ReceiptIsTheVolumeDelta(n int, text string) {
+// ReceiptMeasuresTheItems (L5): applying every regenerable tree of a
+// sample survey, each removed item's bytes and files are measured from
+// the item (on an unchanged home: its exclusive bytes are what the survey
+// expected, its allocated bytes and files what the survey saw; the Go
+// cache, whose reflinked pair shares its bytes, holds fewer exclusive
+// bytes than it allocates), and the volume's gain is read once for the
+// whole apply and is Accounted for by what was removed. Under another writer that
+// grows the volume during the apply, every item reads the same, and the
+// gain, short by the writer's bytes, is marked Moved by exactly how far
+// it falls below what was removed.
+law ReceiptMeasuresTheItems(n int, text string) {
+	let quiet = receiptOf(n, text, "") catch {
+	case reclaim.PlanFailed:
+		return false
+	}
+	let noise = text + strings.Repeat("noise", 300)
+	let loud = receiptOf(n, text, noise) catch {
+	case reclaim.PlanFailed:
+		return false
+	}
+	let (report, applied, _) = quiet
+	let (_, under, grown) = loud
+	let mut ok = applied.Results.Len() > 0 && applied.Volumes.Len() == 1 && under.Volumes.Len() == 1
+	let mut goCache = false
+	for i, d in applied.Results {
+		let item = itemOf(report, d.ID)
+		ok = ok && d.Outcome == "removed" && d.Own == d.Expected && d.Allocated == item.Allocated && d.Files == item.Files && under.Results[i] == d
+		if d.Rule == "go-build" {
+			goCache = d.Own < d.Allocated
+		}
+	}
+	let v = applied.Volumes[0]
+	let w = under.Volumes[0]
+	let within = v.Mark == reclaim.Accounted && v.Removed == applied.Removed && v.Removed <= v.Gained && v.Gained <= v.Allocated
+	let moved = w.Gained == v.Gained-grown && w.Removed == v.Removed && w.Mark == reclaim.Moved{By: w.Gained - w.Removed} && grown > v.Gained-v.Removed
+	ok && goCache && within && moved
+}
+
+// receiptOf is the sample home's report, the receipt of applying its
+// regenerable trees (--force) while another writer appends noise to its
+// own file after each removal ("" for none), and the bytes that writer
+// added.
+func receiptOf(n int, text string, noise string) (reclaim.Report, reclaim.Applied, int) fails reclaim.PlanFailed {
 	let h = memory.NewHome(atLeastTwo(n), text) catch {
+	case memory.Broken:
+		return reclaim.PlanFailed{Why: "sample"}
+	}
+	memory.Write(h.Disk, "/var/other-writer.log", "") catch {
+	case memory.Broken:
+		return reclaim.PlanFailed{Why: "sample"}
+	}
+	let setup = sampleSetup("")
+	let store = planfile.NewStore(h.Disk, h.Disk, "/state/plans")
+	let report = try surveyAndSave(h, setup, store)
+	let plan = reclaim.PlanOf(setup, 5, 1060)
+	let real = NewRemover(h.Disk, h.Disk, h.Disk, h.Disk, plan.Guard)
+	let ask = reclaim.ApplyAsk{Plan: report.Plan, Yes: false, Force: true, DryRun: false, Items: []string{}}
+	let applied = if noise == "" {
+		applyBy(h, setup, store, ask, real) catch {
+		case reclaim.NoPlan, reclaim.StalePlan, reclaim.BadPlan, reclaim.NeedsConsent, reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
+			return reclaim.PlanFailed{Why: "apply"}
+		}
+	} else {
+		applyBy(h, setup, store, ask, noisy{inner: real, disk: h.Disk, noise: noise}) catch {
+		case reclaim.NoPlan, reclaim.StalePlan, reclaim.BadPlan, reclaim.NeedsConsent, reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
+			return reclaim.PlanFailed{Why: "apply"}
+		}
+	}
+	let log = h.Disk.ReadEntry("/var/other-writer.log") catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return reclaim.PlanFailed{Why: "log"}
+	}
+	(report, applied, log.AllocatedBytes)
+}
+
+// DryExpectsWhatApplyRemoves (L4): on a sample home with an npm cache, a
+// dry run of --force expects, in total and rule by rule, what the apply
+// of the same plan on the unchanged home then removes, and the apply
+// removes, measured from the items, the bytes it expected.
+law DryExpectsWhatApplyRemoves(n int, text string) {
+	let h = memory.NewHome(atLeastTwo(n), text) catch {
+	case memory.Broken:
+		return false
+	}
+	memory.Write(h.Disk, "/home/u/.npm/_cacache/content-v2/blob", text+"package") catch {
 	case memory.Broken:
 		return false
 	}
@@ -196,26 +374,93 @@ law ReceiptIsTheVolumeDelta(n int, text string) {
 	case reclaim.PlanFailed:
 		return false
 	}
-	let before = fstest.UsedBytes(h.Disk)
-	let applied = applyWith(h, setup, store, reclaim.ApplyAsk{Plan: report.Plan, Yes: false, Force: true, DryRun: false, Items: []string{}}) catch {
+	let ask = reclaim.ApplyAsk{Plan: report.Plan, Yes: false, Force: true, DryRun: true, Items: []string{}}
+	let d = applyBy(h, setup, store, ask, dry.NewRemover()) catch {
 	case reclaim.NoPlan, reclaim.StalePlan, reclaim.BadPlan, reclaim.NeedsConsent, reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
 		return false
 	}
-	let gained = before - fstest.UsedBytes(h.Disk)
-	let mut ok = applied.Results.Len() > 0 && applied.Freed == gained && gained > 0
-	let mut sumRules = 0
-	for r in applied.ByRule {
-		sumRules = sumRules + r.Freed
+	let real = applyWith(h, setup, store, reclaim.ApplyAsk{..ask, DryRun: false}) catch {
+	case reclaim.NoPlan, reclaim.StalePlan, reclaim.BadPlan, reclaim.NeedsConsent, reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
+		return false
 	}
-	let mut goCache = false
-	for d in applied.Results {
-		let item = itemOf(report, d.ID)
-		ok = ok && d.Outcome == "removed" && d.Measured && d.Expected <= d.Freed && d.Freed <= item.Allocated
-		if d.Rule == "go-build" {
-			goCache = d.Expected < item.Allocated
+	let mut rules = d.ByRule.Len() == real.ByRule.Len() && d.ByRule.Len() >= 2
+	for i, r in d.ByRule {
+		rules = rules && r.Rule == real.ByRule[i].Rule && r.Items == real.ByRule[i].Items && r.Expected == real.ByRule[i].Expected && r.Removed == 0
+	}
+	d.DryRun && d.Expected > 0 && d.Expected == real.Expected && d.Removed == 0 && real.Removed == real.Expected && rules
+}
+
+// GoTrimKeepsRecent: in a Go cache whose entries were last used at known
+// times, a survey a day after the newest old entry lists a one-day trim
+// of exactly the old entries (and no longer trim), which no consent flag
+// takes; applying it by id removes the old entries not used since the
+// survey, and keeps an old entry Go used since, the newer entries, the
+// files that are not entries, the README and the cache folder.
+law GoTrimKeepsRecent(text string) {
+	let h = memory.NewHome(2, text) catch {
+	case memory.Broken:
+		return false
+	}
+	let root = "/home/u/.cache/go-build"
+	memory.MakeGoCache(h.Disk, root) catch {
+	case memory.Broken:
+		return false
+	}
+	for f in []string{"01/old1-a", "01/old1-d", "02/notes", "02/old2-a"} {
+		memory.Write(h.Disk, root+"/"+f, text+f) catch {
+		case memory.Broken:
+			return false
 		}
 	}
-	ok && goCache && sumRules == gained
+	let old = h.Disk.ReadEntry(root + "/02/old2-a") catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return false
+	}
+	let cutoff = int(old.ModTime.UnixSeconds()) + 1
+	memory.Write(h.Disk, root+"/03/new-a", text+"new") catch {
+	case memory.Broken:
+		return false
+	}
+	let now = cutoff + 86400
+	let setup = sampleSetup("")
+	let store = planfile.NewStore(h.Disk, h.Disk, "/state/plans")
+	let report = surveyAndSaveAt(h, setup, store, now) catch {
+	case reclaim.PlanFailed:
+		return false
+	}
+	let id = "go-build:\(root):trim-1d"
+	let item = itemOf(report, id)
+	let mut longer = false
+	for it in report.Items {
+		longer = longer || strings.HasSuffix(it.ID, ":trim-5d")
+	}
+	let gone = []string{"01/old1-d", "02/old2-a"}
+	let mut expect = 0
+	for f in gone {
+		let e = h.Disk.ReadEntry(root + "/" + f) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			return false
+		}
+		expect = expect + e.AllocatedBytes
+	}
+	let plan = reclaim.PlanOf(setup, 5, now)
+	let forced = reclaim.Chosen(reclaim.Restore(reclaim.Saved{Report: report, Config: setup.ConfigDigest, MadeUnix: now}) catch {
+	case reclaim.BadPlan:
+		return false
+	}, reclaim.Force, plan.Guard, plan.Policy)
+	memory.Write(h.Disk, root+"/01/old1-a", text+"01/old1-a") catch {
+	case memory.Broken:
+		return false
+	}
+	let applied = applyAt(h, setup, store, reclaim.ApplyAsk{Plan: report.Plan, Yes: true, Force: false, DryRun: false, Items: []string{id}}, NewRemover(h.Disk, h.Disk, h.Disk, h.Disk, plan.Guard), now+60) catch {
+	case reclaim.NoPlan, reclaim.StalePlan, reclaim.BadPlan, reclaim.NeedsConsent, reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
+		return false
+	}
+	let r = applied.Results
+	let removed = r.Len() == 1 && r[0].Outcome == "removed" && r[0].Files == 2 && r[0].Own == expect
+	let kept = memory.Has(h.Disk, root+"/01/old1-a") && memory.Has(h.Disk, root+"/03/new-a") && memory.Has(h.Disk, root+"/02/notes") && memory.Has(h.Disk, root+"/README")
+	let cut = !memory.Has(h.Disk, root+"/01/old1-d") && !memory.Has(h.Disk, root+"/02/old2-a")
+	item.Files == 3 && item.How == "trim" && !longer && !slices.Contains(forced, id) && removed && kept && cut
 }
 
 // ApplyTakesOnlyWhatItIsTold: on a sample home whose config approves the
@@ -258,7 +503,7 @@ law ApplyTakesOnlyWhatItIsTold(n int, text string) {
 	case reclaim.NoPlan, reclaim.StalePlan, reclaim.BadPlan, reclaim.NeedsConsent, reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
 		return false
 	}
-	let onlyGo = yes.Results.Len() == 1 && yes.Results[0].ID == goBuild && yes.Results[0].Outcome == "removed" && !memory.Has(h.Disk, "/home/u/.cache/go-build") && memory.Has(h.Disk, "/home/u/.cache/c0")
+	let onlyGo = yes.Results.Len() == 1 && yes.Results[0].ID == goBuild && yes.Results[0].Outcome == "removed" && !memory.Has(h.Disk, "/home/u/.cache/go-build/00") && memory.Has(h.Disk, "/home/u/.cache/go-build") && memory.Has(h.Disk, "/home/u/.cache/c0")
 	refused && skipped && onlyGo
 }
 
@@ -268,21 +513,32 @@ func itemOf(r reclaim.Report, id string) reclaim.Item {
 			return it
 		}
 	}
-	reclaim.Item{ID: id, Rule: "", Kind: "", Path: "", Tier: "", How: "", Argv: []string{}, Action: "", Removable: false, Why: "", Allocated: -1, Own: 0, Method: "", Files: 0, Dev: 0, Ino: 0, ModUnix: 0, Pid: 0, StartTicks: 0, Comm: "", RSS: 0, CPUTicks: 0}
+	reclaim.Item{ID: id, Rule: "", Kind: "", Path: "", Tier: "", How: "", Argv: []string{}, Action: "", Removable: false, Why: "", Allocated: -1, Own: 0, Method: "", Files: 0, Dev: 0, Ino: 0, ModUnix: 0, Pid: 0, StartTicks: 0, Comm: "", RSS: 0, CPUTicks: 0, Cutoff: 0}
 }
 
 func sampleSetup(extra string) reclaim.Setup { reclaim.SampleSetup(extra) }
 
 func surveyAndSave(h memory.Home, setup reclaim.Setup, store planfile.Store) reclaim.Report fails reclaim.PlanFailed {
-	with context { fs.Pages: h.Disk, fs.Owns: h.Disk, host.System: h.Table, host.Volumes: h.Table, reclaim.Plans: store } {
-		try reclaim.SurveyPlan(setup, reclaim.SurveyAsk{Processes: 5}, 1000)
+	try surveyAndSaveAt(h, setup, store, 1000)
+}
+
+func surveyAndSaveAt(h memory.Home, setup reclaim.Setup, store planfile.Store, now int) reclaim.Report fails reclaim.PlanFailed {
+	with context { fs.Pages: h.Disk, fs.Owns: h.Disk, host.System: h.Table, host.Volumes: h.Table, reclaim.Links: reclaim.LinksOf(h), reclaim.Plans: store } {
+		try reclaim.SurveyPlan(setup, reclaim.SurveyAsk{Processes: 5}, now)
 	}
 }
 
 func applyWith(h memory.Home, setup reclaim.Setup, store planfile.Store, ask reclaim.ApplyAsk) reclaim.Applied fails reclaim.NoPlan | reclaim.StalePlan | reclaim.BadPlan | reclaim.NeedsConsent | reclaim.Unknown | reclaim.NotRemovable | reclaim.Refused {
-	let plan = reclaim.PlanOf(setup, 5)
-	with context { reclaim.Plans: store, reclaim.Remover: NewRemover(h.Disk, h.Disk, h.Disk, h.Disk, plan.Guard), reclaim.Stopper: noStop, reclaim.Gauge: memGauge{disk: h.Disk} } {
-		try reclaim.ApplyPlan(setup, ask, 1060)
+	try applyBy(h, setup, store, ask, NewRemover(h.Disk, h.Disk, h.Disk, h.Disk, reclaim.PlanOf(setup, 5, 1060).Guard))
+}
+
+func applyBy(h memory.Home, setup reclaim.Setup, store planfile.Store, ask reclaim.ApplyAsk, remover reclaim.Remover) reclaim.Applied fails reclaim.NoPlan | reclaim.StalePlan | reclaim.BadPlan | reclaim.NeedsConsent | reclaim.Unknown | reclaim.NotRemovable | reclaim.Refused {
+	try applyAt(h, setup, store, ask, remover, 1060)
+}
+
+func applyAt(h memory.Home, setup reclaim.Setup, store planfile.Store, ask reclaim.ApplyAsk, remover reclaim.Remover, now int) reclaim.Applied fails reclaim.NoPlan | reclaim.StalePlan | reclaim.BadPlan | reclaim.NeedsConsent | reclaim.Unknown | reclaim.NotRemovable | reclaim.Refused {
+	with context { reclaim.Plans: store, reclaim.Remover: remover, reclaim.Stopper: noStop, reclaim.Gauge: memGauge{disk: h.Disk} } {
+		try reclaim.ApplyPlan(setup, ask, now)
 	}
 }
 
@@ -312,7 +568,7 @@ func byPathTrees(s reclaim.Surveyed) []reclaim.Candidate {
 				trees = trees.Append(c)
 			case reclaim.Proc:
 			}
-		case reclaim.ByCommand, reclaim.Held:
+		case reclaim.ByCommand, reclaim.Contents, reclaim.Trim, reclaim.Held:
 		}
 	}
 	trees
@@ -343,11 +599,7 @@ func applyOne(h memory.Home, plan reclaim.Plan, s reclaim.Surveyed, c reclaim.Ca
 
 func samplePlan() reclaim.Plan { reclaim.SamplePlan(reclaim.SampleConfig()) }
 
-func surveyOf(h memory.Home, plan reclaim.Plan) reclaim.Surveyed {
-	with context { fs.Pages: h.Disk, fs.Owns: h.Disk, host.System: h.Table, host.Volumes: h.Table } {
-		reclaim.Survey(plan)
-	}
-}
+func surveyOf(h memory.Home, plan reclaim.Plan) reclaim.Surveyed { reclaim.SurveyHome(h, plan) }
 
 // atLeastTwo is a cache count of 2 to 6 from any n.
 func atLeastTwo(n int) int { if n < 0 { 2 } else { n%5 + 2 } }

@@ -17,6 +17,7 @@
 import exec
 import fs
 import github.com/cevr/reclaim/disk
+import github.com/cevr/reclaim/links
 import github.com/cevr/reclaim/planfile
 import github.com/cevr/reclaim/reclaim
 import github.com/cevr/reclaim/reclaim/reclaimmcp
@@ -127,20 +128,35 @@ func printReport(r reclaim.Report) needs io.Stdout {
 	for x in r.Refused {
 		io.Stdout.Println("  never touched: \(x)")
 	}
+	for k in r.NotCaches {
+		io.Stdout.Println("  not a \(k.Rule) cache: \(k.Path): \(k.Why)")
+	}
 	for p in r.Problems {
 		io.Stdout.Println("  unread: \(p)")
 	}
 }
 
 func printApplied(a reclaim.Applied) needs io.Stdout {
-	let kind = if a.DryRun { "dry run" } else { "applied" }
-	io.Stdout.Println("plan \(a.Plan), \(kind): \(a.Results.Len()) items, expected \(human(a.Expected)), the volume gained \(human(a.Freed))")
+	if a.DryRun {
+		io.Stdout.Println("plan \(a.Plan), dry run: \(a.Results.Len()) items, expected \(human(a.Expected))")
+	} else {
+		io.Stdout.Println("plan \(a.Plan), applied: \(a.Results.Len()) items, expected \(human(a.Expected)), removed \(human(a.Removed))")
+	}
 	for d in a.Results {
-		let freed = if d.Measured { "\tfreed \(human(d.Freed))" } else { "" }
-		io.Stdout.Println("  \(d.Outcome)\t\(d.ID)\t\(d.Detail)\(freed)")
+		let removed = if d.Outcome == "removed" { "\tremoved \(human(d.Own)) (\(human(d.Allocated)) allocated, \(d.Files) files)" } else { "" }
+		io.Stdout.Println("  \(d.Outcome)\t\(d.ID)\t\(d.Detail)\(removed)")
 	}
 	for r in a.ByRule {
-		io.Stdout.Println("  rule \(r.Rule): \(r.Removed) removed, expected \(human(r.Expected)), freed \(human(r.Freed))")
+		io.Stdout.Println("  rule \(r.Rule): \(r.Items) items, expected \(human(r.Expected)), removed \(human(r.Removed))")
+	}
+	for v in a.Volumes {
+		let mark = match v.Mark {
+		case reclaim.Accounted:
+			"within what was removed"
+		case reclaim.Moved as m:
+			"the volume changed under the apply by \(human(m.By))"
+		}
+		io.Stdout.Println("  volume \(v.Volume): gained \(human(v.Gained)), \(mark)")
 	}
 }
 
@@ -271,16 +287,17 @@ func main() fails os.Exit needs os.Ambient {
 	let (setup, plans) = with context { fs.Files: files } {
 		try setupOf()
 	}
-	let guard = reclaim.PlanOf(setup, 0).Guard
+	let guard = reclaim.PlanOf(setup, 0, 0).Guard
 	let s = service.New(setup, service.Providers{
 		Pages:   files,
 		Owns:    files,
 		System:  table,
 		Volumes: table,
+		Links:   links.NewHost(files),
 		Plans:   planfile.NewStore(files, files, plans),
 		Remover: disk.NewRemover(files, files, files, files, guard),
 		Stopper: stop.NewSignal(table, runner),
-		Gauge:   statfs.NewGauge(table, runner),
+		Gauge:   statfs.NewGauge(table, table, runner),
 		Clock:   time.NewHost(),
 	})
 	with context { io.Stdout: io.NewHost() } {

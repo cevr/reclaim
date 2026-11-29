@@ -17,17 +17,23 @@ type SurveyAsk { Processes int }
 type ApplyAsk { Plan string, Yes bool, Force bool, DryRun bool, Items []string }
 
 // Done is one item of an apply: its outcome's name (removed, would,
-// stale, blocked, skipped, failed), why, the bytes the survey expected
-// and the bytes its volume gained (when measured).
-type Done { ID string, Rule string, Outcome string, Detail string, Expected int, Freed int, Measured bool }
+// stale, blocked, skipped, failed), why, the bytes the survey expected,
+// and, when removed, the exclusive and allocated bytes and the files the
+// item held, measured from the item itself at its removal.
+type Done { ID string, Rule string, Outcome string, Detail string, Expected int, Own int, Allocated int, Files int }
 
-// RuleFreed is one rule's share of an apply: its items removed, the
-// bytes expected and the bytes the volume gained.
-type RuleFreed { Rule string, Removed int, Expected int, Freed int }
+// RuleShare is one rule's share of an apply: its items removed (or, in a
+// dry run, that would be), the bytes the survey expected of them, and the
+// exclusive bytes measured from them as they were removed (0 in a dry
+// run).
+type RuleShare { Rule string, Items int, Expected int, Removed int }
 
-// Applied is an apply's receipt: every item, each rule's share and the
-// totals. Freed is what the volume gained, read around each removal.
-type Applied { Plan string, DryRun bool, Results []Done, ByRule []RuleFreed, Expected int, Freed int }
+// Applied is an apply's receipt: every item, each rule's share, the
+// totals of the items removed or (dry run) to be removed, and each
+// volume's gain over the whole apply, marked Moved when other writers
+// changed the volume under it. On an unchanged host a dry run's Expected
+// is what the apply then removes (DryExpectsWhatApplyRemoves).
+type Applied { Plan string, DryRun bool, Results []Done, ByRule []RuleShare, Expected int, Removed int, Volumes []VolumeGain }
 
 // NoPlan is the failure of an apply of a plan id no survey on this host
 // saved.
@@ -49,7 +55,9 @@ type Reclaimer {
 	Survey(ask SurveyAsk) Report fails PlanFailed,
 	// Apply removes the items of a saved plan: with yes the rules the
 	// config approves unattended, with force every regenerable rule, or
-	// the plan items whose ids items names (with yes); dryRun says what it would do and removes nothing.
+	// the plan items whose ids items names (with yes); a Go cache's trims
+	// (ids ending :trim-5d and the like) are taken by id only. dryRun says
+	// what it would do and removes nothing.
 	// An item that changed since the survey is skipped as stale; a
 	// never-touch path is never removed.
 	Apply(ask ApplyAsk) Applied fails NoPlan | StalePlan | BadPlan | NeedsConsent | Unknown | NotRemovable | Refused,
@@ -76,15 +84,15 @@ func NewSetup(home Path, tmp Path, configText string, kept []Path, selfPid int) 
 	Setup{Home: home, Tmp: tmp, Config: c, ConfigDigest: Digest(parts), Kept: kept, SelfPid: selfPid}
 }
 
-// PlanOf is the survey plan of setup listing processes processes.
-func PlanOf(setup Setup, processes int) Plan {
-	NewPlan(setup.Home, setup.Tmp, setup.Config, setup.Kept, setup.SelfPid, if processes > 0 { processes } else { 15 })
+// PlanOf is the survey plan of setup listing processes processes, at now.
+func PlanOf(setup Setup, processes int, now int) Plan {
+	NewPlan(setup.Home, setup.Tmp, setup.Config, setup.Kept, setup.SelfPid, if processes > 0 { processes } else { 15 }, now)
 }
 
 // SurveyPlan surveys the host and saves the plan, made at now (Unix
 // seconds).
-func SurveyPlan(setup Setup, ask SurveyAsk, now int) Report fails PlanFailed needs fs.Pages | fs.Owns | host.System | host.Volumes | Plans {
-	let r = ReportOf(Survey(PlanOf(setup, ask.Processes)))
+func SurveyPlan(setup Setup, ask SurveyAsk, now int) Report fails PlanFailed needs fs.Pages | fs.Owns | host.System | host.Volumes | Links | Plans {
+	let r = ReportOf(Survey(PlanOf(setup, ask.Processes, now)))
 	try Plans.Save(Saved{Report: r, Config: setup.ConfigDigest, MadeUnix: now})
 	r
 }
@@ -102,7 +110,7 @@ func ApplyPlan(setup Setup, ask ApplyAsk, now int) Applied fails NoPlan | StaleP
 	}
 	let saved = try Plans.Load(ask.Plan)
 	let s = try Fresh(saved, ask.Plan, setup.ConfigDigest, now)
-	let plan = PlanOf(setup, 0)
+	let plan = PlanOf(setup, 0, now)
 	let ids = if ask.Items.Len() > 0 {
 		ask.Items
 	} else if ask.Force {
@@ -116,41 +124,48 @@ func ApplyPlan(setup Setup, ask ApplyAsk, now int) Applied fails NoPlan | StaleP
 	AppliedOf(ask.Plan, ask.DryRun, Apply(a, plan.Guard, !ask.DryRun))
 }
 
-// AppliedOf is receipt as an agent reads it, with each rule's share.
+// AppliedOf is receipt as an agent reads it, with each rule's share of
+// the items removed or, in a dry run, that would be.
 func AppliedOf(plan string, dryRun bool, receipt Receipt) Applied {
 	let mut done = []Done{}
 	let mut rules = []string{}
-	let mut byRule = Map[string, RuleFreed]{}
+	let mut byRule = Map[string, RuleShare]{}
 	let mut expected = 0
-	let mut freed = 0
+	let mut removed = 0
 	for r in receipt.Results {
 		let name, detail = outcomeOf(r.Outcome)
-		done = done.Append(Done{ID: r.ID, Rule: r.Rule, Outcome: name, Detail: detail, Expected: r.Expected, Freed: r.Freed, Measured: r.Measured})
-		if name != "removed" {
+		let (own, allocated, files) = match r.Outcome {
+		case Removed as x:
+			(x.Own, x.Allocated, x.Files)
+		case WouldRemove, Stale, Blocked, Skipped, Broke:
+			(0, 0, 0)
+		}
+		done = done.Append(Done{ID: r.ID, Rule: r.Rule, Outcome: name, Detail: detail, Expected: r.Expected, Own: own, Allocated: allocated, Files: files})
+		if name != "removed" && name != "would" {
 			continue
 		}
 		if !slices.Contains(rules, r.Rule) {
 			rules = rules.Append(r.Rule)
 		}
 		let now = match byRule.Get(r.Rule) {
-		case option.Some[RuleFreed] as got:
+		case option.Some[RuleShare] as got:
 			got.Value
 		case option.None:
-			RuleFreed{Rule: r.Rule, Removed: 0, Expected: 0, Freed: 0}
+			RuleShare{Rule: r.Rule, Items: 0, Expected: 0, Removed: 0}
 		}
-		byRule[r.Rule] = RuleFreed{..now, Removed: now.Removed + 1, Expected: now.Expected + r.Expected, Freed: now.Freed + r.Freed}
+		byRule[r.Rule] = RuleShare{..now, Items: now.Items + 1, Expected: now.Expected + r.Expected, Removed: now.Removed + own}
 		expected = expected + r.Expected
-		freed = freed + r.Freed
+		removed = removed + own
 	}
-	let mut shares = []RuleFreed{}
+	let mut shares = []RuleShare{}
 	for rule in rules {
 		match byRule.Get(rule) {
-		case option.Some[RuleFreed] as got:
+		case option.Some[RuleShare] as got:
 			shares = shares.Append(got.Value)
 		case option.None:
 		}
 	}
-	Applied{Plan: plan, DryRun: dryRun, Results: done, ByRule: shares, Expected: expected, Freed: freed}
+	Applied{Plan: plan, DryRun: dryRun, Results: done, ByRule: shares, Expected: expected, Removed: removed, Volumes: receipt.Volumes}
 }
 
 func outcomeOf(o Outcome) (string, string) {

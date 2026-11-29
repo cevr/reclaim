@@ -6,8 +6,13 @@ import fs
 type Tier = Regenerable{} | Costly{} | UserData{}
 
 // How is the way a candidate would be reclaimed: by the owning tool's
-// command, by removing the exact path, or not at all (Held, with why).
-type How = ByCommand{Argv []string} | ByPath{} | Held{Reason string}
+// command; by removing the exact path; by removing what is inside the
+// path and keeping the folder (Contents: a tool's cache folder, which may
+// be the target of a link the tool reads it through, so the folder stays
+// for the tool to fill again); by removing the Go build cache entries
+// last used before Cutoff (Unix seconds), as Go's own trim removes them
+// past its five days (Trim); or not at all (Held, with why).
+type How = ByCommand{Argv []string} | ByPath{} | Contents{} | Trim{Cutoff int} | Held{Reason string}
 
 // Method says what a storage figure counts: Exclusive is the allocated
 // bytes no other file shares (read from the extent map), Blocks the
@@ -34,7 +39,7 @@ type Candidate { ID string, Rule string, Target Target, Tier Tier, How How, Why 
 // Removable reports whether c has a way to be reclaimed at all.
 func Removable(c Candidate) bool {
 	match c.How {
-	case ByCommand, ByPath:
+	case ByCommand, ByPath, Contents, Trim:
 		true
 	case Held:
 		false

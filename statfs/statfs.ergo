@@ -1,23 +1,28 @@
 // Package statfs is the reclaim.Gauge of the host: the free bytes the
 // kernel reports for the volume holding a path (statfs), read after
 // `sync -f` has made the file system commit what a removal freed (btrfs
-// and others release extents at their next commit).
+// and others release extents at their next commit), named by the mount's
+// source so that two mounts of one pool are one volume.
 
 import exec
 import github.com/cevr/reclaim/reclaim
 import option
 import os/host
 
-// Gauge reads volumes through table, syncing through runner.
-type Gauge { table host.System, runner exec.Runner } implements reclaim.Gauge
+// Gauge reads volumes through table and mounts, syncing through runner.
+type Gauge { table host.System, mounts host.Volumes, runner exec.Runner } implements reclaim.Gauge
 
-// NewGauge is the gauge over table and runner.
-func NewGauge(table host.System, runner exec.Runner) Gauge { Gauge{table: table, runner: runner} }
+// NewGauge is the gauge over table, mounts and runner.
+func NewGauge(table host.System, mounts host.Volumes, runner exec.Runner) Gauge { Gauge{table: table, mounts: mounts, runner: runner} }
 
 // FreeBytes is the free bytes of path's volume after a sync of it, or
-// None when the volume cannot be read: a receipt then says the item's
-// freed bytes were not measured, never a guess.
-func FreeBytes(g Gauge, path string) option.Option[int] {
+// None when the volume cannot be read: a receipt then has no gain for
+// it, never a guess.
+func FreeBytes(g Gauge, path string) option.Option[reclaim.Free] {
+	let m = g.mounts.MountForPath(path) catch {
+	case host.Unavailable, host.NotFound, host.Malformed:
+		return option.None
+	}
 	let synced = g.runner.Run(exec.New("sync", []string{"-f", path})) catch {
 	case exec.NotFound, exec.Denied, exec.Failed:
 		return option.None
@@ -32,5 +37,6 @@ func FreeBytes(g Gauge, path string) option.Option[int] {
 	if st.Volumes.Len() != 1 {
 		return option.None
 	}
-	option.Some[int]{Value: int(st.Volumes[0].FreeBytes)}
+	let name = if m.Info.Source == "" { m.Info.DeviceID } else { m.Info.Source }
+	option.Some[reclaim.Free]{Value: reclaim.Free{Volume: name, Bytes: int(st.Volumes[0].FreeBytes)}}
 }

@@ -17,9 +17,11 @@ let pageLimit = 1024
 // file it cannot measure makes the figure Blocks). The tally holds a page
 // of children and the folders still to read, never an entry per file, so
 // a folder of millions of files costs one page. It stops at the first
-// name the guard protects.
-func Measure(g Guard, root Path, exclusive bool) Measured fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | fs.Owns {
-	let t = try fs.TallyTree(root.text, fs.TallyOptions{Exclusive: exclusive, Stop: g.names, StopPrefixes: []string{".env."}, PageLimit: pageLimit})
+// name the guard protects; in a Regenerable cache (cache), at a secret
+// name only when it is a file (StopNames).
+func Measure(g Guard, root Path, exclusive bool, cache bool) Measured fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | fs.Owns {
+	let (stop, files) = StopNames(g, cache)
+	let t = try fs.TallyTree(root.text, fs.TallyOptions{Exclusive: exclusive, Stop: stop, StopPrefixes: []string{".env."}, StopFiles: files, PageLimit: pageLimit})
 	let size = if t.Measured { Size{Allocated: t.Allocated, Own: t.Exclusive, Method: Exclusive, Files: t.Files} } else { Size{Allocated: t.Allocated, Own: t.Allocated, Method: Blocks, Files: t.Files} }
 	match t.Stopped {
 	case option.Some[string] as at:

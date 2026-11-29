@@ -1,0 +1,103 @@
+import fs
+import option
+
+// Measured is what one walk of a tree found: its Size, the folders it
+// could not read, and the guard's refusal of a protected name inside it
+// (a tree that holds one is never a candidate).
+type Measured { Size Size, Unreadable int, Refusal option.Option[Refusal] }
+
+// Measure walks the tree at root on its own file system without following
+// links and sums it: allocated bytes (a hard-linked file once), files,
+// and with exclusive the bytes no other file shares (any file it cannot
+// measure makes the figure Blocks). It keeps only the folders still to
+// read, never an entry per file, so its memory is the depth and width of
+// the folders, not the size of the tree (the 2026-11-29 survey of this
+// host held every entry and reached its 4 GiB bound). It stops at the
+// first protected name.
+func Measure(g Guard, root Path, exclusive bool) Measured fails fs.NotFound | fs.Denied | fs.Failed needs fs.Scans | fs.Owns {
+	let top = try fs.Scans.ReadEntry(root.text)
+	let dev = fs.Dev(top.ID)
+	let mut alloc = top.AllocatedBytes
+	let mut own = top.AllocatedBytes
+	let mut measured = exclusive
+	let mut files = 0
+	let mut unreadable = 0
+	let mut seen = Map[fs.FileID, bool]{}
+	let mut stack = []string{}
+	match top.Kind {
+	case fs.DirEntry:
+		stack = stack.Append(root.text)
+	case fs.FileEntry, fs.SymlinkEntry, fs.OtherEntry:
+		files = 1
+		if exclusive {
+			let o = fs.Owns.ReadOwnership(root.text) catch {
+			case fs.NotFound, fs.Denied, fs.Failed:
+				unmeasured()
+			}
+			match o.Method {
+			case fs.Extents:
+				own = fs.Exclusive(o)
+			case fs.Unmeasured:
+				measured = false
+			}
+		}
+	}
+	for stack.Len() > 0 {
+		let dir = stack[stack.Len()-1]
+		stack = stack[0 : stack.Len()-1]
+		let children = fs.Scans.ReadDirEntries(dir) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			unreadable = unreadable + 1
+			continue
+		}
+		for c in children {
+			let path = dir + "/" + c.Name
+			match ProtectsName(g, root, c.Name, path) {
+			case option.Some[Refusal] as hit:
+				return Measured{Size: Size{Allocated: alloc, Own: own, Method: Blocks, Files: files}, Unreadable: unreadable, Refusal: hit}
+			case option.None:
+			}
+			let e = c.Entry
+			if fs.Dev(e.ID) != dev {
+				continue
+			}
+			match e.Kind {
+			case fs.DirEntry:
+				alloc = alloc + e.AllocatedBytes
+				own = own + e.AllocatedBytes
+				stack = stack.Append(path)
+			case fs.FileEntry, fs.SymlinkEntry, fs.OtherEntry:
+				if e.Nlink > 1 {
+					if seen.Get(e.ID) != option.None {
+						continue
+					}
+					seen[e.ID] = true
+				}
+				files = files + 1
+				alloc = alloc + e.AllocatedBytes
+				match e.Kind {
+				case fs.FileEntry:
+					if measured && e.AllocatedBytes > 0 {
+						let o = fs.Owns.ReadOwnership(path) catch {
+						case fs.NotFound, fs.Denied, fs.Failed:
+							unmeasured()
+						}
+						match o.Method {
+						case fs.Extents:
+							own = own + fs.Exclusive(o)
+						case fs.Unmeasured:
+							measured = false
+						}
+					}
+				case fs.DirEntry, fs.SymlinkEntry, fs.OtherEntry:
+					own = own + e.AllocatedBytes
+				}
+			}
+		}
+	}
+	let size = if measured { Size{Allocated: alloc, Own: own, Method: Exclusive, Files: files} } else { Size{Allocated: alloc, Own: alloc, Method: Blocks, Files: files} }
+	Measured{Size: size, Unreadable: unreadable, Refusal: option.None}
+}
+
+// unmeasured is the Ownership of a file that could not be measured.
+func unmeasured() fs.Ownership { fs.Ownership{Allocated: 0, Shared: 0, Method: fs.Unmeasured} }

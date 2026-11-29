@@ -1,0 +1,357 @@
+import fs
+import github.com/cevr/reclaim/memory
+import option
+import os/host
+import slices
+import strconv
+import strings
+
+// Plan is what a survey reads: the catalog, the home, the never-touch
+// list, the owner's policy, the processes the host holds, the surveying
+// process's own pid (never listed) and how many processes to list.
+type Plan {
+	Rules        []Rule,
+	Home         Path,
+	Guard        Guard,
+	Policy       Policy,
+	Hold         []string,
+	SelfPid      int,
+	ProcessLimit int,
+}
+
+// NewPlan is the plan of a host whose home is home and temp folder tmp,
+// with its config c and the paths sessions keep.
+func NewPlan(home Path, tmp Path, c Config, kept []Path, selfPid int, processLimit int) Plan {
+	Plan{
+		Rules:        LinuxCatalog(c.Scratch, tmp),
+		Home:         home,
+		Guard:        NewGuard(home, c, kept),
+		Policy:       PolicyOf(c),
+		Hold:         c.Hold,
+		SelfPid:      selfPid,
+		ProcessLimit: processLimit,
+	}
+}
+
+// Surveyed is one survey's result: its candidates, the protected paths it
+// met and did not list, and what it could not read. Its field made is
+// unexported, so only Survey builds one, and Approve takes only a
+// Surveyed: an approval names only what a survey listed.
+type Surveyed {
+	made       bool,
+	Candidates []Candidate,
+	Refused    []Refusal,
+	Problems   []string,
+}
+
+// sharingFileSystems are the file system types whose files can share
+// extents (reflinks, snapshots), where the bytes a removal frees are read
+// from each file's extent map.
+let sharingFileSystems = []string{"btrfs", "xfs", "bcachefs", "ocfs2"}
+
+// protectedProcesses are processes the tool never offers to stop: the
+// init system, remote access, terminal multiplexers and container
+// daemons; a host adds its own with `hold` lines in its config.
+let protectedProcesses = []string{"systemd", "init", "sshd", "tailscaled", "tmux", "screen", "dockerd", "containerd"}
+
+// Survey lists what plan's catalog finds on the file system and the
+// processes that hold the most memory. Its row has no fs.Writes and no
+// remover: a survey cannot change the disk (L1), and the law
+// SurveyChangesNothing holds it for every provider.
+func Survey(plan Plan) Surveyed needs fs.Scans | fs.Owns | host.System | host.Volumes {
+	let mut out = Surveyed{made: true, Candidates: []Candidate{}, Refused: []Refusal{}, Problems: []string{}}
+	let mut roots = []string{}
+	for r in plan.Rules {
+		let root = RootOf(r, plan.Home) catch {
+		case BadPath as b:
+			out.Problems = out.Problems.Append("rule \(r.Name): \(b.Text): \(b.Reason)")
+			continue
+		}
+		roots = roots.Append(root.text)
+	}
+	let mut listed = Map[string, bool]{}
+	for i, r in plan.Rules {
+		let root = RootOf(r, plan.Home) catch {
+		case BadPath:
+			continue
+		}
+		if listed.Get(root.text) != option.None {
+			continue
+		}
+		listed[root.text] = true
+		match r.Spread {
+		case Whole:
+			surveyTree(plan, r, root, &out)
+		case EachChild:
+			let children = fs.Scans.ReadDirEntries(root.text) catch {
+			case fs.NotFound:
+				continue
+			case fs.Denied, fs.Failed:
+				out.Problems = out.Problems.Append("cannot list \(root.text)")
+				continue
+			}
+			for child in children {
+				let p = Join(root, child.Name) catch {
+				case BadPath:
+					continue
+				}
+				if claimedElsewhere(roots, i, p.text) || listed.Get(p.text) != option.None {
+					continue
+				}
+				listed[p.text] = true
+				surveyTree(plan, r, p, &out)
+			}
+		}
+	}
+	let procs = surveyProcesses(plan) catch {
+	case host.Unavailable, host.Malformed:
+		out.Problems = out.Problems.Append("cannot read the process table")
+		[]Candidate{}
+	}
+	out.Candidates = slices.SortFunc(out.Candidates, byOwnDescending).Concat(procs)
+	out
+}
+
+// PlanID is the digest of s: each candidate's id and the state the survey
+// saw (identity, time, size, files; a process's start and memory). An
+// agent passes it back to apply that list: a plan whose items changed
+// has another id (owner, 2026-11-28: agent-first, never blocking on a
+// human).
+func PlanID(s Surveyed) string {
+	let mut h uint64 = 14695981039346656037
+	for c in s.Candidates {
+		h = fnv(h, c.ID)
+		h = fnv(h, stateOf(c))
+	}
+	"p" + strings.FromBytes(strconv.AppendUint([]byte{}, h, 16))
+}
+
+// stateOf is the observed state of c that PlanID digests.
+func stateOf(c Candidate) string {
+	match c.Target {
+	case Tree as t:
+		"\(fs.Dev(t.Identity.ID)):\(fs.Ino(t.Identity.ID)):\(t.Identity.ModUnix):\(t.Size.Allocated):\(t.Size.Files)"
+	case Proc as p:
+		"\(p.StartTicks):\(p.RSSBytes)"
+	}
+}
+
+func fnv(h uint64, s string) uint64 {
+	let mut x = h
+	for b in s.Bytes() {
+		x = (x ^ uint64(b)) * uint64(1099511628211)
+	}
+	(x ^ uint64(10)) * uint64(1099511628211)
+}
+
+// claimedElsewhere reports whether p is the root of another rule than the
+// one at index self, or holds one: that rule lists it, not this one.
+func claimedElsewhere(roots []string, self int, p string) bool {
+	for j, other in roots {
+		if j != self && Within(other, p) {
+			return true
+		}
+	}
+	false
+}
+
+// surveyTree sizes the tree at p and lists it, or records why it is not
+// listed. A protected path is never sized.
+func surveyTree(plan Plan, r Rule, p Path, out mut Surveyed) needs fs.Scans | fs.Owns | host.Volumes {
+	match Protects(plan.Guard, p) {
+	case option.Some[Refusal] as hit:
+		out.Refused = out.Refused.Append(hit.Value)
+		return
+	case option.None:
+	}
+	let root = fs.Scans.ReadEntry(p.text) catch {
+	case fs.NotFound:
+		return
+	case fs.Denied, fs.Failed:
+		out.Problems = out.Problems.Append("cannot read \(p.text)")
+		return
+	}
+	match root.Kind {
+	case fs.SymlinkEntry, fs.OtherEntry:
+		return
+	case fs.FileEntry, fs.DirEntry:
+	}
+	let m = Measure(plan.Guard, p, sharesExtents(p.text)) catch {
+	case fs.NotFound:
+		return
+	case fs.Denied, fs.Failed:
+		out.Problems = out.Problems.Append("cannot read \(p.text)")
+		return
+	}
+	match m.Refusal {
+	case option.Some[Refusal] as hit:
+		out.Refused = out.Refused.Append(hit.Value)
+		return
+	case option.None:
+	}
+	let size = m.Size
+	let why = if m.Unreadable > 0 { "\(r.Why) (\(m.Unreadable) folders unreadable: size is a lower bound)" } else { r.Why }
+	out.Candidates = out.Candidates.Append(Candidate{
+		ID:     "\(r.Name):\(p.text)",
+		Rule:   r.Name,
+		Target: Tree{Path: p, Size: size, Identity: Identity{ID: root.ID, ModUnix: root.ModTime.UnixSeconds()}},
+		Tier:   r.Tier,
+		How:    r.How,
+		Why:    why,
+	})
+}
+
+// sharesExtents reports whether the file system holding path can share
+// extents between files; when the mount table cannot say, it answers
+// true, so a survey measures rather than guesses.
+func sharesExtents(path string) bool needs host.Volumes {
+	let m = host.Volumes.MountForPath(path) catch {
+	case host.Unavailable, host.NotFound, host.Malformed:
+		return true
+	}
+	slices.Contains(sharingFileSystems, m.Info.FSType)
+}
+
+// surveyProcesses lists the plan's ProcessLimit processes with the most
+// resident memory. A protected process, and the surveying process, is
+// Held; under ListOnly every process is.
+func surveyProcesses(plan Plan) []Candidate fails host.Unavailable | host.Malformed needs host.System {
+	let all = try host.System.Processes()
+	let mut live = []host.Process{}
+	for p in all {
+		if p.RSSBytes > int64(0) {
+			live = live.Append(p)
+		}
+	}
+	let ranked = slices.SortFunc(live, byRSSDescending)
+	let mut out = []Candidate{}
+	for p in ranked {
+		if out.Len() >= plan.ProcessLimit {
+			break
+		}
+		out = out.Append(Candidate{
+			ID:     "proc:\(p.PID):\(p.StartTicks)",
+			Rule:   "process",
+			Target: Proc{Pid: p.PID, StartTicks: p.StartTicks, Comm: p.Comm, Cmdline: strings.Join(p.Cmdline, " "), RSSBytes: p.RSSBytes, CPUTicks: host.CPUTicks(p)},
+			Tier:   Costly,
+			How:    processHow(plan, p),
+			Why:    "\(p.Threads) threads, \(p.RSSBytes / int64(1048576)) MiB resident",
+		})
+	}
+	out
+}
+
+// processHow is how a listed process would be reclaimed under the plan.
+func processHow(plan Plan, p host.Process) How {
+	if p.PID == 1 || p.PID == plan.SelfPid || slices.Contains(protectedProcesses, p.Comm) || slices.Contains(plan.Hold, p.Comm) {
+		return Held{Reason: "a process the tool never stops"}
+	}
+	match plan.Policy.Processes {
+	case ListOnly:
+		Held{Reason: "processes are listed only (policy)"}
+	case StopApproved:
+		ByCommand{Argv: []string{"kill", "-TERM", strconv.Itoa(p.PID)}}
+	}
+}
+
+func ownOf(c Candidate) int {
+	match c.Target {
+	case Tree as t:
+		t.Size.Own
+	case Proc:
+		0
+	}
+}
+
+func byOwnDescending(a Candidate, b Candidate) int {
+	let x = ownOf(a)
+	let y = ownOf(b)
+	if x > y { -1 } else if x < y { 1 } else { strings.Compare(a.ID, b.ID) }
+}
+
+func byRSSDescending(a host.Process, b host.Process) int {
+	if a.RSSBytes > b.RSSBytes { -1 } else if a.RSSBytes < b.RSSBytes { 1 } else { a.PID - b.PID }
+}
+
+// SurveyChangesNothing (L1): on a sample home, every path, its size,
+// identity, time and text are the same after a survey as before.
+law SurveyChangesNothing(n int, text string) {
+	let h = memory.NewHome(n, text) catch {
+	case memory.Broken:
+		return false
+	}
+	let before = memory.Snapshot(h.Disk)
+	let _ = surveyOf(h)
+	before == memory.Snapshot(h.Disk)
+}
+
+// SurveyListsOnlyAllowed (L3): a survey of a sample home lists no path the
+// guard refuses, records the run state and the scratch checkout as refused
+// (a tree holding .git is refused whole), measures the
+// reflinked pair of the Go cache by its exclusive bytes, and holds every
+// process under the default policy.
+law SurveyListsOnlyAllowed(n int, text string) {
+	let h = memory.NewHome(n, text) catch {
+	case memory.Broken:
+		return false
+	}
+	let plan = samplePlan()
+	let s = surveyOf(h)
+	let mut ok = true
+	let mut goCache = false
+	for c in s.Candidates {
+		match c.Target {
+		case Tree as t:
+			ok = ok && !Forbids(plan.Guard, t.Path)
+			if c.Rule == "go-build" {
+				goCache = t.Size.Method == Exclusive && t.Size.Own < t.Size.Allocated
+			}
+		case Proc:
+			ok = ok && !Removable(c)
+		}
+	}
+	let mut refused = Map[string, bool]{}
+	for r in s.Refused {
+		refused[r.Path] = true
+	}
+	ok && goCache && refused.Get("/home/u/.cache/run-state") != option.None && refused.Get("/tmp/opencode/repo") != option.None
+}
+
+// PlanIDTracksState: two surveys of an unchanged home have one plan id;
+// a write into a listed tree gives another.
+law PlanIDTracksState(n int, text string) {
+	let h = memory.NewHome(n, text) catch {
+	case memory.Broken:
+		return false
+	}
+	let first = PlanID(surveyOf(h))
+	let same = first == PlanID(surveyOf(h))
+	h.Disk.WriteFile("/home/u/.cache/go-build/00/c", text+"more") catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return false
+	}
+	same && first != PlanID(surveyOf(h))
+}
+
+// SampleConfig is the config of the sample home: the run state is never
+// touched, /tmp/opencode is scratch.
+func SampleConfig() Config {
+	Config{..EmptyConfig(), Never: []Path{Path{text: "/home/u/.cache/run-state"}}, Scratch: []Path{Path{text: "/tmp/opencode"}}}
+}
+
+// SamplePlan is the plan of the sample home of package memory (at
+// /home/u, temp folder /tmp) under config c, as the laws survey it.
+func SamplePlan(c Config) Plan { NewPlan(Path{text: "/home/u"}, Path{text: "/tmp"}, c, []Path{}, 40, 5) }
+
+// samplePlan is SamplePlan of SampleConfig.
+func samplePlan() Plan { SamplePlan(SampleConfig()) }
+
+// surveyOf is the survey of the sample plan on h.
+func surveyOf(h memory.Home) Surveyed { surveyWith(h, samplePlan()) }
+
+// surveyWith is the survey of plan on h.
+func surveyWith(h memory.Home, plan Plan) Surveyed {
+	with context { fs.Scans: h.Disk, fs.Owns: h.Disk, host.System: h.Table, host.Volumes: h.Table } {
+		Survey(plan)
+	}
+}

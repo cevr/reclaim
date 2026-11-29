@@ -1,0 +1,314 @@
+// reclaim lists what on this host can be freed: storage (caches, trash,
+// scratch) and the processes that hold the most memory, and says how
+// each would be reclaimed. It is agent-first: it never asks a question,
+// and every answer is a plan an agent can act on.
+//
+//	reclaim survey [--json] [--processes N]
+//	    list the candidates and print the plan id
+//	reclaim apply --plan ID --dry-run [--ids ID,ID...] [--json]
+//	    survey again, check the plan id, and say what removing the listed
+//	    (or named) candidates would do; nothing is removed
+//
+// This binary is the only place that picks providers: the host's file
+// system and process table, and the dry remover. A removing remover is
+// not bound in this version: apply without --dry-run is refused.
+
+import fs
+import github.com/cevr/reclaim/dry
+import github.com/cevr/reclaim/reclaim
+import io
+import json
+import option
+import os
+import os/host
+import strconv
+import strings
+
+// Usage is the text of a usage failure.
+let Usage = "usage: reclaim survey [--json] [--processes N] | reclaim apply --plan ID --dry-run [--ids ID,ID...] [--json]"
+
+// Command is what the arguments ask for.
+type Command = SurveyCmd{JSON bool, Processes int} | ApplyCmd{Plan string, IDs []string, DryRun bool, JSON bool}
+
+// Parse is the command of args (without the program name).
+func Parse(args []string) Command fails os.Exit {
+	if args.Len() == 0 {
+		return os.Exit{Code: 2, Message: Usage}
+	}
+	let mut asJSON = false
+	let mut processes = 15
+	let mut plan = ""
+	let mut ids = []string{}
+	let mut dryRun = false
+	let mut i = 1
+	for i < args.Len() {
+		let a = args[i]
+		if a == "--json" {
+			asJSON = true
+		} else if a == "--dry-run" {
+			dryRun = true
+		} else if (a == "--processes" || a == "--plan" || a == "--ids") && i+1 < args.Len() {
+			let v = args[i+1]
+			i = i + 1
+			if a == "--plan" {
+				plan = v
+			} else if a == "--ids" {
+				ids = strings.Split(v, ",")
+			} else {
+				processes = strconv.Atoi(v) catch {
+				case strconv.Malformed, strconv.OutOfRange:
+					return os.Exit{Code: 2, Message: "reclaim: --processes takes a count\n\(Usage)"}
+				}
+			}
+		} else {
+			return os.Exit{Code: 2, Message: "reclaim: unknown argument \(a)\n\(Usage)"}
+		}
+		i = i + 1
+	}
+	match args[0] {
+	case "survey":
+		SurveyCmd{JSON: asJSON, Processes: processes}
+	case "apply":
+		if plan == "" {
+			return os.Exit{Code: 2, Message: "reclaim: apply needs --plan ID (the id a survey printed)\n\(Usage)"}
+		}
+		ApplyCmd{Plan: plan, IDs: ids, DryRun: dryRun, JSON: asJSON}
+	case _:
+		os.Exit{Code: 2, Message: Usage}
+	}
+}
+
+// Line is one candidate as JSON and the table print it.
+type Line {
+	ID        string,
+	Rule      string,
+	Kind      string,
+	Path      string,
+	Pid       int,
+	Tier      string,
+	Own       int,
+	Allocated int,
+	Method    string,
+	Files     int,
+	RSS       int,
+	Action    string,
+	Removable bool,
+	Why       string,
+}
+
+// Report is a survey as JSON: its plan id, its lines, what the guard
+// refused and what could not be read.
+type Report { Plan string, Lines []Line, Refused []string, Problems []string }
+
+// Done is one result of a dry apply as JSON.
+type Done { ID string, Outcome string, Detail string }
+
+// Receipt is a dry apply as JSON.
+type Receipt { Plan string, DryRun bool, Results []Done }
+
+func lineOf(c reclaim.Candidate) Line {
+	let base = Line{ID: c.ID, Rule: c.Rule, Kind: "", Path: "", Pid: 0, Tier: reclaim.TierName(c.Tier), Own: 0, Allocated: 0, Method: "", Files: 0, RSS: 0, Action: reclaim.ActionOf(c), Removable: reclaim.Removable(c), Why: c.Why}
+	match c.Target {
+	case reclaim.Tree as t:
+		Line{..base, Kind: "tree", Path: reclaim.Text(t.Path), Own: t.Size.Own, Allocated: t.Size.Allocated, Method: methodName(t.Size.Method), Files: t.Size.Files}
+	case reclaim.Proc as p:
+		Line{..base, Kind: "process", Path: p.Cmdline, Pid: p.Pid, RSS: int(p.RSSBytes)}
+	}
+}
+
+func methodName(m reclaim.Method) string {
+	match m {
+	case reclaim.Exclusive:
+		"exclusive"
+	case reclaim.Blocks:
+		"blocks"
+	}
+}
+
+func reportOf(s reclaim.Surveyed) Report {
+	let mut lines = []Line{}
+	for c in s.Candidates {
+		lines = lines.Append(lineOf(c))
+	}
+	let mut refused = []string{}
+	for r in s.Refused {
+		refused = refused.Append("\(r.Path): \(r.Why)")
+	}
+	Report{Plan: reclaim.PlanID(s), Lines: lines, Refused: refused, Problems: s.Problems}
+}
+
+// human is n bytes in the largest unit that keeps it at least 1.
+func human(n int) string {
+	if n >= 1<<30 {
+		return "\(n / (1 << 20) / 1024).\(n / (1 << 20) % 1024 * 10 / 1024) GiB"
+	}
+	if n >= 1<<20 {
+		return "\(n / (1 << 20)) MiB"
+	}
+	if n >= 1<<10 {
+		return "\(n / (1 << 10)) KiB"
+	}
+	"\(n) B"
+}
+
+func printTable(r Report) needs io.Stdout {
+	let mut total = 0
+	for l in r.Lines {
+		if l.Kind == "tree" {
+			total = total + l.Own
+		}
+	}
+	io.Stdout.Println("plan \(r.Plan): \(r.Lines.Len()) candidates, \(human(total)) of storage")
+	for l in r.Lines {
+		if l.Kind == "tree" {
+			io.Stdout.Println("  \(human(l.Own))\t\(l.Tier)\t\(l.Method)\t\(l.ID)\t\(l.Action)")
+		} else {
+			io.Stdout.Println("  \(human(l.RSS)) rss\t\(l.Tier)\tpid \(l.Pid)\t\(l.Path)\t\(l.Action)")
+		}
+	}
+	for x in r.Refused {
+		io.Stdout.Println("  never touched: \(x)")
+	}
+	for p in r.Problems {
+		io.Stdout.Println("  unread: \(p)")
+	}
+}
+
+func outcomeOf(o reclaim.Outcome) (string, string) {
+	match o {
+	case reclaim.Removed:
+		("removed", "")
+	case reclaim.WouldRemove as w:
+		("would", w.Action)
+	case reclaim.Stale as s:
+		("stale", s.Why)
+	case reclaim.Blocked as b:
+		("blocked", b.Refusal.Why)
+	case reclaim.Skipped as s:
+		("skipped", s.Why)
+	case reclaim.Broke as b:
+		("failed", b.Reason)
+	}
+}
+
+// keptPaths is every path the files of the config folder's keep.d list,
+// one per line: sessions name there what they still need.
+func keptPaths(dir string) []reclaim.Path needs fs.Files {
+	let names = fs.Files.ReadDir(dir) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return []reclaim.Path{}
+	}
+	let mut out = []reclaim.Path{}
+	for n in names {
+		let text = fs.Files.ReadFile(dir + "/" + n) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			continue
+		}
+		for line in strings.Split(text, "\n") {
+			let p = reclaim.NewPath(strings.TrimSpace(line)) catch {
+			case reclaim.BadPath:
+				continue
+			}
+			out = out.Append(p)
+		}
+	}
+	out
+}
+
+func planOf(cmdProcesses int) reclaim.Plan fails os.Exit needs os.Ambient | fs.Files {
+	let h = os.NewHost()
+	let homeText = h.HomeDir() catch {
+	case os.NoDir:
+		return os.Exit{Code: 1, Message: "reclaim: no home folder"}
+	}
+	let home = reclaim.NewPath(homeText) catch {
+	case reclaim.BadPath as b:
+		return os.Exit{Code: 1, Message: "reclaim: home \(b.Text): \(b.Reason)"}
+	}
+	let tmpText = match h.Getenv("TMPDIR") {
+	case option.Some[string] as t:
+		strings.TrimSuffix(t.Value, "/")
+	case option.None:
+		"/tmp"
+	}
+	let tmp = reclaim.NewPath(if tmpText == "" { "/tmp" } else { tmpText }) catch {
+	case reclaim.BadPath as b:
+		return os.Exit{Code: 1, Message: "reclaim: TMPDIR \(b.Text): \(b.Reason)"}
+	}
+	let configDir = h.ConfigDir() catch {
+	case os.NoDir:
+		reclaim.Text(home) + "/.config"
+	}
+	let dir = configDir + "/reclaim"
+	let text = fs.Files.ReadFile(dir + "/config") catch {
+	case fs.NotFound:
+		""
+	case fs.Denied, fs.Failed:
+		return os.Exit{Code: 1, Message: "reclaim: cannot read \(dir)/config"}
+	}
+	let config = reclaim.ParseConfig(text, home) catch {
+	case reclaim.BadConfig as b:
+		return os.Exit{Code: 2, Message: "reclaim: \(dir)/config:\(b.Line): \(b.Reason): \(b.Text)"}
+	}
+	reclaim.NewPlan(home, tmp, config, keptPaths(dir+"/keep.d"), h.Pid(), cmdProcesses)
+}
+
+func run(command Command) fails os.Exit needs os.Ambient | io.Stdout | fs.Files | fs.Scans | fs.Owns | host.System | host.Volumes | reclaim.Remover {
+	match command {
+	case SurveyCmd as c:
+		let plan = try planOf(c.Processes)
+		let r = reportOf(reclaim.Survey(plan))
+		if c.JSON {
+			io.Stdout.Println(json.Encode(json.Codec[Report]{MaxBytes: 0, MaxDepth: 0}, r))
+		} else {
+			printTable(r)
+		}
+	case ApplyCmd as c:
+		if !c.DryRun {
+			return os.Exit{Code: 2, Message: "reclaim: removal is not built in this version; pass --dry-run to see what apply would do"}
+		}
+		let plan = try planOf(15)
+		let s = reclaim.Survey(plan)
+		let mut ids = c.IDs
+		if ids.Len() == 0 {
+			for cand in s.Candidates {
+				if reclaim.Removable(cand) {
+					ids = ids.Append(cand.ID)
+				}
+			}
+		}
+		let a = reclaim.ApprovePlan(s, c.Plan, ids, plan.Guard, plan.Policy) catch {
+		case reclaim.StalePlan as st:
+			return os.Exit{Code: 3, Message: "reclaim: plan \(st.Plan) is stale: the host now gives plan \(st.Now); survey again"}
+		case reclaim.Unknown as u:
+			return os.Exit{Code: 2, Message: "reclaim: \(u.ID) is not in plan \(c.Plan)"}
+		case reclaim.NotRemovable as n:
+			return os.Exit{Code: 2, Message: "reclaim: \(n.ID) is not removable: \(n.Reason)"}
+		case reclaim.Refused as r:
+			return os.Exit{Code: 2, Message: "reclaim: \(r.ID) is never touched: \(r.Refusal.Why)"}
+		}
+		let receipt = reclaim.Apply(a, plan.Guard)
+		let mut done = []Done{}
+		for res in receipt.Results {
+			let kind, detail = outcomeOf(res.Outcome)
+			done = done.Append(Done{ID: res.ID, Outcome: kind, Detail: detail})
+		}
+		if c.JSON {
+			io.Stdout.Println(json.Encode(json.Codec[Receipt]{MaxBytes: 0, MaxDepth: 0}, Receipt{Plan: c.Plan, DryRun: true, Results: done}))
+		} else {
+			io.Stdout.Println("plan \(c.Plan), dry run: \(done.Len()) items")
+			for d in done {
+				io.Stdout.Println("  \(d.Outcome)\t\(d.ID)\t\(d.Detail)")
+			}
+		}
+	}
+}
+
+func main() fails os.Exit needs os.Ambient {
+	let command = try Parse(os.NewHost().Args())
+	let disk = fs.NewHost()
+	let table = host.NewHost()
+	with context { io.Stdout: io.NewHost(), fs.Files: disk, fs.Scans: disk, fs.Owns: disk, host.System: table, host.Volumes: table, reclaim.Remover: dry.NewRemover() } {
+		try run(command)
+	}
+}

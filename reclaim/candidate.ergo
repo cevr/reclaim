@@ -1,0 +1,54 @@
+import fs
+
+// Tier is how costly a candidate is to get back: Regenerable (a cache a
+// tool rebuilds), Costly (slow or paid to rebuild, or a running process),
+// UserData (the owner's own files).
+type Tier = Regenerable{} | Costly{} | UserData{}
+
+// How is the way a candidate would be reclaimed: by the owning tool's
+// command, by removing the exact path, or not at all (Held, with why).
+type How = ByCommand{Argv []string} | ByPath{} | Held{Reason string}
+
+// Method says what a storage figure counts: Exclusive is the allocated
+// bytes no other file shares (read from the extent map), Blocks the
+// allocated bytes as the file system reports them per file (shared
+// blocks counted in each file).
+type Method = Exclusive{} | Blocks{}
+
+// Size is a tree's allocated bytes, the bytes removing it frees by Method,
+// and how many files it holds.
+type Size { Allocated int, Own int, Method Method, Files int }
+
+// Identity is what a tree's root was at survey time; a remover that finds
+// another identity at the path fails Stale.
+type Identity { ID fs.FileID, ModUnix int64 }
+
+// Target is what a candidate names: a tree of the file system, or a
+// process of the process table (its start time tells a reused pid apart).
+type Target = Tree{Path Path, Size Size, Identity Identity} | Proc{Pid int, StartTicks int64, Comm string, Cmdline string, RSSBytes int64, CPUTicks int64}
+
+// Candidate is one line of a survey: an id unique in its survey, what it
+// is, its tier, how it would be reclaimed and why it is listed.
+type Candidate { ID string, Rule string, Target Target, Tier Tier, How How, Why string }
+
+// Removable reports whether c has a way to be reclaimed at all.
+func Removable(c Candidate) bool {
+	match c.How {
+	case ByCommand, ByPath:
+		true
+	case Held:
+		false
+	}
+}
+
+// TierName is the tier's name as tables and JSON print it.
+func TierName(t Tier) string {
+	match t {
+	case Regenerable:
+		"regenerable"
+	case Costly:
+		"costly"
+	case UserData:
+		"user-data"
+	}
+}

@@ -1,0 +1,24 @@
+// UserDataRemoval is what removing an approved UserData item does: move it
+// to the system Trash (the Mac) or remove it for good after its own
+// per-item approval (a Linux host, which keeps no trash).
+type UserDataRemoval = ToTrash{} | Permanently{}
+
+// ProcessReclaim is what the tool may do with a process: list it only, or
+// stop one approved process (SIGTERM to that pid, checked against its
+// start time).
+type ProcessReclaim = ListOnly{} | StopApproved{}
+
+// Policy is the owner's choices, as values a binary binds, so each answer
+// is a configuration and not a rewrite: Unattended names the Regenerable
+// rules `apply --yes` removes without a per-item answer (owner: unattended
+// approval per approved regenerable category); Costly and UserData items,
+// and processes, are approved one by one (by id).
+type Policy {
+	UserData   UserDataRemoval,
+	Unattended []string,
+	Processes  ProcessReclaim,
+}
+
+// DefaultPolicy is the policy of a host with no config: no trash, no
+// unattended rule, processes listed only.
+func DefaultPolicy() Policy { PolicyOf(EmptyConfig()) }

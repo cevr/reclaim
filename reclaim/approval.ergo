@@ -1,0 +1,199 @@
+import github.com/cevr/reclaim/memory
+import option
+import slices
+
+// Unknown is the failure of an approval of an id the survey did not list.
+type Unknown { ID string }
+
+// NotRemovable is the failure of an approval of a Held candidate, or of a
+// process the policy only lists.
+type NotRemovable { ID string, Reason string }
+
+// Refused is the failure of an approval, or a removal, of a path the
+// never-touch list protects.
+type Refused { ID string, Refusal Refusal }
+
+// Approved is what the owner approved of one survey. Its fields are
+// unexported, so Approve is its one constructor: a remover is only ever
+// handed candidates a survey listed, unchanged, that the guard allows.
+type Approved { picks []Candidate }
+
+// Picks is the candidates a approves, in the order they were approved.
+func Picks(a Approved) []Candidate { a.picks }
+
+// Approve is the approval of the candidates of s named by ids. Each id
+// must be one s lists, removable, allowed by g, and a process only when
+// the policy lets processes be stopped. An id named twice is approved
+// once.
+func Approve(s Surveyed, ids []string, g Guard, policy Policy) Approved fails Unknown | NotRemovable | Refused {
+	let mut byID = Map[string, Candidate]{}
+	for c in s.Candidates {
+		byID[c.ID] = c
+	}
+	let mut seen = Map[string, bool]{}
+	let mut picks = []Candidate{}
+	for id in ids {
+		if seen.Get(id) != option.None {
+			continue
+		}
+		seen[id] = true
+		let c = match byID.Get(id) {
+		case option.Some[Candidate] as found:
+			found.Value
+		case option.None:
+			return Unknown{ID: id}
+		}
+		match c.How {
+		case Held as h:
+			return NotRemovable{ID: id, Reason: h.Reason}
+		case ByCommand, ByPath:
+		}
+		match c.Target {
+		case Tree as t:
+			match Protects(g, t.Path) {
+			case option.Some[Refusal] as hit:
+				return Refused{ID: id, Refusal: hit.Value}
+			case option.None:
+			}
+		case Proc:
+			match policy.Processes {
+			case ListOnly:
+				return NotRemovable{ID: id, Reason: "processes are listed only (policy)"}
+			case StopApproved:
+			}
+		}
+		picks = picks.Append(c)
+	}
+	Approved{picks: picks}
+}
+
+// Consent is how an agent approves a plan without naming ids: Yes takes
+// the Regenerable rules the policy names for unattended removal, Force
+// takes every Regenerable rule. Neither ever takes a Costly or UserData
+// item or a process: those are approved by id.
+type Consent = Yes{} | Force{}
+
+// Chosen is the ids of s that consent takes: removable Regenerable trees
+// of the rules it takes that g allows (the never-touch list beats Force).
+func Chosen(s Surveyed, consent Consent, g Guard, policy Policy) []string {
+	let mut ids = []string{}
+	for c in s.Candidates {
+		let takes = match c.Tier {
+		case Regenerable:
+			match consent {
+			case Yes:
+				slices.Contains(policy.Unattended, c.Rule)
+			case Force:
+				true
+			}
+		case Costly, UserData:
+			false
+		}
+		if !takes || !Removable(c) {
+			continue
+		}
+		match c.Target {
+		case Tree as t:
+			if !Forbids(g, t.Path) {
+				ids = ids.Append(c.ID)
+			}
+		case Proc:
+		}
+	}
+	ids
+}
+
+// ConfiguredNeverBeatsForce: on the sample home, Force takes the Go build
+// cache and Yes takes it only when the config names its rule unattended;
+// once the config lists it under never, the survey refuses it, Force does
+// not take it and approving its id fails.
+law ConfiguredNeverBeatsForce(n int, text string) {
+	let h = memory.NewHome(n, text) catch {
+	case memory.Broken:
+		return false
+	}
+	let goBuild = "go-build:/home/u/.cache/go-build"
+	let open = SamplePlan(SampleConfig())
+	let s = surveyWith(h, open)
+	let forced = slices.Contains(Chosen(s, Force, open.Guard, open.Policy), goBuild)
+	let notYes = !slices.Contains(Chosen(s, Yes, open.Guard, open.Policy), goBuild)
+	let unattended = SamplePlan(Config{..SampleConfig(), Unattended: []string{"go-build"}})
+	let yes = slices.Contains(Chosen(surveyWith(h, unattended), Yes, unattended.Guard, unattended.Policy), goBuild)
+	let never = Config{..SampleConfig(), Never: SampleConfig().Never.Append(Path{text: "/home/u/.cache/go-build"}), Unattended: []string{"go-build"}}
+	let closed = SamplePlan(never)
+	let t = surveyWith(h, closed)
+	let mut refused = false
+	for r in t.Refused {
+		refused = refused || r.Path == "/home/u/.cache/go-build"
+	}
+	forced && notYes && yes && refused && !slices.Contains(Chosen(t, Force, closed.Guard, closed.Policy), goBuild) && approvalFails(t, goBuild, closed.Guard, closed.Policy) != 0
+}
+
+// StalePlan is the failure of an approval of a plan id that is not the
+// survey's: what the agent saw has changed since; Now is the new id.
+type StalePlan { Plan string, Now string }
+
+// ApprovePlan is Approve of the survey s, for an agent that names the
+// plan id a survey gave it: the id must be s's own (PlanID).
+func ApprovePlan(s Surveyed, plan string, ids []string, g Guard, policy Policy) Approved fails StalePlan | Unknown | NotRemovable | Refused {
+	let now = PlanID(s)
+	if now != plan {
+		return StalePlan{Plan: plan, Now: now}
+	}
+	try Approve(s, ids, g, policy)
+}
+
+// ApproveNamesOnlySurveyed (L2, the approval half): of a sample survey,
+// a listed removable id is approved as listed; an id the survey did not
+// list fails Unknown; a held process fails NotRemovable; a listed path a
+// session has since kept fails Refused.
+law ApproveNamesOnlySurveyed(n int, text string, pick int) {
+	let h = memory.NewHome(n, text) catch {
+	case memory.Broken:
+		return false
+	}
+	let plan = samplePlan()
+	let s = surveyOf(h)
+	let mut trees = []Candidate{}
+	let mut procs = []Candidate{}
+	for c in s.Candidates {
+		match c.Target {
+		case Tree:
+			if Removable(c) {
+				trees = trees.Append(c)
+			}
+		case Proc:
+			procs = procs.Append(c)
+		}
+	}
+	if trees.Len() == 0 || procs.Len() == 0 {
+		return false
+	}
+	let chosen = trees[(if pick < 0 { -pick } else { pick })%trees.Len()]
+	let a = Approve(s, []string{chosen.ID, chosen.ID}, plan.Guard, plan.Policy) catch {
+	case Unknown, NotRemovable, Refused:
+		return false
+	}
+	let one = Picks(a).Len() == 1 && Picks(a)[0].ID == chosen.ID
+	let kept = match chosen.Target {
+	case Tree as t:
+		NewGuard(plan.Home, SampleConfig(), []Path{t.Path})
+	case Proc:
+		plan.Guard
+	}
+	one && approvalFails(s, "tmp:/nowhere", plan.Guard, plan.Policy) == 1 && approvalFails(s, procs[0].ID, plan.Guard, plan.Policy) == 2 && approvalFails(s, chosen.ID, kept, plan.Policy) == 3
+}
+
+// approvalFails is which failure approving id gives: 0 none, 1 Unknown,
+// 2 NotRemovable, 3 Refused.
+func approvalFails(s Surveyed, id string, g Guard, policy Policy) int {
+	let _ = Approve(s, []string{id}, g, policy) catch {
+	case Unknown:
+		return 1
+	case NotRemovable:
+		return 2
+	case Refused:
+		return 3
+	}
+	0
+}

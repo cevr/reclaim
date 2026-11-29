@@ -1,0 +1,55 @@
+// Package dry is the dry run: a reclaim.Remover that names what each
+// approved candidate's way would do and changes nothing. A binary binds
+// it unless the owner asks for removal (L6).
+
+import fs
+import github.com/cevr/reclaim/memory
+import github.com/cevr/reclaim/reclaim
+import os/host
+
+// Remover is the dry-run remover. It holds nothing and reaches nothing:
+// its Remove has an empty row, so it cannot write.
+type Remover {} implements reclaim.Remover
+
+// NewRemover is the dry-run remover.
+func NewRemover() Remover { Remover }
+
+// Remove is what c's way would do, as a dry run reports it.
+func Remove(_ Remover, c reclaim.Candidate) reclaim.Outcome { reclaim.WouldRemove{Action: reclaim.ActionOf(c)} }
+
+// DryChangesNothing (L6): applying every removable candidate of a sample
+// survey with the dry remover leaves the disk as it was, and every result
+// is a WouldRemove.
+law DryChangesNothing(n int, text string) {
+	let h = memory.NewHome(n, text) catch {
+	case memory.Broken:
+		return false
+	}
+	let plan = reclaim.SamplePlan(reclaim.SampleConfig())
+	let before = memory.Snapshot(h.Disk)
+	let s = with context { fs.Scans: h.Disk, fs.Owns: h.Disk, host.System: h.Table, host.Volumes: h.Table } {
+		reclaim.Survey(plan)
+	}
+	let mut ids = []string{}
+	for c in s.Candidates {
+		if reclaim.Removable(c) {
+			ids = ids.Append(c.ID)
+		}
+	}
+	let a = reclaim.Approve(s, ids, plan.Guard, plan.Policy) catch {
+	case reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
+		return false
+	}
+	let receipt = with context { reclaim.Remover: NewRemover() } {
+		reclaim.Apply(a, plan.Guard)
+	}
+	let mut dry = receipt.Results.Len() == ids.Len() && ids.Len() > 0
+	for r in receipt.Results {
+		match r.Outcome {
+		case reclaim.WouldRemove:
+		case reclaim.Removed, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke:
+			dry = false
+		}
+	}
+	dry && before == memory.Snapshot(h.Disk)
+}

@@ -1,0 +1,215 @@
+// Package disk is the reclaim.Remover that removes approved trees from a
+// file system it is given. Before it removes one, it reads the tree's
+// root again and refuses a changed one (Stale), and scans the tree again
+// for protected names (a .git that appeared since the survey). It runs no
+// command and stops no process. No binary binds it in this version: the
+// laws run it on memory.
+
+import fs
+import github.com/cevr/reclaim/memory
+import github.com/cevr/reclaim/reclaim
+import option
+import os/host
+import strings
+
+// Remover removes ByPath trees through files, scans, owns and writes, under
+// guard.
+type Remover {
+	files  fs.Files,
+	scans  fs.Scans,
+	owns   fs.Owns,
+	writes fs.Writes,
+	guard  reclaim.Guard,
+} implements reclaim.Remover
+
+// NewRemover is the remover over the given file system capabilities.
+func NewRemover(files fs.Files, scans fs.Scans, owns fs.Owns, writes fs.Writes, guard reclaim.Guard) Remover {
+	Remover{files: files, scans: scans, owns: owns, writes: writes, guard: guard}
+}
+
+// Remove removes c's tree if it is a ByPath tree whose root is what the
+// survey saw and which holds nothing the guard protects.
+func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
+	let tree = match c.Target {
+	case reclaim.Tree as t:
+		t
+	case reclaim.Proc:
+		return reclaim.Skipped{Why: "this remover stops no process"}
+	}
+	match c.How {
+	case reclaim.ByPath:
+	case reclaim.ByCommand:
+		return reclaim.Skipped{Why: "this remover runs no command"}
+	case reclaim.Held as h:
+		return reclaim.Skipped{Why: h.Reason}
+	}
+	let path = reclaim.Text(tree.Path)
+	let now = r.scans.ReadEntry(path) catch {
+	case fs.NotFound:
+		return reclaim.Stale{Why: "gone since the survey"}
+	case fs.Denied, fs.Failed:
+		return reclaim.Broke{Reason: "cannot read \(path)"}
+	}
+	if now.ID != tree.Identity.ID || now.ModTime.UnixSeconds() != tree.Identity.ModUnix {
+		return reclaim.Stale{Why: "changed since the survey"}
+	}
+	let m = with context { fs.Scans: r.scans, fs.Owns: r.owns } {
+		reclaim.Measure(r.guard, tree.Path, false) catch {
+		case fs.NotFound:
+			return reclaim.Stale{Why: "gone since the survey"}
+		case fs.Denied, fs.Failed:
+			return reclaim.Broke{Reason: "cannot read \(path)"}
+		}
+	}
+	match m.Refusal {
+	case option.Some[reclaim.Refusal] as hit:
+		return reclaim.Blocked{Refusal: hit.Value}
+	case option.None:
+	}
+	if m.Unreadable > 0 {
+		return reclaim.Broke{Reason: "cannot read all of \(path)"}
+	}
+	if m.Size.Allocated != tree.Size.Allocated || m.Size.Files != tree.Size.Files {
+		return reclaim.Stale{Why: "its size changed since the survey"}
+	}
+	let mut removed = true
+	with context { fs.Files: r.files, fs.Writes: r.writes } {
+		fs.RemoveAll(path) catch {
+		case fs.Denied, fs.Failed:
+			removed = false
+		}
+	}
+	if removed { reclaim.Removed } else { reclaim.Broke{Reason: "cannot remove all of \(path)"} }
+}
+
+// ApplyRemovesOnlyApproved (L2): applying one approved tree of a sample
+// survey removes that tree and leaves every other path as it was; a tree
+// replaced between survey and apply is Stale and stays; a tree that has
+// gained a .git since the survey is Blocked and stays.
+law ApplyRemovesOnlyApproved(n int, text string, pick int) {
+	let h = memory.NewHome(atLeastTwo(n), text) catch {
+	case memory.Broken:
+		return false
+	}
+	let plan = samplePlan() catch {
+	case reclaim.BadPath:
+		return false
+	}
+	let s = surveyOf(h, plan)
+	let mut trees = []reclaim.Candidate{}
+	for c in s.Candidates {
+		match c.How {
+		case reclaim.ByPath:
+			match c.Target {
+			case reclaim.Tree:
+				trees = trees.Append(c)
+			case reclaim.Proc:
+			}
+		case reclaim.ByCommand, reclaim.Held:
+		}
+	}
+	if trees.Len() < 2 {
+		return false
+	}
+	let k = (if pick < 0 { -pick } else { pick }) % trees.Len()
+	let chosen = trees[k]
+	let path = pathOf(chosen)
+	let before = memory.Snapshot(h.Disk)
+	let removed = applyOne(h, plan, s, chosen)
+	let after = memory.Snapshot(h.Disk)
+	let mut kept = []string{}
+	for line in before {
+		if !strings.HasPrefix(line, path+" ") && !strings.HasPrefix(line, path+"/") {
+			kept = kept.Append(line)
+		}
+	}
+	let gone = match removed {
+	case reclaim.Removed:
+		!memory.Has(h.Disk, path)
+	case reclaim.WouldRemove, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke:
+		false
+	}
+	let other = trees[(k+1)%trees.Len()]
+	let otherPath = pathOf(other)
+	with context { fs.Files: h.Disk, fs.Writes: h.Disk } {
+		fs.RemoveAll(otherPath) catch {
+		case fs.Denied, fs.Failed:
+			return false
+		}
+		h.Disk.MkdirAll(otherPath) catch {
+		case fs.Denied, fs.Failed:
+			return false
+		}
+	}
+	let stale = match applyOne(h, plan, s, other) {
+	case reclaim.Stale:
+		memory.Has(h.Disk, otherPath)
+	case reclaim.Removed, reclaim.WouldRemove, reclaim.Blocked, reclaim.Skipped, reclaim.Broke:
+		false
+	}
+	gone && kept == after && stale && blocksNewGit(n, text, pick)
+}
+
+// blocksNewGit: a tree that gained a .git after the survey is Blocked.
+func blocksNewGit(n int, text string, pick int) bool {
+	let h = memory.NewHome(atLeastTwo(n), text) catch {
+	case memory.Broken:
+		return false
+	}
+	let plan = samplePlan() catch {
+	case reclaim.BadPath:
+		return false
+	}
+	let s = surveyOf(h, plan)
+	for c in s.Candidates {
+		if c.Rule == "scratch" || c.Rule == "cache" {
+			let path = pathOf(c)
+			let dir = path + "/sub"
+			h.Disk.MkdirAll(dir + "/.git") catch {
+			case fs.Denied, fs.Failed:
+				return false
+			}
+			return match applyOne(h, plan, s, c) {
+			case reclaim.Blocked:
+				memory.Has(h.Disk, dir+"/.git")
+			case reclaim.Removed, reclaim.WouldRemove, reclaim.Stale, reclaim.Skipped, reclaim.Broke:
+				false
+			}
+		}
+	}
+	false
+}
+
+func pathOf(c reclaim.Candidate) string {
+	match c.Target {
+	case reclaim.Tree as t:
+		reclaim.Text(t.Path)
+	case reclaim.Proc:
+		""
+	}
+}
+
+func applyOne(h memory.Home, plan reclaim.Plan, s reclaim.Surveyed, c reclaim.Candidate) reclaim.Outcome {
+	let a = reclaim.Approve(s, []string{c.ID}, plan.Guard, plan.Policy) catch {
+	case reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
+		return reclaim.Broke{Reason: "not approved"}
+	}
+	let receipt = with context { reclaim.Remover: NewRemover(h.Disk, h.Disk, h.Disk, h.Disk, plan.Guard) } {
+		reclaim.Apply(a, plan.Guard)
+	}
+	if receipt.Results.Len() != 1 {
+		return reclaim.Broke{Reason: "one result expected"}
+	}
+	receipt.Results[0].Outcome
+}
+
+func samplePlan() reclaim.Plan fails reclaim.BadPath { reclaim.SamplePlan(reclaim.SampleConfig()) }
+
+func surveyOf(h memory.Home, plan reclaim.Plan) reclaim.Surveyed {
+	with context { fs.Scans: h.Disk, fs.Owns: h.Disk, host.System: h.Table, host.Volumes: h.Table } {
+		reclaim.Survey(plan)
+	}
+}
+
+// atLeastTwo is a cache count of 2 to 6 from any n.
+func atLeastTwo(n int) int { if n < 0 { 2 } else { n%5 + 2 } }

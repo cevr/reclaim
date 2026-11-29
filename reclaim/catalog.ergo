@@ -1,0 +1,44 @@
+import strings
+
+// Spread is how a rule turns its root into candidates: the root as one
+// candidate, or each entry directly in it as its own candidate.
+type Spread = Whole{} | EachChild{}
+
+// Rule is one entry of the catalog, as data: where (Root, "~/" for the
+// home), how it spreads, its tier, how it is reclaimed and why it is
+// listed. Rules are tried in order; a root an earlier rule names is not
+// listed again by a later one.
+type Rule { Name string, Root string, Spread Spread, Tier Tier, How How, Why string }
+
+// LinuxCatalog is the catalog of a Linux workstation: the caches tools
+// rebuild (each removed by its path: every one of these tools recreates
+// its cache folder), the trash, the host's scratch folders (from its
+// config) and the temp folder tmp.
+func LinuxCatalog(scratch []Path, tmp Path) []Rule {
+	let mut rules = []Rule{
+		Rule{Name: "go-build", Root: "~/.cache/go-build", Spread: Whole, Tier: Regenerable, How: ByPath, Why: "Go build cache; go rebuilds it"},
+		Rule{Name: "npm", Root: "~/.npm/_cacache", Spread: Whole, Tier: Regenerable, How: ByPath, Why: "npm package cache"},
+		Rule{Name: "bun", Root: "~/.bun/install/cache", Spread: Whole, Tier: Regenerable, How: ByPath, Why: "bun package cache"},
+		Rule{Name: "gopls", Root: "~/.cache/gopls", Spread: Whole, Tier: Regenerable, How: ByPath, Why: "gopls index; rebuilt on start"},
+		Rule{Name: "shaders", Root: "~/.cache/mesa_shader_cache", Spread: Whole, Tier: Regenerable, How: ByPath, Why: "GPU shader cache"},
+		Rule{Name: "playwright", Root: "~/.cache/ms-playwright", Spread: Whole, Tier: Costly, How: ByPath, Why: "browsers for tests; downloaded again on use"},
+		Rule{Name: "trash", Root: "~/.local/share/Trash", Spread: EachChild, Tier: UserData, How: ByPath, Why: "the desktop trash"},
+		Rule{Name: "trash", Root: "~/.Trash", Spread: EachChild, Tier: UserData, How: ByPath, Why: "the trash"},
+		Rule{Name: "cache", Root: "~/.cache", Spread: EachChild, Tier: Costly, How: ByPath, Why: "a cache no rule names; ask its tool first"},
+	}
+	for s in scratch {
+		rules = rules.Append(Rule{Name: "scratch", Root: s.text, Spread: EachChild, Tier: Costly, How: ByPath, Why: "scratch; its session must agree (keep.d)"})
+	}
+	rules.Append(Rule{Name: "tmp", Root: tmp.text, Spread: EachChild, Tier: Costly, How: ByPath, Why: "temporary files"})
+}
+
+// RootOf is the absolute root of r for the home home.
+func RootOf(r Rule, home Path) Path fails BadPath {
+	if r.Root == "~" {
+		return home
+	}
+	if strings.HasPrefix(r.Root, "~/") {
+		return try Join(home, strings.Slice(r.Root, 2, r.Root.Len()))
+	}
+	try NewPath(r.Root)
+}

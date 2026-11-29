@@ -1,0 +1,134 @@
+import filepath
+import option
+import strings
+
+// Guard is the never-touch list: one value, consulted by the survey, by
+// Approve and by every remover, so a mutant in one of them is caught by
+// the laws of the others. Exact paths may not be removed, nor may any
+// folder above them; tree paths may not be removed, nor anything above or
+// below them; a path with a protected name anywhere in it is refused.
+type Guard {
+	exact []string,
+	trees []string,
+	names []string,
+	kept  []string,
+}
+
+// Refusal says why Guard refuses a path: the protected entry it hits.
+type Refusal { Path string, Entry string, Why string }
+
+// systemTrees are the system-managed folders of a Linux or macOS host.
+let systemTrees = []string{
+	"/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/opt", "/proc", "/root", "/run", "/sbin", "/snap",
+	"/srv", "/sys", "/usr", "/var", "/System", "/Library", "/Applications", "/private", "/Volumes", "/cores",
+}
+
+// homeTrees are the folders of a home that hold keys, credentials, the
+// owner's mail and messages, browser profiles and agent session stores.
+let homeTrees = []string{
+	".ssh", ".gnupg", ".aws", ".docker", ".kube", ".pki", ".password-store", ".config", ".gitconfig", ".netrc", ".npmrc",
+	".local/share/keyrings", ".local/share/opencode", ".claude", ".claude.json", ".codex", ".gemini",
+	"Library/Keychains", "Library/Mail", "Library/Messages", "Pictures/Photos Library.photoslibrary",
+	".mozilla", ".config/google-chrome", "Library/Application Support/Google/Chrome",
+	"Developer", "Documents", "Sync", "backups", "go/pkg/mod",
+}
+
+// protectedNames are names that make any path holding them protected:
+// version control, environment, credential and lock files.
+let protectedNames = []string{".git", ".env", ".envrc", ".lock", "credentials", "id_rsa", "id_ed25519"}
+
+// NewGuard is the never-touch list of a host whose home is home, with the
+// config's never trees and names, and kept (the paths sessions listed in
+// their keep files), added.
+func NewGuard(home Path, c Config, kept []Path) Guard {
+	let exact = []string{"/", "/home", "/Users", "/tmp", home.text}
+	let mut trees = systemTrees
+	for t in homeTrees {
+		trees = trees.Append(filepath.Join([]string{home.text, t}))
+	}
+	for t in c.Never {
+		trees = trees.Append(t.text)
+	}
+	let mut keptText = []string{}
+	for k in kept {
+		keptText = keptText.Append(k.text)
+	}
+	Guard{exact: exact, trees: trees, names: protectedNames.Concat(c.Names), kept: keptText}
+}
+
+// Protects is the reason g refuses p, if it does: p is an exact entry or
+// above one, p is a tree entry or above or below one, p is kept, or p
+// holds a protected name.
+func Protects(g Guard, p Path) option.Option[Refusal] {
+	let q = p.text
+	for e in g.exact {
+		if Within(e, q) {
+			return option.Some[Refusal]{Value: Refusal{Path: q, Entry: e, Why: if e == q { "a root the tool never removes" } else { "above \(e)" }}}
+		}
+	}
+	for e in g.trees {
+		if Within(e, q) || Within(q, e) {
+			return option.Some[Refusal]{Value: Refusal{Path: q, Entry: e, Why: "never-touch \(e)"}}
+		}
+	}
+	for e in g.kept {
+		if Within(e, q) || Within(q, e) {
+			return option.Some[Refusal]{Value: Refusal{Path: q, Entry: e, Why: "kept by a session (keep.d)"}}
+		}
+	}
+	for seg in strings.Split(q, "/") {
+		for n in g.names {
+			if seg == n || (n == ".env" && strings.HasPrefix(seg, ".env.")) {
+				return option.Some[Refusal]{Value: Refusal{Path: q, Entry: n, Why: "holds \(n)"}}
+			}
+		}
+	}
+	option.None
+}
+
+// ProtectsName is the refusal of a tree at root that holds an entry named
+// name at path inside it, if g protects that name: removing the tree
+// would remove it.
+func ProtectsName(g Guard, root Path, name string, path string) option.Option[Refusal] {
+	for n in g.names {
+		if name == n || (n == ".env" && strings.HasPrefix(name, ".env.")) {
+			return option.Some[Refusal]{Value: Refusal{Path: root.text, Entry: path, Why: "holds \(n) at \(path)"}}
+		}
+	}
+	option.None
+}
+
+// Forbids reports whether g refuses p.
+func Forbids(g Guard, p Path) bool { Protects(g, p) != option.None }
+
+// GuardRefusesAncestorsAndInsides: for a name below a home, the home and
+// its parents are refused, ~/.ssh, anything above it and anything inside
+// it are refused, a path holding .git is refused, and a cache folder that
+// is none of these is allowed.
+law GuardRefusesAncestorsAndInsides(name string) {
+	let home = NewPath("/home/u") catch {
+	case BadPath:
+		return false
+	}
+	let g = NewGuard(home, EmptyConfig(), []Path{})
+	let fixed = refusedText(g, "/") && refusedText(g, "/home") && refusedText(g, "/home/u") && refusedText(g, "/home/u/.ssh") &&
+		refusedText(g, "/home/u/.ssh/id_rsa.pub") && refusedText(g, "/usr/lib") && refusedText(g, "/home/u/src/app/.git/objects") &&
+		refusedText(g, "/home/u/.config") && !refusedText(g, "/home/u/.cache/go-build")
+	let ssh = NewPath("/home/u/.ssh") catch {
+	case BadPath:
+		return false
+	}
+	let inside = Join(ssh, name) catch {
+	case BadPath:
+		return fixed
+	}
+	fixed && Forbids(g, inside)
+}
+
+func refusedText(g Guard, text string) bool {
+	let p = NewPath(text) catch {
+	case BadPath:
+		return true
+	}
+	Forbids(g, p)
+}

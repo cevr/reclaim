@@ -1,0 +1,68 @@
+import option
+
+// Outcome is what applying one approved candidate did: removed it, would
+// have (a dry run, with the action it names), found it changed since the
+// survey (Stale, untouched), refused it (the guard), skipped it (a way
+// this remover does not take), or failed with the host's reason.
+type Outcome = Removed{} | WouldRemove{Action string} | Stale{Why string} | Blocked{Refusal Refusal} | Skipped{Why string} | Broke{Reason string}
+
+// Result is one candidate's outcome.
+type Result { ID string, Outcome Outcome }
+
+// Receipt is what Apply did, one Result per approved candidate.
+type Receipt { Results []Result }
+
+// Remover reclaims one candidate. Every provider re-reads the candidate's
+// identity and refuses a changed one (Stale), and leaves every other path
+// as it was; the dry provider changes nothing at all.
+type Remover {
+	Remove(c Candidate) Outcome,
+}
+
+// Apply hands each candidate of a to the bound Remover, after the guard
+// has allowed it once more: a never-touch path is Blocked whatever the
+// remover would do (L3).
+func Apply(a Approved, g Guard) Receipt needs Remover {
+	let mut results = []Result{}
+	for c in a.picks {
+		let refusal = match c.Target {
+		case Tree as t:
+			Protects(g, t.Path)
+		case Proc:
+			option.None
+		}
+		let outcome = match refusal {
+		case option.Some[Refusal] as hit:
+			Blocked{Refusal: hit.Value}
+		case option.None:
+			Remover.Remove(c)
+		}
+		results = results.Append(Result{ID: c.ID, Outcome: outcome})
+	}
+	Receipt{Results: results}
+}
+
+// ActionOf is the action c names, as a dry run prints it.
+func ActionOf(c Candidate) string {
+	match c.How {
+	case ByCommand as b:
+		"run: \(joinArgs(b.Argv))"
+	case ByPath:
+		match c.Target {
+		case Tree as t:
+			"remove: \(Text(t.Path))"
+		case Proc as p:
+			"stop: pid \(p.Pid)"
+		}
+	case Held as h:
+		"keep: \(h.Reason)"
+	}
+}
+
+func joinArgs(argv []string) string {
+	let mut s = ""
+	for i, a in argv {
+		s = if i == 0 { a } else { s + " " + a }
+	}
+	s
+}

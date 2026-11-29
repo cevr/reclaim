@@ -1,0 +1,81 @@
+// Package reclaim is the domain of the reclaim tool: what a survey of a
+// host lists (storage that can be freed, processes that hold memory and
+// CPU), what the owner approves, and what a remover may touch. It imports
+// no provider: the file system, the process table and the remover are
+// operation types a binary binds.
+//
+// Three laws are the product (docs: the plan's L1-L3):
+//   - a survey never writes (its row has no fs.Writes; SurveyChangesNothing);
+//   - a remover removes only what a survey listed and the owner approved,
+//     with the identity it had then (Approved has one constructor,
+//     Approve; ApplyRemovesOnlyApproved);
+//   - nothing on the never-touch list is listed, approved or removed
+//     (Guard.Protects; GuardRefusesAncestorsAndInsides).
+
+import filepath
+import strings
+
+// BadPath is the failure of a path that is empty, relative or not clean.
+type BadPath { Text string, Reason string }
+
+// Path is an absolute, clean, non-empty path. Its field is unexported, so
+// only NewPath builds one: a candidate can never name "" or ".".
+type Path { text string }
+
+// NewPath is the Path of text, which must be absolute and clean.
+func NewPath(text string) Path fails BadPath {
+	if text == "" {
+		return BadPath{Text: text, Reason: "empty"}
+	}
+	if !strings.HasPrefix(text, "/") {
+		return BadPath{Text: text, Reason: "not absolute"}
+	}
+	if filepath.Clean(text) != text {
+		return BadPath{Text: text, Reason: "not clean"}
+	}
+	Path{text: text}
+}
+
+// Text is p as a string.
+func Text(p Path) string { p.text }
+
+// Join is p with the relative name below it; a name that would leave p
+// or is empty fails BadPath.
+func Join(p Path, name string) Path fails BadPath {
+	if name == "" || name == "." || name == ".." || strings.HasPrefix(name, "/") || strings.HasPrefix(name, "../") {
+		return BadPath{Text: name, Reason: "not a name below \(p.text)"}
+	}
+	let joined = filepath.Join([]string{p.text, name})
+	if !Within(joined, p.text) || joined == p.text {
+		return BadPath{Text: name, Reason: "not a name below \(p.text)"}
+	}
+	Path{text: joined}
+}
+
+// Within reports whether the clean absolute path q is root or below it.
+func Within(q string, root string) bool {
+	root == "/" || q == root || strings.HasPrefix(q, root+"/")
+}
+
+// PathsAreAbsoluteAndClean: NewPath refuses empty, relative and unclean
+// text and keeps clean absolute text as it is; Join stays below its base.
+law PathsAreAbsoluteAndClean(name string) {
+	let refused = refusesPath("") && refusesPath("a/b") && refusesPath("/a/../b") && refusesPath("/a/")
+	let base = NewPath("/home/u") catch {
+	case BadPath:
+		return false
+	}
+	let below = Join(base, name) catch {
+	case BadPath:
+		return refused
+	}
+	refused && Within(below.text, "/home/u") && below.text != "/home/u" && filepath.Clean(below.text) == below.text
+}
+
+func refusesPath(text string) bool {
+	let _ = NewPath(text) catch {
+	case BadPath:
+		return true
+	}
+	false
+}

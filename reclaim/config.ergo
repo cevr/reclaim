@@ -1,0 +1,91 @@
+import strings
+
+// Config is one host's own additions to the built-in catalog and
+// never-touch list, read from a file outside the repository
+// (`$XDG_CONFIG_HOME/reclaim/config`): no host's paths are compiled into
+// the tool. An absent file is EmptyConfig, the generic defaults only.
+//
+// The file has one entry per line, `#` starts a comment, and `~/` is the
+// home:
+//
+//	never PATH        a tree never listed, approved or removed (beats --force)
+//	name NAME         a name that protects any path holding it (like .git)
+//	scratch PATH      a scratch folder: each entry in it is a Costly candidate
+//	hold COMM         a process the tool never offers to stop
+//	unattended RULE   a Regenerable rule `apply --yes` removes without naming ids
+//	processes stop    processes may be stopped, each after its own approval
+type Config {
+	Never      []Path,
+	Names      []string,
+	Scratch    []Path,
+	Hold       []string,
+	Unattended []string,
+	Stop       bool,
+}
+
+// BadConfig is the failure of a config line that is not an entry.
+type BadConfig { Line int, Text string, Reason string }
+
+// EmptyConfig is the config of a host with no config file.
+func EmptyConfig() Config {
+	Config{Never: []Path{}, Names: []string{}, Scratch: []Path{}, Hold: []string{}, Unattended: []string{}, Stop: false}
+}
+
+// ParseConfig is the config text says, with `~/` read as home.
+func ParseConfig(text string, home Path) Config fails BadConfig {
+	let mut c = EmptyConfig()
+	for i, raw in strings.Split(text, "\n") {
+		let line = strings.TrimSpace(strings.Split(raw, "#")[0])
+		if line == "" {
+			continue
+		}
+		let f = strings.Fields(line)
+		if f.Len() != 2 {
+			return BadConfig{Line: i + 1, Text: raw, Reason: "an entry is a keyword and one value"}
+		}
+		let v = f[1]
+		match f[0] {
+		case "never":
+			c.Never = c.Never.Append(try configPath(v, home, i+1))
+		case "scratch":
+			c.Scratch = c.Scratch.Append(try configPath(v, home, i+1))
+		case "name":
+			c.Names = c.Names.Append(v)
+		case "hold":
+			c.Hold = c.Hold.Append(v)
+		case "unattended":
+			c.Unattended = c.Unattended.Append(v)
+		case "processes":
+			if v != "stop" {
+				return BadConfig{Line: i + 1, Text: raw, Reason: "processes takes stop"}
+			}
+			c.Stop = true
+		case _:
+			return BadConfig{Line: i + 1, Text: raw, Reason: "unknown keyword \(f[0])"}
+		}
+	}
+	c
+}
+
+func configPath(v string, home Path, line int) Path fails BadConfig {
+	let p = if v == "~" {
+		home
+	} else if strings.HasPrefix(v, "~/") {
+		Join(home, strings.Slice(v, 2, v.Len())) catch {
+		case BadPath as b:
+			return BadConfig{Line: line, Text: v, Reason: b.Reason}
+		}
+	} else {
+		NewPath(v) catch {
+		case BadPath as b:
+			return BadConfig{Line: line, Text: v, Reason: b.Reason}
+		}
+	}
+	p
+}
+
+// PolicyOf is the policy config sets: no trash on Linux, the unattended
+// rules it names, and stopping processes only when it says so.
+func PolicyOf(c Config) Policy {
+	Policy{UserData: Permanently, Unattended: c.Unattended, Processes: if c.Stop { StopApproved } else { ListOnly }}
+}

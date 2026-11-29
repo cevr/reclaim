@@ -1,0 +1,180 @@
+// Package memory is a host in memory for the laws: a home on an
+// fstest.Memory disk (with reflink clones), a mount table that says the
+// disk shares extents, and a process table. Nothing in it reads or writes
+// the real host.
+
+import fs
+import fstest
+import option
+import os/host
+
+// Home is a sample host: its disk, its static process table and mount
+// table, both of a home at /home/u.
+type Home {
+	Disk  fstest.Memory,
+	Table host.Static,
+}
+
+// Broken is the failure of a sample that could not be built.
+type Broken { Reason string }
+
+// NewHome is a home at /home/u holding n (at most 6) caches under
+// ~/.cache, a Go build cache with a reflinked pair of files, n scratch
+// folders under /tmp/opencode, and what the guard protects: ~/.ssh, a
+// checkout with .git, ~/.config, a run's state under ~/.cache/run-state, and
+// a scratch checkout with .git. Each file holds text.
+func NewHome(n int, text string) Home fails Broken {
+	let count = if n < 0 { 0 } else if n > 6 { 6 } else { n }
+	let m = fstest.NewMemory()
+	let body = if text == "" { "x" } else { text }
+	let files = []string{
+		"/home/u/.ssh/id_ed25519",
+		"/home/u/.config/tool/token",
+		"/home/u/Developer/app/.git/HEAD",
+		"/home/u/Developer/app/main.go",
+		"/home/u/.cache/go-build/00/a",
+		"/home/u/.cache/run-state/state.md",
+		"/tmp/opencode/repo/.git/HEAD",
+	}
+	for f in files {
+		write(m, f, body) catch {
+		case Broken as b:
+			return b
+		}
+	}
+	m.Reflink("/home/u/.cache/go-build/00/a", "/home/u/.cache/go-build/00/b") catch {
+	case fs.NotFound, fs.Denied, fs.Failed, fs.CrossDevice:
+		return Broken{Reason: "reflink"}
+	}
+	for i in 0..count {
+		write(m, "/home/u/.cache/c\(i)/data", body+"\(i)") catch {
+		case Broken as b:
+			return b
+		}
+		write(m, "/tmp/opencode/s\(i)/out.txt", body) catch {
+		case Broken as b:
+			return b
+		}
+	}
+	let table = staticTable() catch {
+	case host.Malformed as bad:
+		return Broken{Reason: bad.Reason}
+	}
+	Home{
+		Disk:  m,
+		Table: table,
+	}
+}
+
+func write(m fstest.Memory, path string, text string) fails Broken {
+	m.MkdirAll(dirOf(path)) catch {
+	case fs.Denied, fs.Failed:
+		return Broken{Reason: "mkdir \(path)"}
+	}
+	m.WriteFile(path, text) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return Broken{Reason: "write \(path)"}
+	}
+}
+
+func dirOf(path string) string {
+	let mut last = 0
+	for i, r in path {
+		if r == '/' {
+			last = i
+		}
+	}
+	if last == 0 { "/" } else { path[0:last] }
+}
+
+// staticTable is a mount table of one btrfs volume at / and three
+// processes: init, an agent and a worker.
+func staticTable() host.Static fails host.Malformed {
+	let base = try host.NewStatic(
+		host.Status{
+			Cores:   4,
+			Load:    host.LoadAvg{One: 0.5, Five: 0.25, Fifteen: 0.1, Running: 1, Entities: 32},
+			Memory:  host.Memory{TotalBytes: int64(8589934592), AvailableBytes: int64(4294967296), FreeBytes: int64(2147483648), UsedBytes: int64(4294967296)},
+			Volumes: []host.Volume{},
+		},
+		[]host.Process{
+			proc(1, "systemd", int64(8388608)),
+			proc(40, "reclaim", int64(4194304)),
+			proc(77, "node", int64(536870912)),
+		},
+	)
+	try host.WithMounts(base, []host.Mount{
+		host.Mount{
+			Info: host.MountInfo{
+				MountID:      1,
+				ParentID:     0,
+				DeviceID:     "0:1",
+				Root:         "/",
+				MountPoint:   "/",
+				FSType:       "btrfs",
+				Source:       "/dev/memory",
+				Options:      []string{},
+				SuperOptions: []string{},
+				Kind:         host.PrimaryMount,
+			},
+			Volume: option.None,
+		},
+	})
+}
+
+func proc(pid int, comm string, rss int64) host.Process {
+	host.Process{
+		PID:        pid,
+		PPID:       if pid == 1 { 0 } else { 1 },
+		State:      "S",
+		Comm:       comm,
+		Cmdline:    []string{comm},
+		UserTicks:  int64(10),
+		SysTicks:   int64(5),
+		StartTicks: int64(pid * 100),
+		RSSBytes:   rss,
+		VSizeBytes: rss * int64(2),
+		Threads:    1,
+	}
+}
+
+// Snapshot is every path of the disk with what a removal would change:
+// its kind, size, identity and modification time, and a file's text.
+func Snapshot(m fstest.Memory) []string {
+	let mut out = []string{}
+	for root in []string{"/home", "/tmp"} {
+		let paths = with context { fs.Files: m } {
+			fs.Walk(root) catch {
+			case fs.NotFound, fs.Denied, fs.Failed:
+				[]string{}
+			}
+		}
+		for p in paths {
+			let e = m.ReadEntry(p) catch {
+			case fs.NotFound, fs.Denied, fs.Failed:
+				out = out.Append("\(p) unreadable")
+				continue
+			}
+			let text = match e.Kind {
+			case fs.FileEntry:
+				m.ReadFile(p) catch {
+				case fs.NotFound, fs.Denied, fs.Failed:
+					"unreadable"
+				}
+			case fs.DirEntry, fs.SymlinkEntry, fs.OtherEntry:
+				""
+			}
+			out = out.Append("\(p) \(e.Size) \(fs.Ino(e.ID)) \(e.ModTime.UnixSeconds()) \(text)")
+		}
+	}
+	out
+}
+
+// Has reports whether path is on m.
+func Has(m fstest.Memory, path string) bool {
+	let _ = m.ReadEntry(path) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return false
+	}
+	true
+}

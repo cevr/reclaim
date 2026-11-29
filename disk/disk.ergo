@@ -201,8 +201,9 @@ func Stop(_ noStop, _ reclaim.Candidate) reclaim.Outcome { reclaim.Skipped{Why: 
 
 // ApplyRemovesOnlyApproved (L2): applying one approved tree of a sample
 // survey removes that tree and leaves every other path as it was; a tree
-// replaced between survey and apply is Stale and stays; a tree that has
-// gained a .git since the survey is Blocked and stays.
+// replaced between survey and apply by a folder of the same files is Stale
+// and stays; a tree that has gained a .git since the survey is Blocked and
+// stays.
 law ApplyRemovesOnlyApproved(n int, text string, pick int) {
 	let h = memory.NewHome(atLeastTwo(n), text) catch {
 	case memory.Broken:
@@ -235,6 +236,18 @@ law ApplyRemovesOnlyApproved(n int, text string, pick int) {
 	let other = trees[(k+1)%trees.Len()]
 	let otherPath = pathOf(other)
 	with context { fs.Files: h.Disk, fs.Writes: h.Disk } {
+		let mut copies = Map[string, string]{}
+		let walked = fs.Walk(otherPath) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			return false
+		}
+		for p in walked {
+			let t = h.Disk.ReadFile(p) catch {
+			case fs.NotFound, fs.Denied, fs.Failed:
+				continue
+			}
+			copies[p] = t
+		}
 		fs.RemoveAll(otherPath) catch {
 		case fs.Denied, fs.Failed:
 			return false
@@ -242,6 +255,12 @@ law ApplyRemovesOnlyApproved(n int, text string, pick int) {
 		h.Disk.MkdirAll(otherPath) catch {
 		case fs.Denied, fs.Failed:
 			return false
+		}
+		for p, t in copies {
+			memory.Write(h.Disk, p, t) catch {
+			case memory.Broken:
+				return false
+			}
 		}
 	}
 	let stale = match applyOne(h, plan, s, other) {
@@ -465,7 +484,7 @@ law GoTrimKeepsRecent(text string) {
 
 // ApplyTakesOnlyWhatItIsTold: on a sample home whose config approves the
 // Go cache unattended, apply without --yes, --force or --dry-run, or with
-// ids but no --yes, fails NeedsConsent and changes nothing; an unknown
+// ids but no --yes (with --force too), fails NeedsConsent and changes nothing; an unknown
 // plan id is NoPlan and a plan made under another config is StalePlan;
 // --yes removes the Go cache and no other tree; a cache written into
 // after the survey is skipped as stale under --force, and stays.
@@ -483,6 +502,7 @@ law ApplyTakesOnlyWhatItIsTold(n int, text string) {
 	let before = memory.Snapshot(h.Disk)
 	let ask = reclaim.ApplyAsk{Plan: report.Plan, Yes: false, Force: false, DryRun: false, Items: []string{}}
 	let refused = applyFails(h, setup, store, ask) == 1 && applyFails(h, setup, store, reclaim.ApplyAsk{..ask, Items: []string{"go-build:/home/u/.cache/go-build"}}) == 1 &&
+		applyFails(h, setup, store, reclaim.ApplyAsk{..ask, Force: true, Items: []string{"go-build:/home/u/.cache/go-build"}}) == 1 &&
 		applyFails(h, setup, store, reclaim.ApplyAsk{..ask, Yes: true, Plan: "p0"}) == 2 && applyFails(h, sampleSetup(""), store, reclaim.ApplyAsk{..ask, Yes: true}) == 3 &&
 		before == memory.Snapshot(h.Disk)
 	let goBuild = "go-build:/home/u/.cache/go-build"

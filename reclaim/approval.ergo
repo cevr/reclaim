@@ -113,7 +113,8 @@ func Chosen(s Surveyed, consent Consent, g Guard, policy Policy) []string {
 // ConfiguredNeverBeatsForce: on the sample home, Force takes the Go build
 // cache and Yes takes it only when the config names its rule unattended;
 // once the config lists it under never, the survey refuses it, Force does
-// not take it and approving its id fails.
+// not take it and approving its id fails; and once a session keeps it
+// after the survey, Force does not take it from that survey either.
 law ConfiguredNeverBeatsForce(n int, text string) {
 	let h = memory.NewHome(n, text) catch {
 	case memory.Broken:
@@ -133,7 +134,9 @@ law ConfiguredNeverBeatsForce(n int, text string) {
 	for r in t.Refused {
 		refused = refused || r.Path == "/home/u/.cache/go-build"
 	}
-	forced && notYes && yes && refused && !slices.Contains(Chosen(t, Force, closed.Guard, closed.Policy), goBuild) && approvalFails(t, goBuild, closed.Guard, closed.Policy) != 0
+	let keptSince = NewGuard(open.Home, SampleConfig(), []Path{Path{text: "/home/u/.cache/go-build"}})
+		forced && notYes && yes && refused && !slices.Contains(Chosen(t, Force, closed.Guard, closed.Policy), goBuild) && approvalFails(t, goBuild, closed.Guard, closed.Policy) != 0 &&
+		!slices.Contains(Chosen(s, Force, keptSince, open.Policy), goBuild)
 }
 
 // StalePlan is the failure of an apply of a plan that is no longer good:

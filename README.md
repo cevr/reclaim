@@ -38,9 +38,22 @@ The never-touch list beats every flag. Typed refusals, as text or JSON
 
 The receipt gives, per item and per rule, the bytes the survey expected
 (exclusive bytes, read from each file's extent map on btrfs/xfs) and the
-bytes the volume actually gained across the removal (statfs after
-`sync -f`). Applying the same plan twice removes nothing: every item is
-stale.
+exclusive and allocated bytes and files measured from the item itself as
+it was removed. A dry run fills the same totals with the items it would
+remove. Each volume's gain (statfs after `sync -f`) is read once for the
+whole apply, and marked `Moved` by how far it lies outside what was
+removed when other processes wrote the volume meanwhile: the gain is never
+presented as an item's. Applying the same plan twice removes nothing:
+every item is stale.
+
+The regenerable caches are emptied, their folder kept for the tool to fill
+again. A rule's folder that is a symbolic link is judged and surveyed at
+the folder it leads to, or refused with both named. A live Go build cache
+also lists trims: `go-build:<root>:trim-5d` and the like (1, 5, 14 and 30
+days), each with the bytes and count of the entries Go last used that long
+before the survey (Go moves an entry's time forward on use, and its own
+trim removes entries past 5 days). Pass a trim's id to `--items` to remove
+only those entries; no consent flag takes a trim.
 
 Plans live in `$XDG_STATE_HOME/reclaim/plans` (else `~/.local/state`).
 
@@ -59,7 +72,22 @@ scratch /tmp/agents      # each entry in it is a candidate
 hold myagent             # a process never offered for stopping
 unattended go-build      # a regenerable rule apply --yes removes
 processes stop           # processes may be stopped, each approved by id
+cache go-build /data/go  # this folder is a go-build cache, even inside a never tree
 ```
+
+A `cache RULE PATH` line (rules `go-build` and `npm`, whose caches the tool
+recognizes) opens exactly that folder and what is inside it, and nothing
+else of a never tree. The folder must look like the rule's cache when
+surveyed (a Go cache has Go's `README` and its folders `00` to `ff`; an npm
+cache has `index-v5` and `content-v2`), else the survey lists it under
+`notCaches` and takes nothing. The line may not be a never line, nor above
+one, nor hold a protected name, else the config fails to load. So a typo
+can name only another real cache of that kind, or nothing.
+
+Inside a regenerable cache, the secret names (`credentials`, `id_rsa`,
+`id_ed25519`, `.env`, `.envrc`) protect the cache only as files: a
+package's `lib/credentials/` folder of code does not. Everywhere else, and
+always for `.git` and `.lock`, a protected name protects as any kind.
 
 Sessions list paths they still need, one per line, in files under
 `$XDG_CONFIG_HOME/reclaim/keep.d/`.
@@ -79,7 +107,12 @@ Sessions list paths they still need, one per line, in files under
 | SavedPlansLoad | `planfile/planfile.ergo` | a saved plan loads as saved; an unknown or unsafe id is `NoPlan` |
 | ApplyRemovesOnlyApproved | `disk/disk.ergo` | the removing remover removes only the approved tree; a replaced tree is Stale and stays; a tree that gained `.git` is Blocked |
 | ApplyTakesOnlyWhatItIsTold | `disk/disk.ergo` | no consent flag fails `NeedsConsent`; unknown and stale plans fail typed; `--yes` removes only the unattended rule; a tree written into since the survey is skipped as stale |
-| ReceiptIsTheVolumeDelta | `disk/disk.ergo` | each removal's Freed is the volume's gain, no less than the expected exclusive bytes and no more than the allocated bytes (L5) |
+| ReceiptMeasuresTheItems | `disk/disk.ergo` | each removed item's bytes are measured from the item; the volume's gain over the apply is accounted for by them, and marked Moved by the right amount when another writer fills the volume meanwhile (L5) |
+| DryExpectsWhatApplyRemoves | `disk/disk.ergo` | a dry run expects, in total and per rule, what the apply on an unchanged host then removes |
+| GoTrimKeepsRecent | `disk/disk.ergo` | a Go cache trim lists and removes only the entries unused past its age, keeps an entry used since, and is taken by id only |
+| LinkedRootIsDirect | `reclaim/survey.ergo` | a rule root reached through a link is listed or refused exactly as the folder reached directly |
+| CacheLineOpensOnlyItsFolder | `reclaim/config.ergo` | a cache line opens its folder and nothing else of a never tree; a folder that is not the rule's cache is refused typed; a line that is or holds a never line fails to load |
+| CacheSecretsAreFiles | `reclaim/guard.ergo` | a package's `lib/credentials/` folder leaves a cache listed; a `credentials` file in a cache refuses it; outside caches the folder still refuses |
 | StopsOnlyTheApprovedProcess | `stop/stop.ergo` | only a process approved by id is sent SIGTERM; a pid reused since the survey is Stale; held processes fail approval |
 | DryChangesNothing | `dry/dry.ergo` | the dry run changes nothing |
 
@@ -99,6 +132,7 @@ into after the survey.
 | `disk/` | the removing remover |
 | `stop/` | the process stopper |
 | `statfs/` | the volume gauge |
+| `links/` | the host's symbolic link resolution |
 | `dry/` | the dry run |
 | `memory/` | a sample host in memory |
 | `cmd/reclaim/main.ergo` | the only place that picks providers |

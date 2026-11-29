@@ -180,7 +180,8 @@ law CacheSecretsAreFiles(n int, text string) {
 }
 
 // GuardRefusesAncestorsAndInsides: for a name below a home, the home and
-// its parents are refused, ~/.ssh, anything above it and anything inside
+// its parents are refused, ~/.ssh, anything above it (~/.local/share,
+// above the keyrings) and anything inside
 // it are refused, a path holding .git is refused, and a cache folder that
 // is none of these is allowed.
 law GuardRefusesAncestorsAndInsides(name string) {
@@ -191,7 +192,7 @@ law GuardRefusesAncestorsAndInsides(name string) {
 	let g = NewGuard(home, EmptyConfig(), []Path{})
 	let fixed = refusedText(g, "/") && refusedText(g, "/home") && refusedText(g, "/home/u") && refusedText(g, "/home/u/.ssh") &&
 		refusedText(g, "/home/u/.ssh/id_rsa.pub") && refusedText(g, "/usr/lib") && refusedText(g, "/home/u/src/app/.git/objects") &&
-		refusedText(g, "/home/u/.config") && !refusedText(g, "/home/u/.cache/go-build")
+		refusedText(g, "/home/u/.config") && refusedText(g, "/home/u/.local/share") && !refusedText(g, "/home/u/.cache/go-build")
 	let ssh = NewPath("/home/u/.ssh") catch {
 	case BadPath:
 		return false

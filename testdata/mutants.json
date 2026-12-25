@@ -104,6 +104,6 @@
     {"name":"history-sample-clone-is-loss","file":"history/sample.ergo","from":"it.Lent + most(0, -own-most(0, -all))","to":"it.Lent + 0*most(0, -own-most(0, -all))","rule":"What a clone made elsewhere shares is not lost.","anchor":{"tests":["historydb:law:Recorded.ACloneIsNobodysLoss"]}},
     {"name":"history-sample-clone-end-is-growth","file":"history/sample.ergo","from":"most(0, it.Lent-most(0, own-most(0, all)))","to":"most(0, it.Lent-0*most(0, own-most(0, all)))","rule":"What comes back when a clone goes is not growth.","anchor":{"tests":["history:law:CloningFreesNothing"]}},
     {"name":"history-sample-shared-forgotten","file":"history/sample.ergo","from":"Allocated: own + sum.Allocated - sum.Own})","to":"Allocated: it.Allocated})","rule":"Clones that come beside own bytes do not hide the loss of those.","anchor":{"tests":["historydb:law:Recorded.ACloneIsNobodysLoss"]}},
-    {"name":"history-walk-family-parted","file":"history/walk.ergo","from":"\t\t\t\t\tif left == 0 {\n\t\t\t\t\t\tmine","to":"\t\t\t\t\tif left >= 0 {\n\t\t\t\t\t\tmine","rule":"What clones share is a tree's own only when all of them are in it.","anchor":{"tests":["history:law:AWalkInPiecesIsTheWalk"]}}
+    {"name":"history-sample-freed-clones-hidden","file":"history/sample.ergo","from":"let net = now - level(it) - hidden","to":"let net = now - level(it) - 0*hidden","rule":"What an apply frees of clones inside a tree is loss and no growth.","anchor":{"tests":["historydb:law:Recorded.ACloneIsNobodysLoss"]}}
   ]
 }

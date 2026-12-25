@@ -173,7 +173,7 @@ async function cost() {
   for (let d = 0; d < 3000; d++) {
     const dir = join(home, `src/.work/app/l${d % 10}/d${d}`);
     mkdirSync(dir, { recursive: true });
-    for (let f = 0; f < 100; f++) writeFileSync(join(dir, String(f)), "");
+    for (let f = 0; f < 100; f++) writeFileSync(join(dir, String(f)), "x");
   }
   for (let i = 0; i < 4; i++) {
     const { report, cpu, peak } = await sample();
@@ -210,7 +210,7 @@ async function size() {
   store.transaction(() => {
     const g = store.prepare("INSERT INTO groups (program, agent, session, project, lane) VALUES (?, 'opencode', ?, '/home/user/source/project', 'a-lane-with-a-long-name')");
     for (let i = 0; i < 30_000; i++) g.run(`program${i % 50}`, `ses_0123456789abcdef${i}`);
-    const t = store.prepare("INSERT INTO items (path, unit, rule, project, lane, own, files, low, removed) VALUES (?, ?, 'lane', '/home/user/source/project', 'a-lane-with-a-long-name', 1e9, 1e5, 0, 0)");
+    const t = store.prepare("INSERT INTO items (path, unit, rule, project, lane, own, lent, allocated, files, low, removed) VALUES (?, ?, 'lane', '/home/user/source/project', 'a-lane-with-a-long-name', 1e9, 0, 1e9, 1e5, 0, 0)");
     for (let i = 0; i < 5000; i++) t.run(`${lane}${i}`, `${lane}${i}`);
   })();
   console.log(`  a year: ${((bytes() - empty) / 1e6).toFixed(1)} MB; not thinned it would be ${(((week - empty) * 52) / 1e6).toFixed(0)} MB`);

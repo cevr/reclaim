@@ -397,11 +397,21 @@ func CheckClones(_ onMemory) bool needs go.Foreign {
 		try step()
 		w.plot.Uproot(lane + "/out")
 		try step()
-		let grew = try s.Grown(history.Window{From: 0, To: hour(9, 0)}, history.ByPath)
+		// Two clones inside one folder: an apply that removes both frees what
+		// they share, once.
+		w.plot.Plant(app+"/build/x", 20*mib)
+		w.plot.Clone(app+"/build/x", app+"/build/y")
+		try step()
+		w.plot.Uproot(app + "/build")
+		leave(w, history.Receipt{Name: "r1", At: w.state.Get().Now, Plan: "p-1", Items: []history.Taken{history.Taken{Path: app + "/build", Rule: "build", Own: 20 * mib}}})
+		try step()
+		let lost = try s.Grown(history.Window{From: 0, To: hour(9, 0)}, history.ByPath)
+		let freed = lost.Len() == 2 && lost[1].Name == app && lost[1].Grew == 0 && lost[1].Shrank == 20*mib
+		let grew = lost
 		w.plot.Uproot(lane)
 		try step()
 		let end = try s.Grown(history.Window{From: 0, To: hour(9, 0)}, history.ByPath)
-		own == 10*mib && end == grew && grew.Len() == 1 && grew[0].Name == lane && grew[0].Grew == 10*mib && grew[0].Shrank == 10*mib
+		own == 10*mib && freed && end == grew && grew[0].Name == lane && grew[0].Grew == 10*mib && grew[0].Shrank == 10*mib
 	})
 }
 

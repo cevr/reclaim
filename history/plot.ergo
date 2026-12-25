@@ -11,16 +11,16 @@ import sync
 // entries were read from it, and it can only be read through Trees.
 type Plot { state sync.Ref[plotted], device int } implements Trees
 
-type plotted { files Map[string, Node], dirs Map[string, Map[string, bool]], next int, read int }
+type plotted { files Map[string, Node], dirs Map[string, Map[string, bool]], next int, read int, kin Map[string, int] }
 
 // NewPlot is an empty disk of the device device.
 func NewPlot(device int) Plot {
-	Plot{state: sync.NewRef[plotted](plotted{files: Map[string, Node]{}, dirs: Map[string, Map[string, bool]]{"/": Map[string, bool]{}}, next: 1, read: 0}), device: device}
+	Plot{state: sync.NewRef[plotted](plotted{files: Map[string, Node]{}, dirs: Map[string, Map[string, bool]]{"/": Map[string, bool]{}}, next: 1, read: 0, kin: Map[string, int]{}}), device: device}
 }
 
 // Plant puts a file of size bytes at path, with the folders above it.
 func Plant(p Plot, path string, size int) {
-	p.state.Update(func(s plotted) plotted { put(s, path, Node{Kind: fs.FileEntry, Bytes: size, Shared: 0, Family: 0, Refs: 1, ID: fs.NewFileID(uint64(p.device), uint64(s.next)), Links: 1, Entries: -1}) })
+	p.state.Update(func(s plotted) plotted { put(s, path, Node{Kind: fs.FileEntry, Bytes: size, Shared: 0, ID: fs.NewFileID(uint64(p.device), uint64(s.next)), Links: 1, Entries: -1}) })
 }
 
 // Link gives the file at from a second name, to.
@@ -42,28 +42,38 @@ func Clone(p Plot, from string, to string) {
 	p.state.Update(func(s plotted) plotted {
 		match s.files.Get(from) {
 		case Some as n:
-			let was = n.Value
-			let both = Node{..was, Bytes: 0, Shared: was.Bytes + was.Shared, Family: if was.Refs > 1 { was.Family } else { int(fs.Ino(was.ID)) }, Refs: 2}
-			let out = put(s, from, both)
-			related(put(out, to, Node{..both, ID: fs.NewFileID(uint64(p.device), uint64(out.next))}))
+			let both = Node{..n.Value, Bytes: 0, Shared: n.Value.Bytes + n.Value.Shared}
+			let mut out = put(s, from, both)
+			out = put(out, to, Node{..both, ID: fs.NewFileID(uint64(p.device), uint64(out.next))})
+			let family = option.GetOr(s.kin.Get(from), int(fs.Ino(n.Value.ID)))
+			out.kin[from] = family
+			out.kin[to] = family
+			out
 		case None:
 			s
 		}
 	})
 }
 
-// related gives each file of a clone family the count of those there are: the
-// last one's bytes are its own.
-func related(s plotted) plotted {
-	let mut count = Map[int, int]{}
-	for _, n in s.files {
-		count[n.Family] = option.GetOr(count.Get(n.Family), 0) + 1
-	}
+// alone gives each clone that is the last of its family its bytes back.
+func alone(s plotted) plotted {
 	let mut out = s
-	for path, n in s.files {
-		let refs = option.GetOr(count.Get(n.Family), 1)
-		if n.Family != 0 {
-			out.files[path] = if refs > 1 { Node{..n, Refs: refs} } else { Node{..n, Bytes: n.Bytes + n.Shared, Shared: 0, Family: 0, Refs: 1} }
+	let mut count = Map[int, int]{}
+	for path, family in s.kin {
+		if s.files.Get(path) == None {
+			out.kin = out.kin.Delete(path)
+		} else {
+			count[family] = option.GetOr(count.Get(family), 0) + 1
+		}
+	}
+	for path, family in out.kin {
+		match s.files.Get(path) {
+		case Some as n:
+			if option.GetOr(count.Get(family), 0) == 1 {
+				out.files[path] = Node{..n.Value, Bytes: n.Value.Bytes + n.Value.Shared, Shared: 0}
+				out.kin = out.kin.Delete(path)
+			}
+		case None:
 		}
 	}
 	out
@@ -89,7 +99,7 @@ func Uproot(p Plot, path string) {
 			out.dirs[up] = names.Value.Delete(filepath.Base(path))
 		case None:
 		}
-		related(out)
+		alone(out)
 	})
 }
 
@@ -136,7 +146,7 @@ func nodeAt(p Plot, s plotted, path string) Option[Node] {
 	}
 	match s.dirs.Get(path) {
 	case Some as names:
-		Some{Node{Kind: fs.DirEntry, Bytes: 0, Shared: 0, Family: 0, Refs: 1, ID: fs.NewFileID(uint64(p.device), uint64(0)), Links: 1, Entries: names.Value.Len()}}
+		Some{Node{Kind: fs.DirEntry, Bytes: 0, Shared: 0, ID: fs.NewFileID(uint64(p.device), uint64(0)), Links: 1, Entries: names.Value.Len()}}
 	case None:
 		None
 	}

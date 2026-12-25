@@ -539,6 +539,8 @@ func lentOf(it Item, sum Sum) int {
 
 func most(a int, b int) int { if a > b { a } else { b } }
 
+func least(a int, b int) int { if a < b { a } else { b } }
+
 // CloningFreesNothing: whatever a tree holds, cloning it elsewhere and
 // removing the clone again is no change of it, and what is removed of it or
 // written over in it meanwhile is.
@@ -563,7 +565,10 @@ law CloningFreesNothing(size uint16, gone uint16, over uint16) {
 func change(it Item, sum Sum, span int, session string, l mut ledger, out mut Batch) {
 	let lent = lentOf(it, sum)
 	let now = sum.Own + lent
-	let net = now - level(it)
+	// An apply frees what clones inside the tree shared, which no level held.
+	let shared = it.Allocated - level(it) - (sum.Allocated - now)
+	let hidden = most(0, least(least(now-level(it), 0)+it.Removed, shared))
+	let net = now - level(it) - hidden
 	if it.Removed == 0 && net > -step && net < step && !(now == 0 && net != 0) {
 		// The level stays, and with it what is still to be told.
 		let own = level(it) - lent

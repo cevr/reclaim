@@ -1,8 +1,7 @@
 # Gaps
 
 What Ergo at the pin (`ergo-toolchain.json`) lacks for this tool, each with
-its smallest program and what it answered on macOS. No Ergo source here had to
-change for this pin: every law written for the November compiler holds as it was.
+its smallest program and what it answered on macOS.
 
 ## Own bytes of an APFS file
 
@@ -25,6 +24,16 @@ func main() needs os.Ambient {
 ```
 
 For a 100,000-byte file cloned with `cp -c`: `allocated 102400, shared 0, measured false`.
+
+**Filled here, ready to lift.** `clones/` (the `Clones` contract: allocated and
+shared bytes, clone family and its size, and `Tally` over a set of folders),
+`darwin.Files` and `darwin/kernel.Owned` name nothing of reclaim. The shape is
+`fs.Owns.ReadOwnership`'s with two fields more, `Family` and `Refs`: without them
+a caller cannot tell a clone whose family is all inside a folder from one that
+is not. The Go body is one `getattrlist` per file (FSOPT_ATTR_CMN_EXTENDED,
+private size, clone id, clone count). Blocks APFS set aside past the end of a
+file it saw growing are neither private nor shared; they are counted as the
+file's. `Unmeasured` is said only when the kernel returns no private size.
 
 ## The process table on macOS
 
@@ -54,6 +63,32 @@ func say() string needs os.Ambient {
 
 Answers `unavailable /proc: not found`.
 
+**Filled here, ready to lift.** `darwin.Table` gives `host.System`'s processes by
+`sysctl` (kern.proc.all, KERN_PROCARGS2) and `proc_info`, and what each holds
+(`holds.Holds`: working folder and open files, which std has on no system). Another
+user's processes give only pid, parent, start time and name, as the kernel allows.
+On Linux `holds` has no provider yet, so nothing is marked busy there: a reader of
+`/proc/PID/cwd` and `/proc/PID/fd` is what is missing.
+
+## The real name of a path on macOS
+
+`fs.Links.Resolve` follows links as Go's `EvalSymlinks` does and keeps the case
+and Unicode form it was given, so `/users/x` and `/Users/x`, one folder on a Mac,
+stay two strings. `darwin.RealName` (`getattrlist`, ATTR_CMN_FULLPATH) gives the
+kernel's own spelling.
+
+## Go bodies of a module are built by the text route only
+
+At the pin an `extern go` of the module's own package builds only with
+`ERGO_FALLBACK=on`; without it `ergo test` and `ergo build` refuse the three
+functions of `darwin/darwin.ergo` that call one. The gate and `scripts/build.ts`
+set it. In std these bodies would need no such setting.
+
+## No volume gauge on macOS
+
+`statfs/` reads the gain of a volume after `sync -f`, which is Linux's. On a Mac
+the receipt has each item's bytes and no volume line.
+
 ## The XDG config folder on macOS
 
 `os.ConfigDir` follows Go: on macOS it is `~/Library/Application Support`, and
@@ -74,6 +109,7 @@ func main() needs os.Ambient {
 ```
 
 With `HOME=/h XDG_CONFIG_HOME=/x` it prints `/h/Library/Application Support`.
+`reclaim.ConfigDirs` lists all three folders, and every config in them is read.
 
 ## A mutant row cannot name one of two functions of the same name
 

@@ -1,14 +1,15 @@
 # reclaim
 
-Lists what on a host can be freed (caches, trash, scratch, temp files, and
-the processes that hold the most memory) and frees it. Written in
+Lists what on a host can be freed (caches, build output, trash, scratch, temp
+files, and the processes that hold the most memory) and frees it. Written in
 [Ergo](https://github.com/cevr/ergo). Agent-first: it never asks a question.
 A survey saves a plan and prints its id; apply takes that id and a consent
 flag, and a call that would remove without one fails at once, naming the
 flag.
 
 ```
-reclaim survey [--json] [--processes N]
+reclaim survey [--json] [--processes N]          # and on a Mac: [--roots DIR,DIR...] [--idle-days N]
+                [--build-days N] [--transcript-days N] [--keep-since YYYY-MM-DD] [--jobs N]
 reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json]
 reclaim mcp        # survey and apply as MCP tools on stdin/stdout
 ```
@@ -26,7 +27,8 @@ Neither flag ever takes a costly or user-data item or a process: those are
 named by id. Some items are skipped and listed with why, never removed:
 
 - an item whose size, files, identity or process changed since the survey;
-- a tree that gained a `.git`.
+- a tree that gained a `.git`;
+- on a Mac, an item in use: a process works in it or has a file of it open.
 
 The never-touch list beats every flag. Typed refusals, as text or JSON
 (`{"error": ..., "message": ...}`):
@@ -37,7 +39,8 @@ The never-touch list beats every flag. Typed refusals, as text or JSON
   or once the config changes.
 
 The receipt gives, per item and per rule, the bytes the survey expected
-(exclusive bytes, read from each file's extent map on btrfs/xfs) and the
+(exclusive bytes, read from each file's extent map on btrfs/xfs, and from
+APFS on a Mac) and the
 exclusive and allocated bytes and files measured from the item itself as
 it was removed. A dry run fills the same totals with the items it would
 remove. Each volume's gain (statfs after `sync -f`) is read once for the
@@ -75,36 +78,65 @@ the gate on Linux and macOS.
 
 ## Platforms
 
-Linux is what the tool was written for. On macOS it builds, holds every law
-and runs, with these limits:
+On Linux the catalog is the caches, trash, temp and scratch folders above. On
+macOS it is the reclaim skill's: package caches, build output, `node_modules`,
+Xcode's DerivedData, DeviceSupport and simulators, Docker, updater leftovers,
+old CLI versions, Bun WebView profiles, agent transcripts and scratchpads, Rifts
+and `work` workspaces and their trash, worktrees, loose folders and big files.
 
-- Own bytes are not measured (APFS has no extent map to read): an item's
-  method is `blocks` and its own bytes are its allocated bytes, so a copy
-  made by `cp -c` counts in full.
-- The process table is read from `/proc`, so no process is listed and the
-  survey says `cannot read the process table`.
-- The config is `~/Library/Application Support/reclaim/config`. A config in
-  `~/.config` or `$XDG_CONFIG_HOME` is **not read**, its `never` lines
-  and `keep.d` included.
-- `/private` is on the never-touch list and holds the user's temp folder, so
-  nothing there is ever offered.
-- The catalog's roots are Linux's: `~/Library/Caches` is not surveyed.
-- The btrfs fixture runs on Linux only (`scripts/gate.ts` says why).
+- **Tiers.** Regenerable, costly and user data, as everywhere. An item is
+  listed from 50 MiB of its own bytes, a loose folder from 1 GiB; config lines
+  are listed whatever their size.
+- **Idle.** Build output waits until nothing wrote to it for 2 days
+  (`--build-days`), a project's `node_modules` until the project is idle for 30
+  (`--idle-days`), agent files and temp entries for 7 (`--transcript-days`);
+  `--keep-since` keeps every agent file written since that day. Code is looked
+  for in `~/Developer` (`--roots`).
+- **A tool's own command.** Where a tool removes its own things (`work rm`,
+  `rift`, `xcrun simctl`, `docker`, `npm cache clean`), the item names that
+  command and apply never deletes behind the tool's back: it says `skipped`
+  with the command.
+- **Own bytes** are what removing the item gives back. Blocks shared by clones
+  count only when the whole clone family is inside the item, and a hard-linked
+  file only when all its links are. When a clone was written to since, APFS no
+  longer counts it with its family, and what the two still share is left out:
+  then the figure is a lower bound. A volume without clones gives allocated
+  bytes, and the method says `blocks`.
+- **Never touched**, whatever the flags: the system's folders, `/Library`,
+  `/Applications`, volume roots, other users' homes, all of `/private` but the
+  user's own temp and cache folders and the entries of `/private/tmp`; Photos,
+  Mail, Messages, Keychains, `~/.ssh`, credential and `.env` files; and every
+  part of a checkout but build output and `node_modules`, so work nobody
+  committed or pushed is never in reach.
 
-[GAPS.md](GAPS.md) has what Ergo's library lacks for these.
+[DIFFERENCES.md](DIFFERENCES.md) says where the macOS survey differs from the
+skill's, [MEASURE.md](MEASURE.md) what it costs, and [GAPS.md](GAPS.md) what
+Ergo's library lacks for it. The btrfs fixture runs on Linux only
+(`scripts/gate.ts` says why).
 
 ## Config
 
 No host's paths are built in. A host adds its own in
 `$XDG_CONFIG_HOME/reclaim/config` (else `~/.config/reclaim/config`). Without
 the file the tool uses its generic defaults: the home's well-known caches,
-the trash and the temp folder. One entry per line, `#` comments, `~/` for
-the home:
+the trash and the temp folder. One entry per line, `~/` for the home; a `#`
+that begins a line or follows a blank starts a comment, and a path may hold
+blanks.
+
+On macOS `~/Library/Application Support/reclaim/config` is read too. Every
+config there is counts: their lines are joined, so no `never` line is ever
+dropped for another file. Two things stop the tool, naming both files: a
+`cache` line that would open what another file says `never` of, and two
+different `tmp` lines. A config or keep file that cannot be read stops it as
+well. A `never` line guards the folder it leads to, through a link and in
+whatever case or accents the volume accepts.
+
 
 ```
 never ~/src/keep-me      # never listed, approved or removed, whatever the flags
 name .work               # a name that protects any path holding it
 scratch /tmp/agents      # each entry in it is a candidate
+tmp /private/tmp         # on a Mac, the temp folder all users share (this is the default)
 hold myagent             # a process never offered for stopping
 unattended go-build      # a regenerable rule apply --yes removes
 processes stop           # processes may be stopped, each approved by id
@@ -126,7 +158,7 @@ package's `lib/credentials/` folder of code does not. Everywhere else, and
 always for `.git` and `.lock`, a protected name protects as any kind.
 
 Sessions list paths they still need, one per line, in files under
-`$XDG_CONFIG_HOME/reclaim/keep.d/`.
+`keep.d/` beside any of the configs.
 
 ## Laws (run with `ergo test ./...`, on a host in memory)
 
@@ -151,6 +183,29 @@ Sessions list paths they still need, one per line, in files under
 | CacheSecretsAreFiles | `reclaim/guard.ergo` | a package's `lib/credentials/` folder leaves a cache listed; a `credentials` file in a cache refuses it; outside caches the folder still refuses |
 | StopsOnlyTheApprovedProcess | `stop/stop.ergo` | only a process approved by id is sent SIGTERM; a pid reused since the survey is Stale; held processes fail approval |
 | DryChangesNothing | `dry/dry.ergo` | the dry run changes nothing |
+| NeverLineAnywhereGuards | `reclaim/config.ergo` | on a Mac a never line in any config folder guards its tree; a cache line elsewhere cannot open it; an unreadable config fails |
+| NeverLineFollowsLinks | `reclaim/config.ergo` | a never line or kept path through a link guards the folder it leads to |
+| NeverTouchBeatsEveryFlagOnAMac | `reclaim/mac.ergo` | each never-touch place of a Mac is refused to `--yes`, `--force` and an id; the user's own temp and cache folders are open |
+| CheckoutsStayWhole | `reclaim/mac.ergo` | nothing of a checkout but build output and `node_modules` may go, wherever it lies |
+| MacRulesWaitTheirDays | `reclaim/mac.ergo` | a Mac home, also one under the system's temp folder, lists each item with its tier and way, and only past its rule's days |
+| BusyIsNeverTaken | `reclaim/mac.ergo` | an item in use is taken by no flag and no id, nor is any when what processes hold cannot be read |
+| ToolsWordsRead | `reclaim/mac.ergo` | what Docker, simctl, transcripts and command lines say is read as the skill reads it |
+| SetRemovedOnlyUnchanged | `disk/disk.ergo` | several folders freed as one go together, or not at all when one was replaced, grew, gained a checkout or came into use |
+| FamilyCountsOnceWhenWhole | `clones/clones.ergo` | shared blocks count once, and only when their whole clone family is inside |
+| LinkedFileCountsWhenWhole | `clones/clones.ergo` | a hard-linked file counts once, and as own only when all its links are inside |
+| HoldsAreInside | `holds/holds.ergo` | a folder is held by what is open inside it, not beside it |
+| OwnedDecodes, ProcessDecodes | `darwin/darwin.ergo` | the kernel's records read back as written |
+
+On a Mac the gate also runs three comparisons with the real thing, each in a
+scratch folder it makes and removes:
+
+- `parity/volume.ts`: on a small APFS disk image, what reclaim says a folder of
+  clones, written clones, hard links or plain files frees is what the volume
+  gains when it is removed.
+- `parity/processes.ts`: processes it starts are listed as `ps` has them, mark
+  what they hold, and nothing they hold is removed.
+- `parity/survey.ts`: the reclaim skill's survey and this one on the same
+  generated homes, item by item (not run where the skill is not).
 
 `bun scripts/fixture.ts <reclaim-binary>` runs the same apply on a real btrfs
 volume made in a loop image (it needs passwordless sudo to mount it). The
@@ -168,6 +223,10 @@ into after the survey.
 | `disk/` | the removing remover |
 | `stop/` | the process stopper |
 | `statfs/` | the volume gauge |
+| `clones/` | what a set of files owns when files are clones, over any `Clones` |
+| `holds/` | what processes hold open or work in |
+| `darwin/` | a Mac's file ownership and process table, and the Go that asks its kernel |
+| `tools/` | the answers of other programs |
 | `links/` | the host's symbolic link resolution |
 | `dry/` | the dry run |
 | `memory/` | a sample host in memory |

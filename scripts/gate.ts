@@ -3,7 +3,7 @@
 // Mac the comparisons with real clones, real processes and the reclaim skill.
 // It stops at the first step that fails. With --fixture it also runs the steps
 // that only Linux can. Usage: ERGO=<compiler> bun scripts/gate.ts [--fixture]
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { join, resolve } from "node:path";
 
 const root = join(import.meta.dir, "..");
@@ -44,26 +44,52 @@ const steps: [string, string[]][] = [
   ["mutants", [ergo, "verify", "mutants", "."]],
 ];
 
-const run = (name: string, argv: string[]) => {
+/** No step waits longer: one that does fails here, by name, before a CI job's own limit hides which it was. */
+const limit = 20 * 60_000;
+
+/** Runs argv in a process group of its own, which ends with it: a program a step leaves behind holds nothing open. */
+const ended = (argv: string[]) =>
+  new Promise<{ status: number | null; why: string; stdout: string; stderr: string }>((done) => {
+    const said = { stdout: "", stderr: "" };
+    const p = spawn(argv[0]!, argv.slice(1), { cwd: root, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const stop = () => {
+      try {
+        if (p.pid) process.kill(-p.pid, "SIGKILL");
+      } catch {} // The group is gone.
+    };
+    const quit = () => (stop(), process.exit(1));
+    process.on("SIGINT", quit).on("SIGTERM", quit);
+    const timer = setTimeout(() => (stop(), done({ status: null, why: `still running after ${limit / 60_000} minutes`, ...said })), limit);
+    for (const s of ["stdout", "stderr"] as const) p[s].setEncoding("utf8").on("data", (d: string) => (said[s] += d));
+    p.on("exit", stop);
+    p.on("error", (e) => (clearTimeout(timer), done({ status: null, why: e.message, ...said })));
+    p.on("close", (code, signal) => {
+      clearTimeout(timer);
+      process.off("SIGINT", quit).off("SIGTERM", quit);
+      done({ status: code, why: signal ?? `exit ${code}`, ...said });
+    });
+  });
+
+const run = async (name: string, argv: string[]) => {
   const from = Date.now();
-  const r = spawnSync(argv[0], argv.slice(1), { cwd: root, encoding: "utf8", env, maxBuffer: 1 << 28 });
+  const r = await ended(argv);
   const took = `${((Date.now() - from) / 1000).toFixed(1)}s`;
   if (r.status !== 0) {
-    console.error(`${r.stdout ?? ""}${r.stderr ?? ""}`);
-    console.error(`gate: ${name} failed (${r.error?.message ?? r.signal ?? `exit ${r.status}`}, ${took})`);
+    console.error(`${r.stdout}${r.stderr}`);
+    console.error(`gate: ${name} failed (${r.why}, ${took})`);
     process.exit(1);
   }
   const last = name === "laws" ? `${r.stdout.split("\n").filter((l) => /^(ok|cached) law /.test(l)).length} laws` : (r.stdout.trim().split("\n").at(-1) ?? "").slice(0, 120);
   console.log(`gate: ${name} ok (${took})${name === "laws" || name === "mutants" || name === "build" || macOnly.some(([n]) => n === name) ? `: ${last}` : ""}`);
 };
 
-for (const [name, argv] of steps) run(name, argv);
+for (const [name, argv] of steps) await run(name, argv);
 for (const [name, file, arg = "bin/reclaim"] of macOnly) {
-  if (process.platform === "darwin") run(name, ["bun", file, arg]);
+  if (process.platform === "darwin") await run(name, ["bun", file, arg]);
   else console.log(`gate: ${file} not run, macOS only`);
 }
 for (const s of linuxOnly) {
   if (process.platform !== "linux") console.log(`gate: ${s.what} not run, Linux only: ${s.why}`);
   else if (!process.argv.includes("--fixture")) console.log(`gate: ${s.what} not run: pass --fixture (it needs passwordless sudo and mkfs.btrfs)`);
-  else run(s.what, s.argv);
+  else await run(s.what, s.argv);
 }

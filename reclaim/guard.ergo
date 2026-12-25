@@ -13,10 +13,13 @@ import strings
 // config cache line opens its own folder and what is inside it, in a
 // config never tree only, and nothing else.
 //
-// A Mac's guard (MacGuard) also names the owner's home, and the home
+// home is the owner's home on either system: a checkout there or above it
+// makes nothing in the home part of a checkout (RefusalOf). A Mac's guard
+// (MacGuard) also has it as mac, for its own rules, and names the home
 // folders that hold source (code), where only what a tool makes again
 // (Regrows) may be removed.
 type Guard {
+	home   string,
 	exact  []string,
 	trees  []string,
 	nevers []string,
@@ -79,7 +82,7 @@ func NewGuard(home Path, c Config, kept []Path) Guard {
 	for k in kept {
 		keptText = keptText.Append(k.text)
 	}
-	Guard{exact: exact, trees: trees, nevers: nevers, caches: caches, names: protectedNames.Concat(c.Names), kept: keptText, code: []string{}, mac: ""}
+	Guard{home: home.text, exact: exact, trees: trees, nevers: nevers, caches: caches, names: protectedNames.Concat(c.Names), kept: keptText, code: []string{}, mac: ""}
 }
 
 // macHomeTrees are the folders of a Mac's home, beside homeTrees, that

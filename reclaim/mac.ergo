@@ -294,8 +294,9 @@ func Acts(h How) bool {
 }
 
 // RefusalOf is why p is not the tool's to remove: g protects it, or it lies
-// in a checkout and is no folder a tool makes again. Uncommitted and
-// unpushed work is safe because no part of a checkout but those is ever
+// in a checkout and is no folder a tool makes again. A home that is a checkout
+// itself, or lies below one, is still a home: that .git is not asked. Uncommitted
+// and unpushed work is safe because no part of a checkout but those is ever
 // removed, whatever git would say of it.
 func RefusalOf(g Guard, p Path) option.Option[Refusal] needs fs.Pages {
 	let hit = Protects(g, p)
@@ -303,7 +304,7 @@ func RefusalOf(g Guard, p Path) option.Option[Refusal] needs fs.Pages {
 		return hit
 	}
 	let mut dir = filepath.Dir(p.text)
-	for dir != "/" && !Within(g.mac, dir) {
+	for dir != "/" && !Within(g.home, dir) {
 		if exists(dir + "/.git") {
 			return option.Some[Refusal]{Value: Refusal{Path: p.text, Entry: dir, Why: "inside the checkout \(dir)"}}
 		}

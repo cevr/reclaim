@@ -65,7 +65,7 @@ func NewHost() Host { Host }
 
 func TieOf(_ Host, pid int, names []string) history.Tie needs go.Foreign {
 	let seen = native.Process(pid, names)
-	history.Tie{Folder: seen.Folder, Env: seen.Env, Marks: seen.Values}
+	history.Tie{Folder: seen.Folder, Program: seen.Program, Other: seen.Other, Env: seen.Env, Marks: seen.Values}
 }
 
 func Read(_ Host) Option[history.Machine] needs go.Foreign {
@@ -79,7 +79,7 @@ func Read(_ Host) Option[history.Machine] needs go.Foreign {
 // stillHost is a machine that says nothing and holds no receipts, at one time.
 type stillHost {} implements history.Ties, history.Gauges, history.Receipts, time.Clock
 
-func TieOf(_ stillHost, _ int, _ []string) history.Tie { history.Tie{Folder: "/home/u", Env: false, Marks: []string{}} }
+func TieOf(_ stillHost, _ int, _ []string) history.Tie { history.Tie{Folder: "/home/u", Program: "", Other: false, Env: false, Marks: []string{}} }
 
 func Read(_ stillHost) Option[history.Machine] { None }
 

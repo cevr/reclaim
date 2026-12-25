@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"os"
 	"syscall"
 	"unsafe"
 
@@ -40,6 +41,7 @@ const (
 	sysProcInfo   = 336  // proc_info(2)
 	callPidInfo   = 2    // PROC_INFO_CALL_PIDINFO
 	vnodePathInfo = 9    // PROC_PIDVNODEPATHINFO
+	pidPath       = 11   // PROC_PIDPATHINFO
 	infoSize      = 2352 // struct proc_vnodepathinfo: two of 152 bytes and a path
 	folderAt      = 152
 	pathSize      = 1024
@@ -53,6 +55,22 @@ func folder(pid int) string {
 	}
 	path, _, _ := bytes.Cut(info[folderAt:folderAt+pathSize], []byte{0})
 	return string(path)
+}
+
+// program is the path proc_pidpath gives.
+func program(pid int) string {
+	var path [4096]byte
+	n, _, errno := syscall.Syscall6(sysProcInfo, callPidInfo, uintptr(pid), pidPath, 0, uintptr(unsafe.Pointer(&path[0])), uintptr(len(path)))
+	if errno != 0 || int(n) < 0 {
+		return ""
+	}
+	text, _, _ := bytes.Cut(path[:], []byte{0})
+	return string(text)
+}
+
+func other(pid int) bool {
+	p, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	return err == nil && int(p.Eproc.Ucred.Uid) != os.Getuid()
 }
 
 // ReadMachine reads the machine by sysctl. The memory a program can still

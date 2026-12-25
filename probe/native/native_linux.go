@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 func environment(pid int) ([]byte, bool) {
@@ -18,6 +19,19 @@ func folder(pid int) string {
 		return ""
 	}
 	return strings.TrimSuffix(path, " (deleted)")
+}
+
+func program(pid int) string {
+	path, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
+	if err != nil {
+		return ""
+	}
+	return path
+}
+
+func other(pid int) bool {
+	var st syscall.Stat_t
+	return syscall.Stat("/proc/"+strconv.Itoa(pid), &st) == nil && int(st.Uid) != os.Getuid()
 }
 
 // ReadMachine reads the machine from /proc/loadavg and /proc/meminfo.

@@ -16,15 +16,17 @@ let nowhere = Place{Project: Nothing, Lane: Nothing}
 let unplaced = Place{Project: Unknown, Lane: Unknown}
 
 // laneOf is path's place by its form alone: PARENT/DIR/REPO/NAME, DIR one of
-// rules' lane folders and NAME not hidden, is the lane NAME of PARENT/REPO.
+// rules' lane folders and NAME not hidden, is the lane NAME of
+// PARENT/REPO, and the innermost such when one is inside another.
 func laneOf(rules Rules, path string) Option[Place] {
 	let segs = strings.Split(path, "/")
+	let mut at Option[Place] = None
 	for i, seg in segs {
 		if i > 0 && i+2 < segs.Len() && slices.Contains(rules.LaneDirs, seg) && !strings.HasPrefix(segs[i+2], ".") {
-			return Some{Place{Project: strings.Join(segs[0:i], "/") + "/" + segs[i+1], Lane: segs[i+2]}}
+			at = Some{Place{Project: strings.Join(segs[0:i], "/") + "/" + segs[i+1], Lane: segs[i+2]}}
 		}
 	}
-	None
+	at
 }
 
 // places is the place of each folder looked at so far.
@@ -104,10 +106,11 @@ func SessionText(g Group) string {
 	}
 }
 
-// Tie is what ties a process to whoever started it: its working folder (""
-// when it could not be read) and, when its environment could be read, the
-// value of each marker asked for.
-type Tie { Folder string, Env bool, Marks []string }
+// Tie is what ties a process to whoever started it: its working folder and
+// the path of its program ("" when they could not be read), whether another
+// user runs it and, when its environment could be read, the value of each
+// marker asked for.
+type Tie { Folder string, Program string, Other bool, Env bool, Marks []string }
 
 // Ties reads the ties of a process. It gives back the values of the
 // variables named and says nothing of any other.
@@ -144,14 +147,13 @@ func tieOf(t mut table, pid int) Tie needs Ties {
 // owner is the agent and session of p, by its ancestors first and its
 // markers next, as docs/history.md lists the evidence.
 func owner(rules Rules, t mut table, p host.Process) (string, string) needs Ties {
-	let mine = tieOf(t, p.PID)
 	let mut at = p
 	let mut below = p
 	let mut whole = false
 	for _ in 0..64 {
 		match hostOf(rules, at.Comm) {
 		case Some as h:
-			return (h.Value.Agent, session(rules, t, h.Value, at, below, p, mine))
+			return (h.Value.Agent, session(rules, t, h.Value, at, below, p))
 		case None:
 		}
 		if at.PPID <= 1 {
@@ -166,6 +168,7 @@ func owner(rules Rules, t mut table, p host.Process) (string, string) needs Ties
 			break
 		}
 	}
+	let mine = nearest(t, p, 0)
 	let mut found = []Marker{}
 	for i, m in rules.Markers {
 		if mine.Env && i < mine.Marks.Len() && mine.Marks[i] != "" {
@@ -174,26 +177,51 @@ func owner(rules Rules, t mut table, p host.Process) (string, string) needs Ties
 	}
 	if found.Len() == 1 {
 		(found[0].Agent, found[0].Env)
-	} else if found.Len() == 0 && mine.Env && whole {
+	} else if found.Len() == 0 && whole && (mine.Env || service(rules, tieOf(t, p.PID))) {
 		(Nothing, Nothing)
 	} else {
 		(Unknown, Unknown)
 	}
 }
 
+// nearest is the tie of p or, when its environment could not be read, of the
+// first process up from it, as far as the process last, whose was: a process
+// inherits it.
+func nearest(t mut table, p host.Process, last int) Tie needs Ties {
+	let mut at = p
+	for _ in 0..64 {
+		let tie = tieOf(t, at.PID)
+		if tie.Env || at.PID == last || at.PPID <= 1 {
+			return tie
+		}
+		match t.byPid.Get(at.PPID) {
+		case Some as up:
+			at = up.Value
+		case None:
+			return tie
+		}
+	}
+	tieOf(t, at.PID)
+}
+
+// service reports whether tie is of a process no agent of this user starts:
+// another user's, or a program of the system's own folders.
+func service(rules Rules, tie Tie) bool { tie.Other || slices.IndexFunc(rules.Services, func(dir string) bool { strings.HasPrefix(tie.Program, dir+"/") }) >= 0 }
+
 // session is the session of p under the host process at of rule h, whose
 // child on the way to p is below.
-func session(rules Rules, t mut table, h Host, at host.Process, below host.Process, p host.Process, mine Tie) string needs Ties {
+func session(rules Rules, t mut table, h Host, at host.Process, below host.Process, p host.Process) string needs Ties {
 	let run = func(q host.Process) string { "pid-\(q.PID)-\(q.StartTicks)" }
 	match h.Kind {
 	case Pane:
 		return if p.PID == at.PID { Nothing } else { run(below) }
 	case One, Many:
 	}
-	if p.PID != at.PID && mine.Env {
+	if p.PID != at.PID {
+		let mine = nearest(t, p, below.PID)
 		let above = tieOf(t, at.PID)
 		for i, m in rules.Markers {
-			if m.Agent == h.Agent && i < mine.Marks.Len() && mine.Marks[i] != "" && (i >= above.Marks.Len() || above.Marks[i] != mine.Marks[i]) {
+			if mine.Env && m.Agent == h.Agent && i < mine.Marks.Len() && mine.Marks[i] != "" && (i >= above.Marks.Len() || above.Marks[i] != mine.Marks[i]) {
 				return mine.Marks[i]
 			}
 		}
@@ -223,6 +251,7 @@ law PathsHaveOnePlace(deep string) {
 		let r = DefaultRules()
 			placeOf(r, reclaim.Text(below), &known) == Place{Project: "/home/u/src/app", Lane: "fix-it"} &&
 			placeOf(r, "/home/u/src/.rifts/app/b/x", &known) == Place{Project: "/home/u/src/app", Lane: "b"} &&
+			placeOf(r, "/home/u/src/.work/app/fix-it/tmp/.work/lib/try", &known) == Place{Project: "/home/u/src/.work/app/fix-it/tmp/lib", Lane: "try"} &&
 			placeOf(r, "/home/u/src/.work/app/.work-trash/x", &known) == nowhere &&
 			placeOf(r, "/home/u/src/app/cmd", &known) == Place{Project: "/home/u/src/app", Lane: Nothing} &&
 			placeOf(r, "/home/u/notes", &known) == nowhere && placeOf(r, "", &known) == unplaced
@@ -243,18 +272,22 @@ law ProcessesHaveOneOwner() {
 		p(1, 0, "init"), p(10, 1, "opencode-2.6"), p(11, 10, "zsh"), p(12, 11, "go"), p(13, 10, "lsp"),
 		p(20, 1, "claude"), p(21, 20, "zsh"), p(22, 20, "node"), p(30, 1, "server"), p(31, 1, "daemon"), p(32, 1, "editor"),
 		p(40, 1, "tmux: server"), p(41, 40, "zsh"), p(42, 41, "vim"), p(50, 11, "claude"), p(51, 50, "rg"), p(33, 1, "both"), p(60, 99, "orphan"),
+		p(14, 12, "sh"), p(34, 1, "indexer"), p(35, 1, "rootd"), p(36, 1, "sh"), p(37, 30, "sh"),
 	}
 	let none = []string{"", "", ""}
 	let ties = SampleTies{Of: Map[int, Tie]{
-		10: Tie{Folder: "/", Env: true, Marks: []string{"ses_outer", "", ""}},
-		12: Tie{Folder: "/", Env: true, Marks: []string{"ses_a", "", ""}},
-		13: Tie{Folder: "/", Env: true, Marks: []string{"ses_outer", "", ""}},
-		22: Tie{Folder: "/", Env: true, Marks: []string{"", "c-1", ""}},
-		30: Tie{Folder: "/", Env: true, Marks: []string{"ses_b", "", ""}},
-		32: Tie{Folder: "/", Env: true, Marks: none},
-		33: Tie{Folder: "/", Env: true, Marks: []string{"ses_b", "c-2", ""}},
-		51: Tie{Folder: "/", Env: true, Marks: []string{"ses_a", "c-3", ""}},
-		60: Tie{Folder: "/", Env: true, Marks: none},
+		10: Tie{Folder: "/", Program: "", Other: false, Env: true, Marks: []string{"ses_outer", "", ""}},
+		12: Tie{Folder: "/", Program: "", Other: false, Env: true, Marks: []string{"ses_a", "", ""}},
+		13: Tie{Folder: "/", Program: "", Other: false, Env: true, Marks: []string{"ses_outer", "", ""}},
+		22: Tie{Folder: "/", Program: "", Other: false, Env: true, Marks: []string{"", "c-1", ""}},
+		30: Tie{Folder: "/", Program: "", Other: false, Env: true, Marks: []string{"ses_b", "", ""}},
+		32: Tie{Folder: "/", Program: "", Other: false, Env: true, Marks: none},
+		33: Tie{Folder: "/", Program: "", Other: false, Env: true, Marks: []string{"ses_b", "c-2", ""}},
+		51: Tie{Folder: "/", Program: "", Other: false, Env: true, Marks: []string{"ses_a", "c-3", ""}},
+		60: Tie{Folder: "/", Program: "", Other: false, Env: true, Marks: none},
+		34: Tie{Folder: "/", Program: "/usr/libexec/indexer", Other: false, Env: false, Marks: none},
+		35: Tie{Folder: "", Program: "", Other: true, Env: false, Marks: none},
+		36: Tie{Folder: "/", Program: "/bin/sh", Other: false, Env: false, Marks: none},
 	}}
 	let r = DefaultRules()
 	let mut t = newTable(r, ps)
@@ -263,6 +296,7 @@ law ProcessesHaveOneOwner() {
 		10: ("opencode", Unknown), 12: ("opencode", "ses_a"), 13: ("opencode", Unknown), 11: ("opencode", Unknown),
 		20: ("claude", "pid-20-1"), 21: ("claude", "pid-20-1"), 22: ("claude", "c-1"), 30: ("opencode", "ses_b"), 31: (Unknown, Unknown),
 		32: (Nothing, Nothing), 40: ("tmux", Nothing), 42: ("tmux", "pid-41-1"), 51: ("claude", "c-3"), 33: (Unknown, Unknown), 60: (Unknown, Unknown),
+		14: ("opencode", "ses_a"), 34: (Nothing, Nothing), 35: (Nothing, Nothing), 36: (Unknown, Unknown), 37: ("opencode", "ses_b"),
 	}
 	with context { Ties: ties } {
 		for q in ps {

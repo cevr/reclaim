@@ -317,7 +317,7 @@ func answered(s history.Store, q string, ask historyAsk, w history.Window) fails
 		} else {
 			io.Stdout.Println("burned, by \(asked):")
 			for r in rows {
-				io.Stdout.Println("  \(r.CPUSeconds) s\tpeak \(human(r.Memory))\t\(r.Rate)% at \(r.At)\t\(r.Name)")
+				io.Stdout.Println("  \(r.CPUMillis / 1000).\(r.CPUMillis % 1000 / 100) s\tpeak \(human(r.Memory))\t\(r.Rate)% at \(r.At)\t\(r.Name)")
 			}
 		}
 	case "free":

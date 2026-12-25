@@ -142,7 +142,7 @@ func TieOf(t SampleTies, pid int, _ []string) Tie {
 	case Some as got:
 		got.Value
 	case None:
-		Tie{Folder: "", Env: false, Marks: []string{}}
+		Tie{Folder: "", Program: "", Other: false, Env: false, Marks: []string{}}
 	}
 }
 

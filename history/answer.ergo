@@ -11,10 +11,10 @@ type Grown { Name string, Grew int, Shrank int, Peak int }
 // by nobody the record knows.
 type Shrunk { Path string, Shrank int, Removed int, Plans []string, Unknown int }
 
-// Burned is the CPU seconds and the most memory of one program, agent,
+// Burned is the CPU time and the most memory of one program, agent,
 // session, project or lane, its highest rate (percent of one core) and when
 // that was, and the first and last sample of at least half that rate.
-type Burned { Name string, CPUSeconds int, Memory int, Rate int, At int, From int, To int }
+type Burned { Name string, CPUMillis int, Memory int, Rate int, At int, From int, To int }
 
 // Space is a volume's free bytes at a sample, and the lowest since the one
 // before it.

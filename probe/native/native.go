@@ -12,19 +12,22 @@ import (
 )
 
 // Seen is what could be read of a process. Folder is "" when the system
-// would not say. Env says whether its environment could be read, and Values
+// would not say, and so is Program, its executable. Other says that another
+// user runs it. Env says whether its environment could be read, and Values
 // holds one value per name asked for, "" where it has none.
 type Seen struct {
-	Folder string
-	Env    bool
-	Values []string
+	Folder  string
+	Program string
+	Other   bool
+	Env     bool
+	Values  []string
 }
 
 // Process reads pid. The block of its environment is searched for names and
 // dropped here: no other variable, and no argument, leaves this function.
 func Process(pid int, names []string) Seen {
 	block, ok := environment(pid)
-	return Seen{Folder: folder(pid), Env: ok, Values: Pick(block, names)}
+	return Seen{Folder: folder(pid), Program: program(pid), Other: other(pid), Env: ok, Values: Pick(block, names)}
 }
 
 // Pick is the value of each of names in block, NUL-separated NAME=VALUE

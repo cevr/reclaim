@@ -203,7 +203,7 @@ func volumesOf(paths []string, problems mut []string) []Volume needs host.Volume
 
 // usesOf is every live process as the next sample will find it, and what each
 // group used since prior. A process is judged once: a known one keeps its
-// group. The first sample is the base line: it gives no CPU.
+// group. The first table is the base line: it gives no CPU.
 func usesOf(rules Rules, prior Prior, live []host.Process, now int, seen mut places) ([]Known, []Use) needs Ties | Trees {
 	let mut before = Map[int, Known]{}
 	for k in prior.Procs {
@@ -216,7 +216,7 @@ func usesOf(rules Rules, prior Prior, live []host.Process, now int, seen mut pla
 	for p in live {
 		let ticks = int(host.CPUTicks(p))
 		let mut group = Group{Program: p.Comm, Agent: Unknown, Session: Unknown, Place: unplaced}
-		let mut spent = if prior.Last == 0 { 0 } else { ticks }
+		let mut spent = if prior.Procs.Len() == 0 { 0 } else { ticks }
 		let mut old = false
 		match before.Get(p.PID) {
 		case Some as k:

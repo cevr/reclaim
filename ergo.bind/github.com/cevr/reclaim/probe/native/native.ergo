@@ -27,7 +27,9 @@ extern go github.com/cevr/reclaim/probe/native.ReadMachine func ReadMachine() Ma
 
 // ergo:go type Seen struct
 extern go github.com/cevr/reclaim/probe/native.Seen type Seen {
-	Folder string,
-	Env    bool,
-	Values []string,
+	Folder  string,
+	Program string,
+	Other   bool,
+	Env     bool,
+	Values  []string,
 }

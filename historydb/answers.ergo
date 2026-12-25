@@ -56,7 +56,7 @@ func Burned(s Store, w history.Window, by history.By) []history.Burned fails his
 	}
 	let mut out = []history.Burned{}
 	for r in try ask(s.db, "WITH each AS (SELECT \(name) AS who, samples.at AS at, samples.span AS span, sum(cpu) AS cpu, sum(uses.memory) AS memory, sum(rate) AS rate FROM uses JOIN samples ON samples.id = sample JOIN groups ON groups.id = grp WHERE \(inside) GROUP BY who, sample), top AS (SELECT who AS name, max(rate) AS most FROM each GROUP BY who) SELECT who, sum(cpu), max(memory), most, min(CASE WHEN rate = most THEN at END), min(CASE WHEN rate * 2 >= most THEN at - span END), max(CASE WHEN rate * 2 >= most THEN at END) FROM each JOIN top ON name = who GROUP BY who ORDER BY 2 DESC, 3 DESC, who", bounds(w)) {
-		out = out.Append(history.Burned{Name: text(r, 0), CPUSeconds: number(r, 1) / 1000, Memory: number(r, 2), Rate: number(r, 3), At: number(r, 4), From: number(r, 5), To: number(r, 6)})
+		out = out.Append(history.Burned{Name: text(r, 0), CPUMillis: number(r, 1), Memory: number(r, 2), Rate: number(r, 3), At: number(r, 4), From: number(r, 5), To: number(r, 6)})
 	}
 	out
 }

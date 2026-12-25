@@ -27,7 +27,8 @@ type Recorded {
 
 	// WhatArrivesIsGrowth: the first walk of what was there is the base
 	// line, a lane or a cache that came later is growth, and one that went
-	// away is loss, whether or not its folder is still looked for.
+	// away is loss, whether or not its folder is still looked for. What a
+	// process burned before the first table is no news.
 	law WhatArrivesIsGrowth() { CheckArrivals() },
 
 	// ARemovalIsSeenThroughARefill: bytes an apply removed are told as
@@ -105,7 +106,7 @@ func lived(procs []spin) world {
 func CheckDays(_ onMemory) bool needs go.Foreign {
 	opened(func(_ sql.DB, s Store) bool fails history.Broken | history.Raced {
 		let w = lived([]spin{
-			spin{Pid: 1, Up: 0, Comm: "init", From: 0, To: hour(9, 0), Rate: 0, Memory: mib, Folder: "/", Mark: ""},
+			spin{Pid: 1, Up: 0, Comm: "init", From: 0, To: hour(9, 0), Rate: 1, Memory: mib, Folder: "/", Mark: ""},
 			spin{Pid: 10, Up: 1, Comm: "opencode-2", From: 0, To: hour(9, 0), Rate: 0, Memory: 500 * mib, Folder: "/home/u", Mark: ""},
 			spin{Pid: 11, Up: 10, Comm: "builder", From: hour(0, 10), To: hour(0, 12), Rate: 1, Memory: 200 * mib, Folder: laneRoot, Mark: "ses_a"},
 			spin{Pid: 12, Up: 1, Comm: "spinner", From: hour(0, 14), To: hour(0, 15), Rate: 100, Memory: mib, Folder: "/home/u/src/app", Mark: ""},
@@ -155,8 +156,9 @@ func CheckDays(_ onMemory) bool needs go.Foreign {
 				history.Shrunk{Path: index, Shrank: 300 * mib, Removed: 300 * mib, Plans: []string{"p-1"}, Unknown: 0},
 			} && history.Refills(days) == []history.Refill{history.Refill{Path: cache, Days: 2, PerDay: 1000 * mib}} &&
 			(try s.Attended(all)) == []history.Attended{history.Attended{Path: laneRoot, Session: "opencode ses_a", Grew: lane}} &&
-			cpu[0].Name == "spinner" && cpu[0].CPUSeconds == 3600 && cpu[0].Rate == 100 && cpu[0].From == hour(0, 14) && cpu[0].To == hour(0, 15) &&
-			slices.IndexFunc(agents, func(b history.Burned) bool { b.Name == "opencode ses_a" && b.CPUSeconds == 72 && b.Memory == 200*mib }) >= 0 &&
+			cpu[0].Name == "spinner" && cpu[0].CPUMillis == 3600000 && cpu[0].Rate == 100 && cpu[0].From == hour(0, 14) && cpu[0].To == hour(0, 15) &&
+			cpu[1].Name == "init" && cpu[1].CPUMillis == 1725000 &&
+			slices.IndexFunc(agents, func(b history.Burned) bool { b.Name == "opencode ses_a" && b.CPUMillis == 72000 && b.Memory == 200*mib }) >= 0 &&
 			near(out[0].EmptyAt, midnight+400*gib/(mib/64)) && out[0].PerDay == -86400*mib/64 &&
 			press.Len() == 575 && press[0].Load == 250 && press[0].SwapUsed == gib
 	})
@@ -175,12 +177,14 @@ func CheckArrivals(_ onMemory) bool needs go.Foreign {
 		let first = try s.Grown(history.Window{From: 0, To: hour(9, 0)}, history.ByPath)
 		w.plot.Plant("/home/u/src/.work/app/new/a", 5*mib)
 		w.plot.Plant("/home/u/.npm/_cacache/x", 3*mib)
+		w.state.Update(func(was planted) planted { planted{..was, Procs: []spin{spin{Pid: 12, Up: 1, Comm: "spinner", From: 0, To: hour(9, 0), Rate: 100, Memory: mib, Folder: "/", Mark: ""}}} })
 		try step(1)
 		w.plot.Uproot("/home/u/src/.work/app/new")
 		w.plot.Uproot("/home/u/.npm/_cacache")
 		try step(2)
 		try step(3)
-		first.Len() == 0 && (try s.Grown(history.Window{From: 0, To: hour(9, 0)}, history.ByPath)) == []history.Grown{
+		let cpu = try s.Burned(history.Window{From: 0, To: hour(9, 0)}, history.ByProgram)
+		first.Len() == 0 && cpu[0].Name == "spinner" && cpu[0].CPUMillis == 600000 && (try s.Grown(history.Window{From: 0, To: hour(9, 0)}, history.ByPath)) == []history.Grown{
 			history.Grown{Name: "/home/u/src/.work/app/new", Grew: 5 * mib, Shrank: 5 * mib, Peak: 5 * mib},
 			history.Grown{Name: "/home/u/.npm/_cacache", Grew: 3 * mib, Shrank: 3 * mib, Peak: 3 * mib},
 		}
@@ -227,7 +231,7 @@ func hand(after int, at int, x int) history.Batch {
 func told(s Store, w history.Window) ([]history.Grown, []history.Grown, [](string, int, int, int), []int, []history.Day) fails history.Broken {
 	let mut used = [](string, int, int, int){}
 	for b in try s.Burned(w, history.ByProgram) {
-		used = used.Append((b.Name, b.CPUSeconds, b.Memory, b.Rate))
+		used = used.Append((b.Name, b.CPUMillis, b.Memory, b.Rate))
 	}
 	let mut lows = []int{}
 	for o in history.Outlooks(try s.Spaces(w)) {

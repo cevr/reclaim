@@ -30,6 +30,8 @@ type Host { Comm string, Agent string, Kind HostKind }
 type Marker { Env string, Agent string }
 
 // Rules is every attribution rule: data, so that a host adds its own.
+// Services is the folders of the system's own programs, which no agent leaves
+// running.
 type Rules {
 	Projects  []string,
 	Track     []string,
@@ -37,6 +39,7 @@ type Rules {
 	LaneDirs  []string,
 	Hosts     []Host,
 	Markers   []Marker,
+	Services  []string,
 }
 
 // DefaultRules is the rules of a host with no history file.
@@ -59,6 +62,7 @@ func DefaultRules() Rules {
 			Marker{Env: "CLAUDE_CODE_SESSION_ID", Agent: "claude"},
 			Marker{Env: "CODEX_THREAD_ID", Agent: "codex"},
 		},
+		Services: []string{"/System", "/usr/libexec", "/usr/sbin", "/sbin", "/Library/Apple"},
 	}
 }
 

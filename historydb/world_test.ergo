@@ -69,10 +69,10 @@ func Read(_ world) Option[history.Machine] { Some{history.Machine{Load: 250, Swa
 func TieOf(w world, pid int, _ []string) history.Tie {
 	for p in w.state.Get().Procs {
 		if p.Pid == pid {
-			return history.Tie{Folder: p.Folder, Env: true, Marks: []string{p.Mark, "", ""}}
+			return history.Tie{Folder: p.Folder, Program: "", Other: false, Env: true, Marks: []string{p.Mark, "", ""}}
 		}
 	}
-	history.Tie{Folder: "", Env: false, Marks: []string{}}
+	history.Tie{Folder: "", Program: "", Other: false, Env: false, Marks: []string{}}
 }
 
 func Leave(w world, r history.Receipt) fails history.Lost { leave(w, r) }

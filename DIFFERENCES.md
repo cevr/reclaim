@@ -30,3 +30,35 @@ table, and each row must be seen, so a row that no longer holds fails too.
 | ignored data, or old shared temp files, whose blocks are all clones held elsewhere too | gives their `du` bytes as what removal frees | own bytes 0, under the least an item must free, so not listed | the rule of `clones-inside-a-du-item`; four such items on a real home |
 | a volume without clones (not APFS) | takes the `du` bytes | the same, and the item's method says `blocks` | `OwnedDecodes` |
 | two sizes that differ only in rounding | prints GB with two decimals | gives bytes | the comparison allows 0.01 GB where the skill's own source rounds |
+
+# Differences from the skill's cleanup scripts
+
+`parity/cull.ts`, `parity/prune.ts` and `parity/webview.ts` make one generated
+tree twice (seeds 42 and 7), run the skill's script on one and `reclaim apply` on
+the other, and compare every file left (bytes, mode, time) and the bytes freed.
+Again a difference passes only as a row here, and each must be seen.
+
+## Seen in the generated trees
+
+| Name | Case | The skill | reclaim |
+| --- | --- | --- | --- |
+| private-transcript | a transcript only its owner may read (0600) | rewrites it readable by all (0644) | keeps its mode |
+| linked-transcript | a transcript that is a link to a file elsewhere | puts a rewritten copy where the link was | leaves a link alone |
+| open-transcript | an old transcript a process has open | rewrites it | leaves it, for the next run |
+| broken-utf8 | a transcript with bytes that are no UTF-8 beside its images | turns those bytes into U+FFFD in every line | keeps every other line byte for byte |
+| proto-key | a rewritten line with a `__proto__` key | drops that key and its value | keeps it |
+| open-spill | an old tool-result a process has open | removes it | leaves it |
+| checkout-in-scratchpad | an idle scratchpad that holds a `.git` | removes it | refuses it: a checkout stays whole |
+
+The WebView leftovers have no difference.
+
+## Not in the generated trees
+
+| Case | The skill | reclaim | Shown by |
+| --- | --- | --- | --- |
+| a rewritten transcript's times | cut to the millisecond | to the nanosecond | `parity/cull.ts` compares its own to the nanosecond |
+| a line with more than 10,000 lists in each other | rewritten up to what the runtime's stack holds | stays | `CullTakesOnlyImages` |
+| an agent file or transcript under a `never` or `keep.d` line | knows neither | stays | `ALiveTranscriptIsLeft`, `EachWayHasItsPlaces` |
+| under 55 MB of images, or 50 MiB of old files | cleaned | not listed, as in the skill's survey | `parity/survey.ts` |
+| a browser that does not end | its profile is removed under it after a second | waits 5 seconds, then says so and leaves the profile | `OnlyTheUnownedStop` |
+| a browser stopped by its number | whatever has the number now | only the process that started when the survey saw it | `OnlyTheUnownedStop` |

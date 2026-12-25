@@ -81,13 +81,60 @@ kernel's own spelling.
 
 At the pin an `extern go` of the module's own package builds only with
 `ERGO_FALLBACK=on`; without it `ergo test` and `ergo build` refuse the three
-functions of `darwin/darwin.ergo` that call one. The gate and `scripts/build.ts`
-set it. In std these bodies would need no such setting.
+functions of `darwin/darwin.ergo` and the four of `moves/moves.ergo` that call
+one. The gate and `scripts/build.ts` set it. In std these bodies would need no such setting.
 
 ## No volume gauge on macOS
 
-`statfs/` reads the gain of a volume after `sync -f`, which is Linux's. On a Mac
-the receipt has each item's bytes and no volume line.
+`host.Volumes` reads no mount table on macOS, and its `sync` takes no path. The
+receipt there runs `sync` and reads `df -Pk` (`statfs.Df`). `statfs(2)` in std
+would name the volume, its mount point and its free bytes with no program run.
+
+## A rename that never replaces and never crosses
+
+`fs.Writes.Rename` replaces a file that is at the new name, and whether it may
+cross volumes is the provider's to say. Putting a file in a Trash needs the
+opposite: fail when the name is taken, in the same step, and never copy.
+
+```ergo
+import fs
+import os
+
+func main() needs os.Ambient {
+	let files = fs.NewHost()
+	files.Rename("a", "b") catch {
+	case fs.NotFound, fs.Denied, fs.Failed, fs.CrossDevice:
+		return
+	}
+}
+```
+
+With both files there, `b` is lost and nothing fails. **Filled here, ready to
+lift:** `moves.MoveNew` (`renameatx_np` with RENAME_EXCL, typed `fs.Exists` and
+`fs.CrossDevice`); Linux has the same as `renameat2` with RENAME_NOREPLACE. A
+volume that knows no exclusive rename (some network and FAT ones) answers
+ENOTSUP, and the item is reported failed and stays.
+
+## Times, modes and extended attributes of a rewritten file
+
+`fs.Writes` sets no times (`moves.SetTimes`, `utimensat`, does), and
+`fs.Access` has no variant for a permission to write or execute without reading,
+so `Info.Perm` is not always a `Mode`: `cull` gives such a file the read too.
+Extended attributes and ACLs can be neither read nor written, so a transcript
+that has some loses them when it is rewritten, as with the skill's script.
+
+## Finder's Put Back
+
+Finder keeps where a trashed item came from in the Trash's own `.DS_Store`, which
+no documented call writes; the public way (`NSFileManager trashItemAtURL`) needs
+Foundation, which Ergo binds nothing of. So Finder offers no Put Back for an
+item moved here, and the receipt says where it was.
+
+## Who runs the program, and the owner's clock
+
+`os` gives no user number, and `time` no local zone. `moves.User` and
+`moves.LocalClock` call Go for them: the number names the folder in `.Trashes`,
+and the clock the suffix of a name that is taken.
 
 ## The XDG config folder on macOS
 

@@ -49,7 +49,7 @@ The receipt gives, per item and per rule, the bytes the survey expected
 APFS on a Mac) and the
 exclusive and allocated bytes and files measured from the item itself as
 it was removed. A dry run fills the same totals with the items it would
-remove. Each volume's gain (statfs after `sync -f`) is read once for the
+remove. Each volume's gain (statfs after `sync -f`; on a Mac `df` after `sync`) is read once for the
 whole apply, and marked `Moved` by how far it lies outside what was
 removed when other processes wrote the volume meanwhile: the gain is never
 presented as an item's. Applying the same plan twice removes nothing:
@@ -99,10 +99,7 @@ and `work` workspaces and their trash, worktrees, loose folders and big files.
   (`--idle-days`), agent files and temp entries for 7 (`--transcript-days`);
   `--keep-since` keeps every agent file written since that day. Code is looked
   for in `~/Developer` (`--roots`).
-- **A tool's own command.** Where a tool removes its own things (`work rm`,
-  `rift`, `xcrun simctl`, `docker`, `npm cache clean`), the item names that
-  command and apply never deletes behind the tool's back: it says `skipped`
-  with the command.
+- **What removes an item** is the item's `action`, as the next section says.
 - **Own bytes** are what removing the item gives back. Blocks shared by clones
   count only when the whole clone family is inside the item, and a hard-linked
   file only when all its links are. When a clone was written to since, APFS no
@@ -120,6 +117,48 @@ and `work` workspaces and their trash, worktrees, loose folders and big files.
 skill's, [MEASURE.md](MEASURE.md) what it costs, and [GAPS.md](GAPS.md) what
 Ergo's library lacks for it. The btrfs fixture runs on Linux only
 (`scripts/gate.ts` says why).
+
+### How a Mac's items are removed
+
+- **By path**: caches, build output and other things a tool makes again are
+  deleted.
+- **To the Trash**: the owner's own files (ignored data, loose folders, big
+  files, old temp entries) are never deleted. Each path moves in one rename,
+  whole, so it can be put back: into `~/.Trash` when it is on the volume of the
+  home, else into `.Trashes/<uid>` at the top of its own volume. Which volume
+  that is, the device numbers say. A name the Trash holds gets the time of day,
+  as Finder gives it. Without a Trash on its volume the item is refused as
+  `no-trash` and stays: nothing is made there and nothing is copied across. The
+  receipt says where each path went. **A moved item frees nothing** until the
+  Trash is emptied, which is yours to do in Finder; its size is under
+  `trashed`, not `own`, and each volume shows its free bytes before and after.
+  Finder's own Put Back does not know these items: move them back by hand, from
+  the receipt.
+- **By the owning tool**: a `work` workspace (`work rm`), a Rift (`rift
+  remove`), their trash (`work gc -older 24h`, `rift gc`), a worktree (`git
+  worktree remove`), dead simulators (`xcrun simctl delete unavailable`), Docker
+  (`docker image prune -f -a` and the like) and the package managers' caches.
+  Apply runs that command, with your environment, in the folder the action names,
+  and never deletes such an item itself. `ran` gives what the tool printed; a
+  tool that is not installed is `no-tool`, one that fails is `failed` with its
+  output, and the other items go on.
+- **Agents' files**, which the skill has three scripts for:
+  - *inlined images*: transcripts of Claude and Codex are rewritten without
+    their base64 images and documents. The text, the mode and the times stay,
+    and every other line stays byte for byte. A transcript written in the last
+    hour, or that a process has open, is left.
+  - *subagent transcripts, tool-result spills, scratchpads* last written before
+    `--transcript-days`, or before `--keep-since` when that is earlier. A
+    session's own transcript and memory stay, so it still resumes.
+  - *Bun WebView profiles* nobody uses for an hour. A headless Chrome whose
+    parent is gone is stopped first (SIGTERM), when it is still the process the
+    survey saw.
+
+User data and what a tool warns of are taken by id alone (`--yes --items`). On
+Linux nothing moves to a trash: no rule there lists the owner's own files but the
+trash itself, which is emptied by id, and such an item would be `no-trash`.
+What has no safe command to run (models, Android's SDK and emulators, large logs,
+the Trash) is listed with what to do and is not removable.
 
 ## Config
 
@@ -210,8 +249,23 @@ Sessions list paths they still need, one per line, in files under
 | LinkedFileCountsWhenWhole | `clones/clones.ergo` | a hard-linked file counts once, and as own only when all its links are inside |
 | HoldsAreInside | `holds/holds.ergo` | a folder is held by what is open inside it, not beside it |
 | OwnedDecodes, ProcessDecodes | `darwin/darwin.ergo` | the kernel's records read back as written |
+| OwnersFilesMoveWhole | `trash/trash.ergo` | every item of the owner's own that the tool takes ends in the Trash with its files and bytes as they were, beside what the Trash held, and none may be unlinked |
+| EachVolumeItsOwnTrash | `trash/trash.ergo` | a file goes to the Trash of its own volume and to this user's folder there; without one, or on a host that keeps none, it is refused and stays |
+| StoppedAnywhereEachIsWhole | `trash/trash.ergo` | an apply cut after any number of moves leaves each path whole in its place or in the Trash, and says which |
+| OnlyTheSurveyedMove | `trash/trash.ergo` | an item changed, in use or kept since the survey does not move |
+| ClashNamesAsFinder | `trash/trash.ergo` | a name the Trash holds gets the time of day before its extension |
+| AToolRemovesWhatItOwns | `command/command.ergo` | an item a tool owns is taken by one run of its command, in its folder, and by nothing else; a missing or a failing tool is said |
+| CullTakesOnlyImages | `transcripts/transcripts.ergo` | a line loses its inline images and is written as JavaScript writes it; every other line stays byte for byte |
+| NumbersAsJavaScript | `transcripts/transcripts.ergo` | a number is written with JavaScript's digits at each edge of their shape |
+| ALiveTranscriptIsLeft | `cull/cull.ergo` | a transcript written within the hour or since the survey, held open or kept stays; the others keep their times |
+| OnlyOldAgentFilesGo | `cull/cull.ergo` | a prune takes the old files of the one kind it names and no folder, transcript, memory or file in use |
+| OnlyTheUnownedStop | `unowned/unowned.ergo` | only a headless browser without a parent, as the survey saw it, is stopped, and its profile goes once it ended |
+| EachWayHasItsPlaces | `reclaim/guard.ergo` | what each way may take: the Trash the owner's source folders, a cull and a prune the agents' two folders; the owner's own lines stop every way |
+| EachWayHasOneRemover | `ways/ways.ergo` | an item goes to the remover of its way and to no other |
+| EveryWayIsSaved | `reclaim/mac.ergo` | a saved plan keeps each item's way with all it needs |
+| DfReadsAnyMount | `statfs/statfs.ergo` | a Mac volume's free bytes are read whatever its name holds |
 
-On a Mac the gate also runs four comparisons with the real thing, each in a
+On a Mac the gate also runs eight comparisons with the real thing, each in a
 scratch folder it makes and removes:
 
 - `parity/volume.ts`: on a small APFS disk image, what reclaim says a folder of
@@ -223,6 +277,13 @@ scratch folder it makes and removes:
   generated homes, item by item (not run where the skill is not).
 - `scripts/history-live.ts bound`: a lane made by `cp -c` is recorded with its own
   bytes only, and a process with its CPU and the session its marker names.
+- `parity/trash.ts`: the built program on generated homes and a disk image of its
+  own: every item of the owner's own ends whole in the Trash of its volume, each
+  tool is run once as named (all are stand-ins), and a program killed at 20
+  points leaves every folder whole.
+- `parity/cull.ts`, `parity/prune.ts`, `parity/webview.ts`: each cleanup script of
+  the skill and this program on two copies of one tree, file by file (not run
+  where the skill is not).
 
 `bun scripts/history-live.ts watch|bound|kill|cost|size` records a home it makes itself.
 
@@ -239,7 +300,14 @@ into after the survey.
 | `reclaim/reclaimapi`, `reclaim/reclaimmcp` | generated by `ergo gen mcp ./reclaim.Reclaimer` |
 | `service/` | the host's Reclaimer |
 | `planfile/` | the plans folder |
+| `ways/` | the remover that hands an item to the one for its way |
 | `disk/` | the removing remover |
+| `trash/` | the move to the Trash of the item's volume |
+| `command/` | the owning tool's own command |
+| `cull/` | the image cull and the prune of agents' files |
+| `transcripts/` | a transcript line without its images, written as JavaScript writes it |
+| `unowned/` | the browsers nobody owns, and their profiles |
+| `moves/` | a rename that never replaces or crosses volumes, a file's times, the user number |
 | `stop/` | the process stopper |
 | `statfs/` | the volume gauge |
 | `clones/` | what a set of files owns when files are clones, over any `Clones` |

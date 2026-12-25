@@ -27,5 +27,6 @@ table, and each row must be seen, so a row that no longer holds fails too.
 | an entry of the Claude versions folder that is no version | stops with an error | passes over it | `MacRulesWaitTheirDays` (`latest`) |
 | a transcript or temp folder that only a config line guards | knows no config | refused | `NeverLineAnywhereGuards` |
 | a flag it does not know, or a count of 0 | ignores the flag; takes 0 | exit 2 with the usage | `cmd/reclaim` |
+| ignored data, or old shared temp files, whose blocks are all clones held elsewhere too | gives their `du` bytes as what removal frees | own bytes 0, under the least an item must free, so not listed | the rule of `clones-inside-a-du-item`; four such items on a real home |
 | a volume without clones (not APFS) | takes the `du` bytes | the same, and the item's method says `blocks` | `OwnedDecodes` |
 | two sizes that differ only in rounding | prints GB with two decimals | gives bytes | the comparison allows 0.01 GB where the skill's own source rounds |

@@ -253,7 +253,13 @@ law AWalkInPiecesIsTheWalk(sizes []uint8, page uint8) {
 				want = want + int(n)
 			}
 		}
-		partOf(whole, "d0").Own == want && w.Parts == whole.Parts
+		let mut beside = 0
+		for i, n in sizes {
+			if i%5 == 1 {
+				beside = beside + int(n)
+			}
+		}
+		partOf(whole, "d0").Own == want && partOf(whole, "d1").Own == beside && w.Parts == whole.Parts
 	}
 }
 

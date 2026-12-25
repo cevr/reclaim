@@ -18,6 +18,7 @@ type Recorded {
 	CheckBudget(entries uint8) bool,
 	CheckFair(small uint8) bool,
 	CheckClones() bool,
+	CheckWeight() bool,
 	CheckPrivate() bool,
 	CheckVersions() bool,
 
@@ -61,6 +62,10 @@ type Recorded {
 	// the project's, and weighs what it wrote until that is removed; when the
 	// lane goes, that is no growth of the project's.
 	law ACloneIsNobodysLoss() { CheckClones() },
+
+	// AHomeOfClonesWeighsNoMore: while the walks of a home whose every file is
+	// a clone are not done, the store is as large as for one of plain files.
+	law AHomeOfClonesWeighsNoMore() { CheckWeight() },
 
 	// NoSecretIsStored: no command line is in the store.
 	law NoSecretIsStored() { CheckPrivate() },
@@ -413,6 +418,30 @@ func CheckClones(_ onMemory) bool needs go.Foreign {
 		let end = try s.Grown(history.Window{From: 0, To: hour(9, 0)}, history.ByPath)
 		own == 10*mib && freed && end == grew && grew[0].Name == lane && grew[0].Grew == 10*mib && grew[0].Shrank == 10*mib
 	})
+}
+
+func CheckWeight(_ onMemory) bool needs go.Foreign {
+	let pages = func(clones bool) int needs go.Foreign {
+		let mut size = 0
+		let whole = opened(func(db sql.DB, s Store) bool fails history.Broken | history.Raced {
+			let w = lived([]spin{})
+			for i in 0..1500 {
+				let to = "/home/u/src/.work/app/twin/d\(i % 9)/f\(i)"
+				w.plot.Plant("\(cache)/f\(i)", 100)
+				if clones && i%5 == 0 {
+					w.plot.Clone("\(cache)/f\(i)", to)
+				} else {
+					w.plot.Plant(to, 100)
+				}
+			}
+			let r = try sampled(s, w, history.Setup{..setup(), Limits: history.Limits{..history.DefaultLimits(false), Entries: 1200}})
+			size = numberAt(try ask(db, "SELECT page_count FROM pragma_page_count", []sql.Value{}), 0)
+			r.Waiting > 0
+		})
+		if whole { size } else { 0 }
+	}
+	let plain = pages(false)
+	plain > 0 && pages(true) <= plain+1
 }
 
 func CheckPrivate(_ onMemory) bool needs go.Foreign {

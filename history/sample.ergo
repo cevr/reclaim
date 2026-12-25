@@ -554,9 +554,12 @@ law CloningFreesNothing(size uint16, gone uint16, over uint16) {
 	let cloned = to(was, 0, whole)
 	// A clone of the tree, itself new, that wrote over some of what it shares.
 	let clone = to(Item{..was, Own: 0, Allocated: whole}, most(0, whole-int(over)), whole)
+	// A tree that shared some with others before it was cloned.
+	let mixed = Item{..was, Allocated: whole + int(over)}
+	let back = to(to(mixed, 0, whole+int(over)), whole, whole+int(over))
 	// The clone's files that are still whole go with it.
 	let less = to(was, 0, int(size))
-	level(cloned) == whole && level(to(cloned, whole, whole)) == whole && level(clone) == most(0, whole-int(over)) && level(to(cloned, 0, 0)) == 0 && level(less) == int(size) && level(to(cloned, int(over), whole+int(over))) == whole+int(over)
+	level(cloned) == whole && level(back) == whole && level(to(cloned, whole, whole)) == whole && level(clone) == most(0, whole-int(over)) && level(to(cloned, 0, 0)) == 0 && level(less) == int(size) && level(to(cloned, int(over), whole+int(over))) == whole+int(over)
 }
 
 // change moves it to the level sum, and records the bytes it gained and lost

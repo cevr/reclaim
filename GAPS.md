@@ -201,6 +201,20 @@ macOS. It gives the values of the names asked for and drops the rest inside the
 reader, which is the shape std should keep: no caller ever holds the environment
 of another process. macOS hides that of its own programs.
 
+## What a process holds, on Linux
+
+`os/host` says neither which files a process has open nor where it works. On
+macOS `darwin.Table` asks the kernel, and an item in use stays. On Linux the same
+is in `/proc/PID/cwd` and `/proc/PID/fd`, which this tool does not read yet:
+`holds.Fixed` stands there and no item is ever marked in use, in apply or in a
+tend. A `Held()` beside `host.Processes`, on both systems, is what std would need.
+
+## Installing a timer
+
+Std has nothing for launchd or systemd. `schedule/` writes the property list and
+the units as text, with the escaping each format asks for, and runs their tools;
+it names nothing of reclaim but its label, its unit and the argument `tend`.
+
 ## Load, swap and memory
 
 `host.System.Status` answers on Linux only. `probe/native.ReadMachine` has a

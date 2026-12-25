@@ -11,11 +11,15 @@ flag.
 reclaim survey [--json] [--processes N]          # and on a Mac: [--roots DIR,DIR...] [--idle-days N]
                 [--build-days N] [--transcript-days N] [--keep-since YYYY-MM-DD] [--jobs N]
 reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json]
+reclaim tend [--dry-run [--free GIB]] [--receipt FILE] [--json]              # the unattended run
+reclaim tend (--install | --uninstall | --status) [--json]
 reclaim sample [--json]                      # record this host now
 reclaim history [QUERY] [--since 24h] [--by WHAT] [--json]
 reclaim mcp        # survey and apply as MCP tools on stdin/stdout
 ```
 
+- `tend` takes, with nobody asked, only what the config lets it when space runs
+  low, and `--install` has the system run it ([below](#the-unattended-run)).
 - `sample` records disk, CPU and memory in a small database and `history`
   answers from it: what grew, what shrank and who removed it, what burned CPU,
   when the disk is full ([docs/history.md](docs/history.md)). Neither removes
@@ -58,13 +62,85 @@ every item is stale.
 The regenerable caches are emptied, their folder kept for the tool to fill
 again. A rule's folder that is a symbolic link is judged and surveyed at
 the folder it leads to, or refused with both named. A live Go build cache
-also lists trims: `go-build:<root>:trim-5d` and the like (1, 5, 14 and 30
-days), each with the bytes and count of the entries Go last used that long
+also lists trims: `go-build:<root>:trim-5d` and the like (20 minutes, 1, 5, 14
+and 30 days; on a Mac under `go-cache`), each with the bytes and count of the entries Go last used that long
 before the survey (Go moves an entry's time forward on use, and its own
 trim removes entries past 5 days). Pass a trim's id to `--items` to remove
 only those entries; no consent flag takes a trim.
 
 Plans live in `$XDG_STATE_HOME/reclaim/plans` (else `~/.local/state`).
+
+## The unattended run
+
+`reclaim tend` is a survey and an apply in one, for a timer. It reads the free
+space of the home's volume; with enough of it, it says so and ends, having read
+no folder of the home (13 ms, 7 ms of processor). Under pressure it surveys the
+folders of the granted rules and no others, applies exactly the items of those
+rules, says one line and leaves a JSON receipt in
+`$XDG_STATE_HOME/reclaim/tend/last.json` (`--receipt FILE` for a copy).
+
+The config says what it may take, a line for a rule or for a tier:
+
+```
+tend trim under 25            # GiB free: below it what has an age is trimmed by it (the default)
+tend clear under 12           # GiB free: below it caches are cleared whole (the default)
+tend npm-cache under 15       # a rule: never, always, or under N GiB free
+tend regenerable never        # a tier: regenerable or costly
+tend loose-folder always      # the owner's own files: only by the rule's own name, and to the Trash
+tend every 120                # seconds between the runs of an installed tend (the default)
+clones 7 ~/rows               # git clones in this folder are finished once untouched for 7 days
+tend row-clone under 25       # ... and a tend may take them
+```
+
+A rule's own line beats its tier's, which beats the default. **With no line** a
+tend takes only what local builds make again with nothing downloaded:
+
+| Rule | Under the first threshold | Under the second |
+| --- | --- | --- |
+| `go-build` (Linux), `go-cache` (a Mac) | entries unused for 20 minutes | the whole cache |
+| `ergo-cache`: what an Ergo toolchain keeps | copies unwritten for 2 days | those, and its Go caches whole |
+| `build-temp`: `go-build*` and `ergo-*` in `$TMPDIR` | | those unchanged for 45 minutes |
+
+Package downloads, `node_modules` and the rest are regenerable too, but wait for a
+line that names them or their tier.
+
+A line is refused (`BadConfig`, exit 2) and nothing runs when it names no rule, a
+size below 1, every rule at once, `user-data`, a rule the tool never takes (the
+Trash, models), or a name a second time, in any of the files.
+
+The rest is as in apply. A never-touch path, an item changed since the survey
+and one in use stay. A cache a process holds is trimmed by age, not cleared. Two
+tends never run at once: the second fails `TendRunning` (exit 3), and one that is
+killed leaves no lock behind, for the system frees it. A program it asks has 2
+minutes to answer, and a tool that removes its own things an hour. With no free
+space to read it fails (`NoGauge`, exit 1) and removes nothing.
+
+`tend --dry-run` says what it would take now and `--free 10` what it would with
+10 GiB free; neither changes anything.
+
+**Finished clones** (`row-clone`, costly). Of a folder a `clones DAYS PATH` line
+names, a git clone goes, with the folder `scratch-NAME` beside it, when git says
+that nothing in it is uncommitted, no branch or HEAD has a commit no remote branch
+has and there is no stash; when it has no worktrees elsewhere; when nothing in
+either folder was written for the days; and when git ignores no key or `.env`
+file in it. Git is asked again just before it goes. What else git ignores in it
+(build output) goes with it. Clones made with `--shared` or `--reference` from one
+borrow its objects: do not name a folder that holds the source of such clones.
+
+**Installed.** `tend --install` writes the launchd agent
+`~/Library/LaunchAgents/com.github.cevr.reclaim.tend.plist`, or on Linux
+`reclaim-tend.service` and `reclaim-tend.timer` in the user's systemd folder, and
+has launchctl or systemctl take them up. It runs this same binary by its absolute
+path, at the lowest priority, with the `PATH` and `XDG_*` folders of the install:
+install from a shell where `go` and `git` are found, and again after moving the
+binary or changing `tend every`. Its lines go to
+`$XDG_STATE_HOME/reclaim/tend/tend.log`, set aside as `tend.log.1` past 1 MiB.
+`--status` says whether it is installed, when it last ran and what it did;
+`--uninstall` removes it. On Linux a user's timers stop at logout unless
+`loginctl enable-linger` was run.
+
+On Linux the tool does not see which files a process holds, in a tend as in
+apply ([GAPS.md](GAPS.md)): there the ages alone keep what is in use.
 
 ## Build and gate
 
@@ -80,7 +156,9 @@ bun scripts/gate.ts --fixture      # on Linux: the btrfs fixture too
 
 `ERGO` may be left out when `ergo` is on PATH. The smoke step surveys a
 scratch home under `tmp/` with the built binary, runs `apply --dry-run` on
-the plan, and compares every path, time and byte before and after. CI runs
+the plan, and compares every path, time and byte before and after. The step
+after it (`scripts/tend-live.ts`) runs `tend` on generated homes under generated
+configs, two at once, killed at 20 points, idle and installed with stand-ins. CI runs
 the gate on Linux and macOS.
 
 ## Platforms
@@ -185,6 +263,8 @@ scratch /tmp/agents      # each entry in it is a candidate
 tmp /private/tmp         # on a Mac, the temp folder all users share (this is the default)
 hold myagent             # a process never offered for stopping
 unattended go-build      # a regenerable rule apply --yes removes
+tend go-build under 25   # what `reclaim tend` may take, and when (the unattended run)
+clones 7 ~/rows          # git clones here are finished once untouched for 7 days
 processes stop           # processes may be stopped, each approved by id
 cache go-build /data/go  # this folder is a go-build cache, even inside a never tree
 ```
@@ -224,6 +304,18 @@ Sessions list paths they still need, one per line, in files under
 | ReceiptMeasuresTheItems | `disk/disk.ergo` | each removed item's bytes are measured from the item; the volume's gain over the apply is accounted for by them, and marked Moved by the right amount when another writer fills the volume meanwhile (L5) |
 | DryExpectsWhatApplyRemoves | `disk/disk.ergo` | a dry run expects, in total and per rule, what the apply on an unchanged host then removes |
 | GoTrimKeepsRecent | `disk/disk.ergo` | a Go cache trim lists and removes only the entries unused past its age, keeps an entry used since, and is taken by id only |
+| TendLinesAreRefusedTyped | `reclaim/tend.ergo` | a tend line that names no rule, a size below 1, every rule, user data by its tier or a name twice is refused with its line |
+| AskedOnlyWhatItMay | `reclaim/tend.ergo` | whatever the config and the space, a tend is granted a rule by its own line, its tier's or the default, in that order, and user data by its own line alone |
+| EverySurveyedRuleIsKnown | `reclaim/tend.ergo` | every rule a survey lists can be named, at its tier |
+| ATendTakesTheFullSurveysItems | `reclaim/tend.ergo` | a survey for some rules lists for them what the full one does and nothing else |
+| ACacheInUseIsTrimmed | `reclaim/tend.ergo` | a cache goes whole or by age, never both; one in use only by age |
+| BuildLeftoversWaitTheirAge | `reclaim/built.ergo` | build temp folders and an Ergo toolchain's copies wait their age; a key keeps a temp folder |
+| AClonesWorkIsNeverListed | `reclaim/built.ergo` | a clone with a change, a commit of its own, a stash, a worktree elsewhere, an ignored key or a late write is not listed |
+| AskedAgainBeforeItGoes | `finished/finished.ergo` | a clone that got work since the survey is Stale and stays |
+| AnIdleTendReadsNoFolder | `tend/tend.ergo` | with space enough, or no gauge, a tend never makes the host it would survey through |
+| ATendTakesWhatItIsGrantedAlone | `tend/tend.ergo` | a tend removes the granted items and leaves everything else byte for byte; its dry run names the same items |
+| WhatIsWrittenIsExactlyThis | `schedule/schedule.ergo` | the launchd agent and the systemd units, byte for byte |
+| InstalledThenGone | `schedule/schedule.ergo` | an uninstall undoes an install; one the system refuses leaves no file |
 | LinkedRootIsDirect | `reclaim/survey.ergo` | a rule root reached through a link is listed or refused exactly as the folder reached directly |
 | CacheLineOpensOnlyItsFolder | `reclaim/config.ergo` | a cache line opens its folder and nothing else of a never tree; a folder that is not the rule's cache is refused typed; a line that is or holds a never line fails to load |
 | CacheSecretsAreFiles | `reclaim/guard.ergo` | a package's `lib/credentials/` folder leaves a cache listed; a `credentials` file in a cache refuses it; outside caches the folder still refuses |
@@ -309,6 +401,7 @@ into after the survey.
 | `transcripts/` | a transcript line without its images, written as JavaScript writes it |
 | `unowned/` | the browsers nobody owns, and their profiles |
 | `moves/` | a rename that never replaces or crosses volumes, a file's times, the user number |
+| `finished/` | git asked again before a finished clone goes |
 | `stop/` | the process stopper |
 | `statfs/` | the volume gauge |
 | `clones/` | what a set of files owns when files are clones, over any `Clones` |
@@ -321,8 +414,10 @@ into after the survey.
 | `historydb/` | the record in SQLite |
 | `probe/` | what a sample reads of the host |
 | `receipts/` | what applies leave for the record |
+| `tend/` | one unattended run and its receipt |
+| `schedule/` | the launchd agent and the systemd timer that run it |
 | `memory/` | a sample host in memory |
-| `cmd/reclaim/main.ergo` | the only place that picks providers |
+| `cmd/reclaim/` | the only place that picks providers (`main.ergo`), and the commands |
 
 Prior art: [govijr/fix-storage](https://github.com/govijr/fix-storage),
 [tw93/Mole](https://github.com/tw93/Mole), gdu, dua. No rule list is copied

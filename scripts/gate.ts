@@ -65,8 +65,8 @@ const ended = (argv: string[]) =>
     const said = { stdout: "", stderr: "" };
     const runs = argv[0] === "bun" && !own.includes(argv[1]!);
     if (runs) audited.push(basename(argv[1]!));
-    const w = runs ? wrapped(argv) : { argv, env: {} };
-    const p = spawn(w.argv[0]!, w.argv.slice(1), { cwd: root, env: { ...env, ...w.env, RECLAIM_AUDIT: audit }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const w = runs ? wrapped(argv, { ...env, RECLAIM_AUDIT: audit }) : { argv, env };
+    const p = spawn(w.argv[0]!, w.argv.slice(1), { cwd: root, env: w.env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     const stop = () => {
       try {
         if (p.pid) process.kill(-p.pid, "SIGKILL");

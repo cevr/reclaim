@@ -4,7 +4,7 @@
 // other way; and with the gate's audit, each script that ran is held to what it
 // wrote down. Usage: bun scripts/no-host-tool.ts [reclaim-binary] [audit script...]
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bare, forgive, standIn, subject, toolNames, tools, violations } from "./programs.ts";
@@ -52,7 +52,7 @@ try {
       if (/"bin",\s*"reclaim"|bin\/reclaim/.test(text.replace(/^\s*\/\/.*$/gm, ""))) check(false, `${dir}/${f} names the binary itself: subject() gives it`);
     }
   if (audit) {
-    const seen = readFileSync(audit, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { script: string; launches: number; tools: number; violations: string[]; how: string });
+    const seen = (existsSync(audit) ? readFileSync(audit, "utf8") : "").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { script: string; launches: number; tools: number; violations: string[]; how: string });
     for (const s of expected) {
       const its = seen.filter((l) => l.script === s);
       const n = its.reduce((k, l) => k + l.launches, 0);

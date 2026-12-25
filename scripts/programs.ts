@@ -14,7 +14,7 @@ import { how, inWrap, wrapped } from "./wrap.ts";
 if (!inWrap()) {
   if (process.env.RECLAIM_OUTSIDE) throw new Error("the wrap this script was started in does not hold: a signal reaches outside it");
   const w = wrapped([process.execPath, ...process.argv.slice(1)]);
-  const p = spawn(w.argv[0]!, w.argv.slice(1), { stdio: "inherit", env: { ...process.env, ...w.env } });
+  const p = spawn(w.argv[0]!, w.argv.slice(1), { stdio: "inherit", env: w.env });
   for (const s of ["SIGINT", "SIGTERM"] as const) process.on(s, () => p.kill(s));
   process.exit(await new Promise<number>((done) => p.on("close", (code) => done(code ?? 1)).on("error", (e) => (console.error(e.message), done(1)))));
 }

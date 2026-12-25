@@ -1,0 +1,152 @@
+// Package historydb is the history.Store on SQLite: one file, appended to by
+// one sample at a time. A statement is run through sql.DB only, so its laws
+// run it on a database in memory, and on one that dies after any statement.
+
+import github.com/cevr/reclaim/history
+import sql
+
+// steps bring a store from one version to the next, the first from an empty
+// file: a store of version n has had the first n. A step is never edited once
+// it is released; a change of the schema is a new one.
+let steps = [][]string{
+	[]string{
+		"CREATE TABLE samples (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, res INTEGER NOT NULL, span INTEGER NOT NULL, load INTEGER NOT NULL, swap INTEGER NOT NULL, swap_total INTEGER NOT NULL, memory INTEGER NOT NULL, available INTEGER NOT NULL, procs INTEGER NOT NULL, unknown INTEGER NOT NULL)",
+		"CREATE INDEX samples_at ON samples (at)",
+		"CREATE TABLE names (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
+		"CREATE TABLE volumes (sample INTEGER NOT NULL, volume INTEGER NOT NULL, free INTEGER NOT NULL, low INTEGER NOT NULL, total INTEGER NOT NULL, PRIMARY KEY (sample, volume)) WITHOUT ROWID",
+		"CREATE TABLE items (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, unit TEXT NOT NULL, rule TEXT NOT NULL, project TEXT NOT NULL, lane TEXT NOT NULL, own INTEGER NOT NULL, files INTEGER NOT NULL, low INTEGER NOT NULL, removed INTEGER NOT NULL)",
+		"CREATE TABLE deltas (sample INTEGER NOT NULL, item INTEGER NOT NULL, session INTEGER NOT NULL, grew INTEGER NOT NULL, shrank INTEGER NOT NULL, peak INTEGER NOT NULL, span INTEGER NOT NULL, PRIMARY KEY (sample, item, session)) WITHOUT ROWID",
+		"CREATE TABLE groups (id INTEGER PRIMARY KEY, program TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL, project TEXT NOT NULL, lane TEXT NOT NULL, UNIQUE (program, agent, session, project, lane))",
+		"CREATE TABLE uses (sample INTEGER NOT NULL, grp INTEGER NOT NULL, cpu INTEGER NOT NULL, memory INTEGER NOT NULL, rate INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (sample, grp)) WITHOUT ROWID",
+		"CREATE TABLE removals (receipt TEXT NOT NULL, n INTEGER NOT NULL, sample INTEGER NOT NULL, at INTEGER NOT NULL, plan TEXT NOT NULL, path TEXT NOT NULL, rule TEXT NOT NULL, own INTEGER NOT NULL, item TEXT NOT NULL, PRIMARY KEY (receipt, n)) WITHOUT ROWID",
+		"CREATE TABLE units (root TEXT PRIMARY KEY, walked INTEGER NOT NULL) WITHOUT ROWID",
+		"CREATE TABLE procs (pid INTEGER PRIMARY KEY, start INTEGER NOT NULL, ticks INTEGER NOT NULL, program TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL, project TEXT NOT NULL, lane TEXT NOT NULL)",
+		"CREATE TABLE walks (root TEXT PRIMARY KEY, began INTEGER NOT NULL) WITHOUT ROWID",
+		"CREATE TABLE pending (root TEXT NOT NULL, n INTEGER NOT NULL, dir TEXT NOT NULL, place INTEGER NOT NULL, part TEXT NOT NULL, PRIMARY KEY (root, n)) WITHOUT ROWID",
+		"CREATE TABLE parts (root TEXT NOT NULL, part TEXT NOT NULL, own INTEGER NOT NULL, files INTEGER NOT NULL, low INTEGER NOT NULL, PRIMARY KEY (root, part)) WITHOUT ROWID",
+		"CREATE TABLE links (root TEXT NOT NULL, file INTEGER NOT NULL, more INTEGER NOT NULL, PRIMARY KEY (root, file)) WITHOUT ROWID",
+		"CREATE TABLE thin (old INTEGER PRIMARY KEY, new INTEGER NOT NULL)",
+	},
+}
+
+// Store is a record in the database db.
+type Store { db sql.DB } implements history.Store
+
+// NewStore is the store in db, brought to this program's version. A store of
+// a later version is Broken and left as it is.
+func NewStore(db sql.DB) Store fails history.Broken { try storeWith(db, steps) }
+
+func storeWith(db sql.DB, all [][]string) Store fails history.Broken {
+	let version = try versionOf(db)
+	if version > all.Len() {
+		return history.Broken{Why: "its version is \(version) and this program knows \(all.Len()): use a newer reclaim"}
+	}
+	if version < all.Len() {
+		within(db, func(c sql.Conn) fails history.Broken {
+			// Another program may have done it since: ask again, now alone.
+			let from = numberAt(try rows(c, "PRAGMA user_version", []sql.Value{}), 0)
+			for i, step in all {
+				if i < from {
+					continue
+				}
+				for stmt in step {
+					try run(c, stmt, []sql.Value{})
+				}
+				try run(c, "PRAGMA user_version = \(i + 1)", []sql.Value{})
+			}
+		}) catch {
+		case history.Broken as b:
+			return b
+		case history.Raced as r:
+			return history.Broken{Why: "another program wrote it (sample \(r.Last))"}
+		}
+	}
+	Store{db: db}
+}
+
+func versionOf(db sql.DB) int fails history.Broken { numberAt(try ask(db, "PRAGMA user_version", []sql.Value{}), 0) }
+
+// within runs body in one transaction of db: all of it is written or none.
+func within(db sql.DB, body func(sql.Conn) fails history.Broken | history.Raced) fails history.Broken | history.Raced {
+	let c = db.Begin() catch {
+	case sql.Serialization as e, sql.Deadlock as e, sql.Timeout as e, sql.Closed as e, sql.Other as e:
+		return broken(e)
+	}
+	body(c) catch {
+	case history.Broken as b:
+		c.Rollback()
+		return b
+	case history.Raced as r:
+		c.Rollback()
+		return r
+	}
+	c.Commit() catch {
+	case sql.Unique as e, sql.Serialization as e, sql.Deadlock as e, sql.Timeout as e, sql.Closed as e, sql.Other as e:
+		c.Rollback()
+		return broken(e)
+	}
+}
+
+func run(c sql.Conn, stmt string, args []sql.Value) fails history.Broken {
+	c.Exec(stmt, args) catch {
+	case sql.Unique as e, sql.Serialization as e, sql.Deadlock as e, sql.Timeout as e, sql.Closed as e, sql.Other as e:
+		return broken(e)
+	}
+}
+
+func rows(c sql.Conn, stmt string, args []sql.Value) []sql.Row fails history.Broken {
+	c.Query(stmt, args) catch {
+	case sql.Unique as e, sql.Serialization as e, sql.Deadlock as e, sql.Timeout as e, sql.Closed as e, sql.Other as e:
+		return broken(e)
+	}
+}
+
+func ask(db sql.DB, stmt string, args []sql.Value) []sql.Row fails history.Broken {
+	db.Query(stmt, args) catch {
+	case sql.Unique as e, sql.Serialization as e, sql.Deadlock as e, sql.Timeout as e, sql.Closed as e, sql.Other as e:
+		return broken(e)
+	}
+}
+
+func broken(e sql.Failure) history.Broken {
+	history.Broken{Why: match e {
+	case sql.Unique as f:
+		"not unique: \(f.Constraint)"
+	case sql.NoRows as f:
+		f.Statement
+	case sql.Serialization as f:
+		f.Message
+	case sql.Deadlock as f:
+		f.Message
+	case sql.Timeout as f:
+		f.Message
+	case sql.Closed as f:
+		f.Message
+	case sql.Other as f:
+		f.Message
+	}}
+}
+
+func n(x int) sql.Value { sql.Int{N: int64(x)} }
+
+func t(s string) sql.Value { sql.Text{S: s} }
+
+func number(row sql.Row, at int) int {
+	match row.Values[at] {
+	case sql.Int as v:
+		int(v.N)
+	case _:
+		0
+	}
+}
+
+func numberAt(all []sql.Row, at int) int { if all.Len() == 0 { 0 } else { number(all[0], at) } }
+
+func text(row sql.Row, at int) string {
+	match row.Values[at] {
+	case sql.Text as v:
+		v.S
+	case _:
+		""
+	}
+}

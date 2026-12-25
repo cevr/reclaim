@@ -1,0 +1,167 @@
+import fs
+import github.com/cevr/reclaim/history
+import github.com/cevr/reclaim/reclaim
+import os/host
+import slices
+import sql
+import strings
+import sync
+import time
+
+// world is a host in memory whose time a law sets: a disk of sizes, and one
+// volume, processes and receipts that are what the law planted at that time.
+type world { plot history.Plot, state sync.Ref[planted] } implements time.Clock, reclaim.Links, host.System, host.Volumes, history.Gauges, history.Ties, history.Receipts
+
+// planted is a world at Now: Free falls by Rate bytes a second from Full, at
+// Start.
+type planted { Now int, Start int, Full int, Rate int, Procs []spin, Receipts []history.Receipt }
+
+// spin is a process that lives From to To, uses Rate percent of a core, and
+// holds Memory, in the folder Folder, with the opencode marker Mark.
+type spin { Pid int, Up int, Comm string, From int, To int, Rate int, Memory int, Folder string, Mark string }
+
+func newWorld() world {
+	world{plot: history.NewPlot(1), state: sync.NewRef[planted](planted{Now: midnight, Start: midnight, Full: 400 * gib, Rate: mib / 64, Procs: []spin{}, Receipts: []history.Receipt{}})}
+}
+
+let mib = 1048576
+
+let gib = 1073741824
+
+func setTime(w world, now int) { w.state.Update(func(s planted) planted { planted{..s, Now: now} }) }
+
+func Now(w world) time.Time { time.Unix(int64(w.state.Get().Now), 0) }
+
+func Elapsed(w world, t time.Time) duration { w.Now().Sub(t) }
+
+func Resolve(w world, path string) string fails fs.NotFound {
+	let _ = try w.plot.Look(path)
+	path
+}
+
+func Status(_ world, _ []string) host.Status fails host.Unavailable { host.Unavailable{Target: "world", Reason: "none"} }
+
+func Processes(w world) []host.Process fails host.Unavailable {
+	let s = w.state.Get()
+	let mut out = []host.Process{}
+	for p in s.Procs {
+		if s.Now >= p.From && s.Now <= p.To {
+			out = out.Append(history.SampleProcess(p.Pid, p.Up, p.Comm, (s.Now-p.From)*p.Rate, p.Memory))
+		}
+	}
+	out
+}
+
+func Mounts(w world) []host.Mount fails host.Unavailable {
+	let s = w.state.Get()
+	let free = int64(s.Full - (s.Now-s.Start)*s.Rate)
+	let total = int64(500 * gib)
+	[]host.Mount{host.Mount{
+		Info:   host.MountInfo{MountID: 1, ParentID: 0, DeviceID: "1:1", Root: "/", MountPoint: "/", FSType: "apfs", Source: "disk", Options: []string{}, SuperOptions: []string{}, Kind: host.PrimaryMount},
+		Volume: Some{host.Volume{Path: "/", TotalBytes: total, FreeBytes: free, AvailableBytes: free, UsedBytes: total - free}},
+	}}
+}
+
+func MountForPath(w world, _ string) host.Mount fails host.Unavailable { (try w.Mounts())[0] }
+
+func Read(_ world) Option[history.Machine] { Some{history.Machine{Load: 250, SwapUsed: gib, SwapTotal: 2 * gib, Memory: 16 * gib, Available: 4 * gib}} }
+
+func TieOf(w world, pid int, _ []string) history.Tie {
+	for p in w.state.Get().Procs {
+		if p.Pid == pid {
+			return history.Tie{Folder: p.Folder, Env: true, Marks: []string{p.Mark, "", ""}}
+		}
+	}
+	history.Tie{Folder: "", Env: false, Marks: []string{}}
+}
+
+func Leave(w world, r history.Receipt) fails history.Lost { leave(w, r) }
+
+func leave(w world, r history.Receipt) { w.state.Update(func(s planted) planted { planted{..s, Receipts: s.Receipts.Append(r)} }) }
+
+func Others(w world, seen []string) []history.Receipt {
+	slices.Filter(w.state.Get().Receipts, func(r history.Receipt) bool { !slices.Contains(seen, r.Name) })
+}
+
+// setup is a sample of the world's home: its catalog, and the repositories
+// and lanes in /home/u/src.
+func setup() history.Setup {
+	history.Setup{
+		Plan:    reclaim.SamplePlan(reclaim.SampleConfig()),
+		Rules:   history.Rules{..history.DefaultRules(), Projects: []string{"/home/u/src"}},
+		Limits:  history.DefaultLimits(false),
+		Volumes: []string{"/home/u"},
+	}
+}
+
+func take(w world, how history.Setup, prior history.Prior) history.Batch {
+	with context { history.Trees: w.plot, reclaim.Links: w, host.System: w, host.Volumes: w, history.Ties: w, history.Gauges: w, history.Receipts: w, time.Clock: w } {
+		history.Take(how, prior)
+	}
+}
+
+// sampled takes one sample of w into s.
+func sampled(s Store, w world, how history.Setup) history.Report fails history.Broken | history.Raced {
+	let b = take(w, how, try s.Load())
+	try s.Commit(b)
+	b.Report
+}
+
+// dump is every row of every table of db, by which two stores are the same.
+func dump(db sql.DB) []string fails history.Broken {
+	let mut out = []string{}
+	for r in try ask(db, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name", []sql.Value{}) {
+		let table = text(r, 0)
+		for row in try ask(db, "SELECT * FROM \(table)", []sql.Value{}) {
+			let mut line = []string{table}
+			for i, _ in row.Values {
+				line = line.Append("\(number(row, i))\(text(row, i))")
+			}
+			out = out.Append(strings.Join(line, "|"))
+		}
+	}
+	slices.Sort(out)
+}
+
+// dying is db until its statement left+1, when the program using it is gone:
+// that statement and every later one fail, and what was not committed is
+// rolled back, as SQLite does for a process that was killed.
+type dying { db sql.DB, left sync.Ref[int] } implements sql.DB
+
+type dyingConn { conn sql.Conn, left sync.Ref[int] } implements sql.Conn
+
+func alive(left sync.Ref[int]) bool { left.Modify(func(n int) (bool, int) { (n > 0, n - 1) }) }
+
+let gone = sql.Closed{Message: "killed"}
+
+func Exec(d dying, stmt string, args []sql.Value) sql.Result fails sql.Unique | sql.Serialization | sql.Deadlock | sql.Timeout | sql.Closed | sql.Other {
+	if alive(d.left) { try d.db.Exec(stmt, args) } else { gone }
+}
+
+func Query(d dying, stmt string, args []sql.Value) []sql.Row fails sql.Unique | sql.Serialization | sql.Deadlock | sql.Timeout | sql.Closed | sql.Other {
+	if alive(d.left) { try d.db.Query(stmt, args) } else { gone }
+}
+
+func Begin(d dying) sql.Conn fails sql.Serialization | sql.Deadlock | sql.Timeout | sql.Closed | sql.Other {
+	if alive(d.left) { dyingConn{conn: try d.db.Begin(), left: d.left} } else { gone }
+}
+
+func Exec(d dyingConn, stmt string, args []sql.Value) sql.Result fails sql.Unique | sql.Serialization | sql.Deadlock | sql.Timeout | sql.Closed | sql.Other {
+	if alive(d.left) { try d.conn.Exec(stmt, args) } else { gone }
+}
+
+func Query(d dyingConn, stmt string, args []sql.Value) []sql.Row fails sql.Unique | sql.Serialization | sql.Deadlock | sql.Timeout | sql.Closed | sql.Other {
+	if alive(d.left) { try d.conn.Query(stmt, args) } else { gone }
+}
+
+func Commit(d dyingConn) fails sql.Unique | sql.Serialization | sql.Deadlock | sql.Timeout | sql.Closed | sql.Other {
+	if alive(d.left) { try d.conn.Commit() } else { gone }
+}
+
+func Rollback(d dyingConn) { d.conn.Rollback() }
+
+func Savepoint(d dyingConn, name string) fails sql.Timeout | sql.Closed | sql.Other { try d.conn.Savepoint(name) }
+
+func Release(d dyingConn, name string) fails sql.Timeout | sql.Closed | sql.Other { try d.conn.Release(name) }
+
+func RollbackTo(d dyingConn, name string) fails sql.Timeout | sql.Closed | sql.Other { try d.conn.RollbackTo(name) }

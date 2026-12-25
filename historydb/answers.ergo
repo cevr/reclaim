@@ -1,0 +1,94 @@
+import github.com/cevr/reclaim/history
+import sql
+import strings
+
+// inside is the samples of a window, for a query's WHERE: its two arguments
+// are the window's.
+let inside = "samples.at > ? AND samples.at <= ?"
+
+func bounds(w history.Window) []sql.Value { []sql.Value{n(w.From), n(w.To)} }
+
+// lane is the lane of a row of items or groups by its project, or what stands
+// for having none.
+let lane = "CASE WHEN lane IN ('', 'none', '(small)') THEN lane ELSE project || ' ' || lane END"
+
+func Grown(s Store, w history.Window, by history.By) []history.Grown fails history.Broken {
+	let name = match by {
+	case history.ByProject:
+		"project"
+	case history.ByLane:
+		lane
+	case history.BySession, history.ByAgent, history.ByProgram:
+		"names.name"
+	case history.ByRule:
+		"rule"
+	case history.ByPath:
+		"path"
+	}
+	let mut out = []history.Grown{}
+	for r in try ask(s.db, "SELECT \(name) AS who, sum(grew), sum(shrank), max(peak) FROM deltas JOIN samples ON samples.id = sample JOIN items ON items.id = item JOIN names ON names.id = deltas.session WHERE \(inside) GROUP BY who ORDER BY 2 DESC, 3 DESC, who", bounds(w)) {
+		out = out.Append(history.Grown{Name: text(r, 0), Grew: number(r, 1), Shrank: number(r, 2), Peak: number(r, 3)})
+	}
+	out
+}
+
+func Shrunk(s Store, w history.Window) []history.Shrunk fails history.Broken {
+	let mut out = []history.Shrunk{}
+	for r in try ask(s.db, "WITH lost AS (SELECT items.path AS path, sum(shrank) AS bytes FROM deltas JOIN samples ON samples.id = sample JOIN items ON items.id = item WHERE \(inside) GROUP BY item HAVING bytes > 0), took AS (SELECT item, sum(own) AS bytes, group_concat(DISTINCT plan) AS plans FROM removals JOIN samples ON samples.id = sample WHERE \(inside) GROUP BY item) SELECT lost.path, lost.bytes, min(lost.bytes, coalesce(took.bytes, 0)), coalesce(plans, '') FROM lost LEFT JOIN took ON took.item = lost.path ORDER BY 2 DESC, 1", bounds(w).Concat(bounds(w))) {
+		let plans = if text(r, 3) == "" { []string{} } else { strings.Split(text(r, 3), ",") }
+		out = out.Append(history.Shrunk{Path: text(r, 0), Shrank: number(r, 1), Removed: number(r, 2), Plans: plans, Unknown: number(r, 1) - number(r, 2)})
+	}
+	out
+}
+
+func Burned(s Store, w history.Window, by history.By) []history.Burned fails history.Broken {
+	let name = match by {
+	case history.ByProject:
+		"project"
+	case history.ByLane:
+		lane
+	case history.BySession:
+		"CASE WHEN agent IN ('', 'none', '(small)') THEN agent WHEN session = '' THEN '' ELSE agent || ' ' || session END"
+	case history.ByAgent:
+		"agent"
+	case history.ByProgram, history.ByPath, history.ByRule:
+		"program"
+	}
+	let mut out = []history.Burned{}
+	for r in try ask(s.db, "WITH each AS (SELECT \(name) AS who, samples.at AS at, samples.span AS span, sum(cpu) AS cpu, sum(uses.memory) AS memory, sum(rate) AS rate FROM uses JOIN samples ON samples.id = sample JOIN groups ON groups.id = grp WHERE \(inside) GROUP BY who, sample), top AS (SELECT who AS name, max(rate) AS most FROM each GROUP BY who) SELECT who, sum(cpu), max(memory), most, min(CASE WHEN rate = most THEN at END), min(CASE WHEN rate * 2 >= most THEN at - span END), max(CASE WHEN rate * 2 >= most THEN at END) FROM each JOIN top ON name = who GROUP BY who ORDER BY 2 DESC, 3 DESC, who", bounds(w)) {
+		out = out.Append(history.Burned{Name: text(r, 0), CPUSeconds: number(r, 1) / 1000, Memory: number(r, 2), Rate: number(r, 3), At: number(r, 4), From: number(r, 5), To: number(r, 6)})
+	}
+	out
+}
+
+func Spaces(s Store, w history.Window) []history.Space fails history.Broken {
+	let mut out = []history.Space{}
+	for r in try ask(s.db, "SELECT name, at, free, low, total FROM volumes JOIN samples ON samples.id = sample JOIN names ON names.id = volume WHERE \(inside) ORDER BY name, at", bounds(w)) {
+		out = out.Append(history.Space{Volume: text(r, 0), At: number(r, 1), Free: number(r, 2), Low: number(r, 3), Total: number(r, 4)})
+	}
+	out
+}
+
+func Pressures(s Store, w history.Window) []history.Pressure fails history.Broken {
+	let mut out = []history.Pressure{}
+	for r in try ask(s.db, "SELECT at, load, swap, swap_total, memory, available FROM samples WHERE \(inside) ORDER BY at", bounds(w)) {
+		out = out.Append(history.Pressure{At: number(r, 0), Load: number(r, 1), SwapUsed: number(r, 2), SwapTotal: number(r, 3), Memory: number(r, 4), Available: number(r, 5)})
+	}
+	out
+}
+
+func Days(s Store, w history.Window) []history.Day fails history.Broken {
+	let mut out = []history.Day{}
+	for r in try ask(s.db, "SELECT path, (at - 1) / 86400 AS day, sum(grew), sum(shrank), max(peak) FROM deltas JOIN samples ON samples.id = sample JOIN items ON items.id = item WHERE \(inside) GROUP BY item, day ORDER BY path, day", bounds(w)) {
+		out = out.Append(history.Day{Path: text(r, 0), Day: number(r, 1), Grew: number(r, 2), Shrank: number(r, 3), Peak: number(r, 4)})
+	}
+	out
+}
+
+func Attended(s Store, w history.Window) []history.Attended fails history.Broken {
+	let mut out = []history.Attended{}
+	for r in try ask(s.db, "SELECT path, max(name), sum(grew) FROM deltas JOIN samples ON samples.id = sample JOIN items ON items.id = item JOIN names ON names.id = deltas.session WHERE \(inside) AND grew > 0 AND rule IN ('lane', 'project') GROUP BY item HAVING count(DISTINCT name) = 1 AND max(name) <> '' AND sum(grew) >= 1048576 ORDER BY 3 DESC, path", bounds(w)) {
+		out = out.Append(history.Attended{Path: text(r, 0), Session: text(r, 1), Grew: number(r, 2)})
+	}
+	out
+}

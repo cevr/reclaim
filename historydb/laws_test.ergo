@@ -1,0 +1,370 @@
+import github.com/cevr/ergo/modules/sqlite/sqlite
+import github.com/cevr/reclaim/history
+import scope
+import slices
+import sql
+import strings
+import sync
+
+// Recorded proves the record against a real SQLite database: a law holds no
+// go.Foreign, so each asks the provider, which the harness builds with it.
+type Recorded {
+	CheckDays() bool,
+	CheckArrivals() bool,
+	CheckRemovedAndRefilled(refill uint8) bool,
+	CheckThinning(seed []uint16) bool,
+	CheckKilled() bool,
+	CheckOvertaken() bool,
+	CheckBudget(entries uint8) bool,
+	CheckPrivate() bool,
+	CheckVersions() bool,
+
+	// TheRecordTellsWhatHappened: of two days in which a cache refills each
+	// day, a lane grows 2 GiB while its agent's process runs, a process
+	// burns a core for an hour and an apply removes a tree, the record
+	// answers with those facts and no other.
+	law TheRecordTellsWhatHappened() { CheckDays() },
+
+	// WhatArrivesIsGrowth: the first walk of what was there is the base
+	// line, a lane or a cache that came later is growth, and one that went
+	// away is loss, whether or not its folder is still looked for.
+	law WhatArrivesIsGrowth() { CheckArrivals() },
+
+	// ARemovalIsSeenThroughARefill: bytes an apply removed are told as
+	// removed, and what came back between two walks as growth, once.
+	law ARemovalIsSeenThroughARefill(refill uint8) { CheckRemovedAndRefilled(refill) },
+
+	// ThinningKeepsSumsAndPeaks: samples merged by the hour and then by the
+	// day answer as they did before: every sum, peak and lowest free.
+	law ThinningKeepsSumsAndPeaks(seed []uint16) { CheckThinning(seed) },
+
+	// AKilledSampleLeavesNoTrace: a sample killed at any statement leaves
+	// the store as it was, and the next one is written.
+	law AKilledSampleLeavesNoTrace() { CheckKilled() },
+
+	// AnOvertakenSampleIsRefused: of two samples worked out from the same
+	// one, the second to commit is refused and writes nothing.
+	law AnOvertakenSampleIsRefused() { CheckOvertaken() },
+
+	// ASampleKeepsItsBudget: a sample reads no more than its bound of a home
+	// of any size, and enough samples walk all of it to the right sum.
+	law ASampleKeepsItsBudget(entries uint8) { CheckBudget(entries) },
+
+	// NoSecretIsStored: no command line is in the store.
+	law NoSecretIsStored() { CheckPrivate() },
+
+	// VersionsAreSteps: a store of an older version is brought to this one
+	// with its samples, once; one of a newer version is refused as it is.
+	law VersionsAreSteps() { CheckVersions() },
+}
+
+type onMemory {} implements Recorded
+
+let midnight = 20000 * 86400
+
+let every = 300
+
+func hour(day int, h int) int { midnight + day*86400 + h*3600 }
+
+let cache = "/home/u/.cache/go-build"
+
+let index = "/home/u/.cache/gopls"
+
+let laneRoot = "/home/u/src/.work/app/fix-it"
+
+// opened runs body on a new store in memory; whatever fails is false.
+func opened(body func(sql.DB, Store) bool fails history.Broken | history.Raced) bool needs go.Foreign {
+	let db = sqlite.OpenMemory() catch {
+	case sql.Unique, sql.Serialization, sql.Deadlock, sql.Timeout, sql.Closed, sql.Other:
+		return false
+	}
+	scope.OnExit() { sqlite.CloseQuietly(db) }
+	let s = NewStore(db) catch {
+	case history.Broken:
+		return false
+	}
+	body(db, s) catch {
+	case history.Broken as b:
+		Unreachable("the store failed: \(b.Why)")
+	case history.Raced:
+		Unreachable("the sample was overtaken")
+	}
+}
+
+// lived is the home the days start from.
+func lived(procs []spin) world {
+	let w = newWorld()
+	w.state.Update(func(s planted) planted { planted{..s, Procs: procs} })
+	w.plot.Plant(cache+"/keep", 4096)
+	w.plot.Plant(index+"/big", 300*mib)
+	w.plot.Plant("/home/u/src/app/.git/HEAD", 40)
+	w.plot.Plant(laneRoot+"/main.go", 1000)
+	w
+}
+
+func CheckDays(_ onMemory) bool needs go.Foreign {
+	opened(func(_ sql.DB, s Store) bool fails history.Broken | history.Raced {
+		let w = lived([]spin{
+			spin{Pid: 1, Up: 0, Comm: "init", From: 0, To: hour(9, 0), Rate: 0, Memory: mib, Folder: "/", Mark: ""},
+			spin{Pid: 10, Up: 1, Comm: "opencode-2", From: 0, To: hour(9, 0), Rate: 0, Memory: 500 * mib, Folder: "/home/u", Mark: ""},
+			spin{Pid: 11, Up: 10, Comm: "builder", From: hour(0, 10), To: hour(0, 12), Rate: 1, Memory: 200 * mib, Folder: laneRoot, Mark: "ses_a"},
+			spin{Pid: 12, Up: 1, Comm: "spinner", From: hour(0, 14), To: hour(0, 15), Rate: 100, Memory: mib, Folder: "/home/u/src/app", Mark: ""},
+		})
+		let mut now = midnight
+		for now < hour(2, 0) {
+			setTime(w, now)
+			let at = (now - midnight) % 86400
+			if at > 6*3600 && at <= 6*3600+10*every {
+				w.plot.Plant(cache+"/o\(at)", 100*mib)
+			}
+			if at == 23*3600 {
+				w.plot.Uproot(cache)
+				w.plot.Plant(cache+"/keep", 4096)
+			}
+			if now > hour(0, 10) && now <= hour(0, 12) {
+				w.plot.Plant(laneRoot+"/out/o\(now)", 2*gib/24)
+			}
+			if now == hour(1, 13) {
+				w.plot.Uproot(index)
+				leave(w, history.Receipt{Name: "r1", At: now - 60, Plan: "p-1", Items: []history.Taken{history.Taken{Path: index, Rule: "gopls", Own: 300 * mib}}})
+			}
+			let _ = try sampled(s, w, setup())
+			now = now + every
+		}
+		let all = history.Window{From: midnight, To: now}
+		let lane = 24 * (2 * gib / 24)
+		let grown = try s.Grown(all, history.ByPath)
+		let lanes = try s.Grown(all, history.ByLane)
+		let sessions = try s.Grown(all, history.BySession)
+		let afternoon = try s.Grown(history.Window{From: hour(0, 13), To: hour(0, 14)}, history.ByPath)
+		let days = try s.Days(all)
+		let cpu = try s.Burned(all, history.ByProgram)
+		let agents = try s.Burned(all, history.BySession)
+		let spaces = try s.Spaces(all)
+		let out = history.Outlooks(spaces)
+		let press = try s.Pressures(all)
+			grown == []history.Grown{
+				history.Grown{Name: laneRoot, Grew: lane, Shrank: 0, Peak: lane + 1000},
+				history.Grown{Name: cache, Grew: 2000 * mib, Shrank: 2000 * mib, Peak: 1000*mib + 4096},
+				history.Grown{Name: index, Grew: 0, Shrank: 300 * mib, Peak: 300 * mib},
+			} && lanes[0] == history.Grown{Name: "/home/u/src/app fix-it", Grew: lane, Shrank: 0, Peak: lane + 1000} &&
+			sessions[0].Name == "opencode ses_a" && sessions[0].Grew == lane && sessions[1].Name == history.Unknown &&
+			(try s.Grown(all, history.ByRule))[0].Name == "lane" && (try s.Grown(all, history.ByProject))[0].Name == "/home/u/src/app" && afternoon.Len() == 0 &&
+			(try s.Shrunk(all)) == []history.Shrunk{
+				history.Shrunk{Path: cache, Shrank: 2000 * mib, Removed: 0, Plans: []string{}, Unknown: 2000 * mib},
+				history.Shrunk{Path: index, Shrank: 300 * mib, Removed: 300 * mib, Plans: []string{"p-1"}, Unknown: 0},
+			} && history.Refills(days) == []history.Refill{history.Refill{Path: cache, Days: 2, PerDay: 1000 * mib}} &&
+			(try s.Attended(all)) == []history.Attended{history.Attended{Path: laneRoot, Session: "opencode ses_a", Grew: lane}} &&
+			cpu[0].Name == "spinner" && cpu[0].CPUSeconds == 3600 && cpu[0].Rate == 100 && cpu[0].From == hour(0, 14) && cpu[0].To == hour(0, 15) &&
+			slices.IndexFunc(agents, func(b history.Burned) bool { b.Name == "opencode ses_a" && b.CPUSeconds == 72 && b.Memory == 200*mib }) >= 0 &&
+			near(out[0].EmptyAt, midnight+400*gib/(mib/64)) && out[0].PerDay == -86400*mib/64 &&
+			press.Len() == 575 && press[0].Load == 250 && press[0].SwapUsed == gib
+	})
+}
+
+func near(a int, b int) bool { a-b <= 2 && b-a <= 2 }
+
+func CheckArrivals(_ onMemory) bool needs go.Foreign {
+	opened(func(_ sql.DB, s Store) bool fails history.Broken | history.Raced {
+		let w = lived([]spin{})
+		let step = func(n int) fails history.Broken | history.Raced {
+			setTime(w, midnight+n*every)
+			let _ = try sampled(s, w, setup())
+		}
+		try step(0)
+		let first = try s.Grown(history.Window{From: 0, To: hour(9, 0)}, history.ByPath)
+		w.plot.Plant("/home/u/src/.work/app/new/a", 5*mib)
+		w.plot.Plant("/home/u/.npm/_cacache/x", 3*mib)
+		try step(1)
+		w.plot.Uproot("/home/u/src/.work/app/new")
+		w.plot.Uproot("/home/u/.npm/_cacache")
+		try step(2)
+		try step(3)
+		first.Len() == 0 && (try s.Grown(history.Window{From: 0, To: hour(9, 0)}, history.ByPath)) == []history.Grown{
+			history.Grown{Name: "/home/u/src/.work/app/new", Grew: 5 * mib, Shrank: 5 * mib, Peak: 5 * mib},
+			history.Grown{Name: "/home/u/.npm/_cacache", Grew: 3 * mib, Shrank: 3 * mib, Peak: 3 * mib},
+		}
+	})
+}
+
+func CheckRemovedAndRefilled(_ onMemory, refill uint8) bool needs go.Foreign {
+	opened(func(_ sql.DB, s Store) bool fails history.Broken | history.Raced {
+		let w = lived([]spin{})
+		let _ = try sampled(s, w, setup())
+		w.plot.Uproot(index)
+		if refill > 0 {
+			w.plot.Plant(index+"/again", int(refill)*mib)
+		}
+		leave(w, history.Receipt{Name: "r1", At: midnight + 10, Plan: "p-1", Items: []history.Taken{history.Taken{Path: index, Rule: "gopls", Own: 300 * mib}}})
+		for i in 1..4 {
+			setTime(w, midnight+i*every)
+			let _ = try sampled(s, w, setup())
+		}
+		let all = history.Window{From: 0, To: hour(9, 0)}
+		let g = try s.Grown(all, history.ByPath)
+		let l = try s.Shrunk(all)
+			g == []history.Grown{history.Grown{Name: index, Grew: int(refill) * mib, Shrank: 300 * mib, Peak: 300 * mib}} &&
+			l == []history.Shrunk{history.Shrunk{Path: index, Shrank: 300 * mib, Removed: 300 * mib, Plans: []string{"p-1"}, Unknown: 0}}
+	})
+}
+
+// hand is a sample after after at at, of one item, one group and one volume
+// that x decides.
+func hand(after int, at int, x int) history.Batch {
+	let w = lived([]spin{})
+	setTime(w, at)
+	let b = take(w, setup(), history.Prior{Last: after, At: at, Items: []history.Item{}, Walked: Map[string, int]{}, Walks: []history.Walk{}, Procs: []history.Known{}, Seen: []string{}})
+	let g = history.Group{Program: "p\(x % 2)", Agent: history.Nothing, Session: history.Nothing, Place: history.Place{Project: history.Nothing, Lane: history.Nothing}}
+	history.Batch{
+		..b,
+		Uses:    []history.Use{history.Use{Group: g, CPU: x * 1000, Memory: x, Rate: x % 100, Count: 1}},
+		Volumes: []history.Volume{history.Volume{Name: "/", Free: x, Total: 100000}},
+		Changes: []history.Change{history.Change{Path: cache, Session: "s\(x % 3)", Grew: x, Shrank: x / 2, Peak: x * 3, Span: 60}},
+	}
+}
+
+// told is what the thinning may not change, of whole days.
+func told(s Store, w history.Window) ([]history.Grown, []history.Grown, [](string, int, int, int), []int, []history.Day) fails history.Broken {
+	let mut used = [](string, int, int, int){}
+	for b in try s.Burned(w, history.ByProgram) {
+		used = used.Append((b.Name, b.CPUSeconds, b.Memory, b.Rate))
+	}
+	let mut lows = []int{}
+	for o in history.Outlooks(try s.Spaces(w)) {
+		lows = lows.Append(o.Lowest).Append(o.Free)
+	}
+	(try s.Grown(w, history.ByPath), try s.Grown(w, history.BySession), used, lows, try s.Days(w))
+}
+
+func CheckThinning(_ onMemory, seed []uint16) bool needs go.Foreign {
+	opened(func(db sql.DB, s Store) bool fails history.Broken | history.Raced {
+		let xs = seed.Append(uint16(7)).Append(uint16(40000)).Append(uint16(3))
+		let mut last = 0
+		for i, x in xs {
+			try s.Commit(hand(last, midnight+60+i*1000, int(x)))
+			last = last + 1
+		}
+		let w = history.Window{From: midnight, To: midnight + (xs.Len()/86+1)*86400}
+		let count = func() int fails history.Broken { numberAt(try ask(db, "SELECT count(*) FROM samples WHERE at <= ?", []sql.Value{n(w.To)}), 0) }
+		let before = try told(s, w)
+		try s.Commit(hand(last, w.To+8*86400, 1))
+		let hours = try told(s, w)
+		let byHour = try count()
+		try s.Commit(hand(last+1, w.To+100*86400, 1))
+		let days = try told(s, w)
+		before == hours && before == days && byHour <= xs.Len()*1000/3600+2 && (try count()) == (60+(xs.Len()-1)*1000-1)/86400+1
+	})
+}
+
+func CheckKilled(_ onMemory) bool needs go.Foreign {
+	opened(func(db sql.DB, s Store) bool fails history.Broken | history.Raced {
+		let w = lived([]spin{spin{Pid: 12, Up: 1, Comm: "spinner", From: midnight, To: hour(1, 0), Rate: 100, Memory: mib, Folder: "/home/u/src/app", Mark: ""}})
+		let _ = try sampled(s, w, setup())
+		w.plot.Plant(cache+"/more", 9*mib)
+		leave(w, history.Receipt{Name: "r1", At: midnight + 10, Plan: "p-1", Items: []history.Taken{history.Taken{Path: index, Rule: "gopls", Own: 300 * mib}}})
+		setTime(w, midnight+every)
+		let before = try dump(db)
+		let mut killed = 0
+		let mut whole = true
+		let mut done = false
+		for !done {
+			done = true
+			let b = Store{db: dying{db: db, left: sync.NewRef[int](killed)}}
+			let _ = sampled(b, w, setup()) catch {
+			case history.Broken, history.Raced:
+				done = false
+				killed = killed + 1
+				whole = whole && (try dump(db)) == before
+				history.Report{..(take(w, setup(), try s.Load())).Report, Sample: 0}
+			}
+		}
+		let grown = try s.Grown(history.Window{From: 0, To: hour(1, 0)}, history.ByPath)
+		whole && killed >= 40 && (try s.Load()).Last == 2 && grown.Len() == 2
+	})
+}
+
+func CheckOvertaken(_ onMemory) bool needs go.Foreign {
+	opened(func(db sql.DB, s Store) bool fails history.Broken | history.Raced {
+		let w = lived([]spin{})
+		let _ = try sampled(s, w, setup())
+		let prior = try s.Load()
+		setTime(w, midnight+every)
+		let one = take(w, setup(), prior)
+		w.plot.Plant(cache+"/more", 9*mib)
+		let two = take(w, setup(), prior)
+		try s.Commit(one)
+		let before = try dump(db)
+		let mut refused = false
+		try s.Commit(two) catch {
+		case history.Raced as r:
+			refused = r.Last == 2 && r.After == 1
+		}
+		refused && (try dump(db)) == before
+	})
+}
+
+func CheckBudget(_ onMemory, entries uint8) bool needs go.Foreign {
+	opened(func(_ sql.DB, s Store) bool fails history.Broken | history.Raced {
+		let w = lived([]spin{})
+		let files = 300 + int(entries)
+		for i in 0..files {
+			w.plot.Plant("\(cache)/d\(i % 7)/f\(i)", 1000)
+		}
+		w.plot.Link(cache+"/d0/f0", cache+"/d6/link")
+		let how = history.Setup{..setup(), Limits: history.Limits{..history.DefaultLimits(false), Entries: 100, Page: 16}}
+		let mut most = 0
+		let mut turns = 0
+		let mut level = 0
+		for level == 0 && turns < 60 {
+			setTime(w, midnight+turns*every)
+			let r = try sampled(s, w, how)
+			most = if r.Entries > most { r.Entries } else { most }
+			turns = turns + 1
+			for it in (try s.Load()).Items {
+				if it.Path == cache {
+					level = it.Own
+				}
+			}
+		}
+		most <= 100+16 && level == files*1000+4096
+	})
+}
+
+func CheckPrivate(_ onMemory) bool needs go.Foreign {
+	opened(func(db sql.DB, s Store) bool fails history.Broken | history.Raced {
+		let w = lived([]spin{spin{Pid: 12, Up: 1, Comm: "spinner", From: 0, To: hour(1, 0), Rate: 100, Memory: mib, Folder: "/home/u/src/app", Mark: ""}})
+		let _ = try sampled(s, w, setup())
+		let mut clean = true
+		for line in try dump(db) {
+			clean = clean && !strings.Contains(line, history.SampleSecret)
+		}
+		clean
+	})
+}
+
+func CheckVersions(_ onMemory) bool needs go.Foreign {
+	opened(func(db sql.DB, s Store) bool fails history.Broken | history.Raced {
+		let w = lived([]spin{})
+		let _ = try sampled(s, w, setup())
+		let next = steps.Append([]string{"ALTER TABLE samples ADD COLUMN heat INTEGER NOT NULL DEFAULT 0", "UPDATE samples SET heat = heat + 7"})
+		let two = try storeWith(db, next)
+		let _ = try storeWith(db, next)
+		let heat = numberAt(try ask(db, "SELECT heat FROM samples", []sql.Value{}), 0)
+		let before = try dump(db)
+		let mut refused = false
+		let _ = NewStore(db) catch {
+		case history.Broken as b:
+			refused = strings.Contains(b.Why, "newer")
+			two
+		}
+		// A step that fails half way leaves the version and the tables.
+		let bad = next.Append([]string{"CREATE TABLE half (x INTEGER)", "NOT SQL"})
+		let mut failed = false
+		let _ = storeWith(db, bad) catch {
+		case history.Broken:
+			failed = true
+			two
+		}
+		heat == 7 && refused && failed && (try versionOf(db)) == 2 && (try dump(db)) == before && (try two.Load()).Last == 1
+	})
+}

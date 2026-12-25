@@ -1,0 +1,155 @@
+import github.com/cevr/reclaim/history
+import json
+import sql
+
+// Load is what the next sample starts from.
+func Load(s Store) history.Prior fails history.Broken {
+	let none = []sql.Value{}
+	let last = try ask(s.db, "SELECT id, at FROM samples ORDER BY id DESC LIMIT 1", none)
+	let mut out = history.Prior{Last: numberAt(last, 0), At: numberAt(last, 1), Items: []history.Item{}, Walked: Map[string, int]{}, Walks: []history.Walk{}, Procs: []history.Known{}, Seen: []string{}}
+	for r in try ask(s.db, "SELECT path, unit, rule, project, lane, own, files, low, removed FROM items ORDER BY id", none) {
+		out.Items = out.Items.Append(history.Item{Path: text(r, 0), Unit: text(r, 1), Rule: text(r, 2), Place: history.Place{Project: text(r, 3), Lane: text(r, 4)}, Own: number(r, 5), Files: number(r, 6), Low: number(r, 7) != 0, Removed: number(r, 8)})
+	}
+	for r in try ask(s.db, "SELECT root, walked FROM units", none) {
+		out.Walked[text(r, 0)] = number(r, 1)
+	}
+	for r in try ask(s.db, "SELECT pid, start, ticks, program, agent, session, project, lane FROM procs ORDER BY pid", none) {
+		out.Procs = out.Procs.Append(history.Known{Pid: number(r, 0), Start: number(r, 1), Ticks: number(r, 2), Group: history.Group{Program: text(r, 3), Agent: text(r, 4), Session: text(r, 5), Place: history.Place{Project: text(r, 6), Lane: text(r, 7)}}})
+	}
+	for r in try ask(s.db, "SELECT DISTINCT receipt FROM removals", none) {
+		out.Seen = out.Seen.Append(text(r, 0))
+	}
+	for w in try ask(s.db, "SELECT root, began FROM walks ORDER BY root", none) {
+		let root = text(w, 0)
+		let mut walk = history.Walk{Root: root, Began: number(w, 1), Pending: []history.Pending{}, Parts: Map[string, history.Sum]{}, Linked: Map[int, int]{}}
+		for r in try ask(s.db, "SELECT dir, place, part FROM pending WHERE root = ? ORDER BY n", []sql.Value{t(root)}) {
+			walk.Pending = walk.Pending.Append(history.Pending{Dir: text(r, 0), From: number(r, 1), Part: text(r, 2)})
+		}
+		for r in try ask(s.db, "SELECT part, own, files, low FROM parts WHERE root = ?", []sql.Value{t(root)}) {
+			walk.Parts[text(r, 0)] = history.Sum{Own: number(r, 1), Files: number(r, 2), Low: number(r, 3) != 0}
+		}
+		for r in try ask(s.db, "SELECT file, more FROM links WHERE root = ?", []sql.Value{t(root)}) {
+			walk.Linked[number(r, 0)] = number(r, 1)
+		}
+		out.Walks = out.Walks.Append(walk)
+	}
+	out
+}
+
+// known is a row of procs as JSON, part and left one of parts, pending and links.
+type known { P int, S int, T int, G string, A string, I string, J string, L string }
+
+type part { R string, P string, O int, F int, W bool }
+
+type left { R string, N int, D string, A int, P string }
+
+type link { R string, F int, M int }
+
+// Commit writes b as the sample after b.After, in one transaction, and thins
+// what is old in the same one.
+func Commit(s Store, b history.Batch) fails history.Raced | history.Broken {
+	try within(s.db, func(c sql.Conn) fails history.Broken | history.Raced {
+		let none = []sql.Value{}
+		let last = try rows(c, "SELECT id, at FROM samples ORDER BY id DESC LIMIT 1", none)
+		if numberAt(last, 0) != b.After {
+			return history.Raced{After: b.After, Last: numberAt(last, 0)}
+		}
+		let id = b.After + 1
+		let m = b.Machine
+		try run(c, "INSERT INTO samples (id, at, res, span, load, swap, swap_total, memory, available, procs, unknown) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)", []sql.Value{n(id), n(b.At), n(if b.After == 0 { 0 } else { b.At - numberAt(last, 1) }), n(m.Load), n(m.SwapUsed), n(m.SwapTotal), n(m.Memory), n(m.Available), n(b.Alive), n(b.Unknown)})
+		for v in b.Volumes {
+			try run(c, "INSERT OR IGNORE INTO names (name) VALUES (?)", []sql.Value{t(v.Name)})
+			try run(c, "INSERT INTO volumes (sample, volume, free, low, total) SELECT ?, id, ?, ?, ? FROM names WHERE name = ?", []sql.Value{n(id), n(v.Free), n(v.Free), n(v.Total), t(v.Name)})
+		}
+		for it in b.Items {
+			try run(c, "INSERT INTO items (path, unit, rule, project, lane, own, files, low, removed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (path) DO UPDATE SET unit = excluded.unit, rule = excluded.rule, project = excluded.project, lane = excluded.lane, own = excluded.own, files = excluded.files, low = excluded.low, removed = excluded.removed WHERE own <> excluded.own OR files <> excluded.files OR low <> excluded.low OR removed <> excluded.removed", []sql.Value{t(it.Path), t(it.Unit), t(it.Rule), t(it.Place.Project), t(it.Place.Lane), n(it.Own), n(it.Files), n(if it.Low { 1 } else { 0 }), n(it.Removed)})
+		}
+		for d in b.Changes {
+			try run(c, "INSERT OR IGNORE INTO names (name) VALUES (?)", []sql.Value{t(d.Session)})
+			try run(c, "INSERT INTO deltas (sample, item, session, grew, shrank, peak, span) SELECT ?, items.id, names.id, ?, ?, ?, ? FROM items, names WHERE path = ? AND name = ?", []sql.Value{n(id), n(d.Grew), n(d.Shrank), n(d.Peak), n(d.Span), t(d.Path), t(d.Session)})
+		}
+		for u in b.Uses {
+			let g = []sql.Value{t(u.Group.Program), t(u.Group.Agent), t(u.Group.Session), t(u.Group.Place.Project), t(u.Group.Place.Lane)}
+			try run(c, "INSERT OR IGNORE INTO groups (program, agent, session, project, lane) VALUES (?, ?, ?, ?, ?)", g)
+			try run(c, "INSERT INTO uses (sample, grp, cpu, memory, rate, count) SELECT ?, id, ?, ?, ?, ? FROM groups WHERE program = ? AND agent = ? AND session = ? AND project = ? AND lane = ?", []sql.Value{n(id), n(u.CPU), n(u.Memory), n(u.Rate), n(u.Count)}.Concat(g))
+		}
+		for i, r in b.Removals {
+			try run(c, "INSERT INTO removals (receipt, n, sample, at, plan, path, rule, own, item) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", []sql.Value{t(r.Receipt), n(i), n(id), n(r.At), t(r.Plan), t(r.Path), t(r.Rule), n(r.Own), t(r.Item)})
+		}
+		for root in b.Known {
+			try run(c, "INSERT OR IGNORE INTO units (root, walked) VALUES (?, 0)", []sql.Value{t(root)})
+		}
+		for root in b.Walked {
+			try run(c, "UPDATE units SET walked = ? WHERE root = ?", []sql.Value{n(b.At), t(root)})
+		}
+		try working(c, b)
+		try thin(c, b.At)
+	})
+}
+
+// working replaces the state the next sample starts from: the processes and
+// the walks not at their end. Their many rows go in as one JSON text each.
+func working(c sql.Conn, b history.Batch) fails history.Broken {
+	for table in []string{"procs", "walks", "pending", "parts", "links"} {
+		try run(c, "DELETE FROM \(table)", []sql.Value{})
+	}
+	let mut procs = []known{}
+	for k in b.Procs {
+		let g = k.Group
+		procs = procs.Append(known{P: k.Pid, S: k.Start, T: k.Ticks, G: g.Program, A: g.Agent, I: g.Session, J: g.Place.Project, L: g.Place.Lane})
+	}
+	try run(c, "INSERT INTO procs SELECT value ->> 'p', value ->> 's', value ->> 't', value ->> 'g', value ->> 'a', value ->> 'i', value ->> 'j', value ->> 'l' FROM json_each(?)", []sql.Value{t(json.Encode(json.Codec[[]known]{MaxBytes: 0, MaxDepth: 0}, procs))})
+	let mut parts = []part{}
+	let mut pending = []left{}
+	let mut links = []link{}
+	for w in b.Walks {
+		try run(c, "INSERT INTO walks (root, began) VALUES (?, ?)", []sql.Value{t(w.Root), n(w.Began)})
+		for name, s in w.Parts {
+			parts = parts.Append(part{R: w.Root, P: name, O: s.Own, F: s.Files, W: s.Low})
+		}
+		for file, more in w.Linked {
+			links = links.Append(link{R: w.Root, F: file, M: more})
+		}
+		for i, p in w.Pending {
+			pending = pending.Append(left{R: w.Root, N: i, D: p.Dir, A: p.From, P: p.Part})
+		}
+	}
+	try run(c, "INSERT INTO parts SELECT value ->> 'r', value ->> 'p', value ->> 'o', value ->> 'f', value ->> 'w' FROM json_each(?)", []sql.Value{t(json.Encode(json.Codec[[]part]{MaxBytes: 0, MaxDepth: 0}, parts))})
+	try run(c, "INSERT INTO links SELECT value ->> 'r', value ->> 'f', value ->> 'm' FROM json_each(?)", []sql.Value{t(json.Encode(json.Codec[[]link]{MaxBytes: 0, MaxDepth: 0}, links))})
+	try run(c, "INSERT INTO pending SELECT value ->> 'r', value ->> 'n', value ->> 'd', value ->> 'a', value ->> 'p' FROM json_each(?)", []sql.Value{t(json.Encode(json.Codec[[]left]{MaxBytes: 0, MaxDepth: 0}, pending))})
+}
+
+// age is how long samples stay as they are before they become one for every
+// Each seconds.
+type age { Res int, After int, Each int }
+
+let ages = []age{age{Res: 1, After: 7 * 86400, Each: 3600}, age{Res: 2, After: 91 * 86400, Each: 86400}}
+
+// thin makes one sample of those of each whole hour more than 7 days old, and
+// of each whole day more than 91 days old. Sums stay sums, a peak the
+// highest, the least free the lowest, and what is a state (free) the last.
+func thin(c sql.Conn, now int) fails history.Broken {
+	let none = []sql.Value{}
+	for a in ages {
+		let cut = (now - a.After) - (now-a.After)%a.Each
+		// A sample at the full hour closes the hour before it.
+		try run(c, "INSERT INTO thin SELECT id, max(id) OVER (PARTITION BY (at - 1) / ?) FROM samples WHERE res < ? AND at <= ?", []sql.Value{n(a.Each), n(a.Res), n(cut)})
+		if numberAt(try rows(c, "SELECT count(*) FROM thin", none), 0) == 0 {
+			continue
+		}
+		for stmt in []string{
+			"INSERT OR REPLACE INTO deltas SELECT new, item, session, sum(grew), sum(shrank), max(peak), sum(span) FROM deltas JOIN thin ON old = sample GROUP BY new, item, session",
+			"INSERT OR REPLACE INTO uses SELECT new, grp, sum(cpu), max(memory), max(rate), max(count) FROM uses JOIN thin ON old = sample GROUP BY new, grp",
+			"INSERT OR REPLACE INTO volumes SELECT t.new, v.volume, (SELECT x.free FROM volumes x JOIN thin y ON y.old = x.sample WHERE y.new = t.new AND x.volume = v.volume ORDER BY x.sample DESC LIMIT 1), min(v.low), max(v.total) FROM volumes v JOIN thin t ON t.old = v.sample GROUP BY t.new, v.volume",
+			"INSERT OR REPLACE INTO samples SELECT new, max(at), \(a.Res), sum(span), max(load), max(swap), max(swap_total), max(memory), min(available), max(procs), max(unknown) FROM samples JOIN thin ON old = id GROUP BY new",
+			"UPDATE removals SET sample = (SELECT new FROM thin WHERE old = sample) WHERE sample IN (SELECT old FROM thin)",
+			"DELETE FROM deltas WHERE sample IN (SELECT old FROM thin WHERE old <> new)",
+			"DELETE FROM uses WHERE sample IN (SELECT old FROM thin WHERE old <> new)",
+			"DELETE FROM volumes WHERE sample IN (SELECT old FROM thin WHERE old <> new)",
+			"DELETE FROM samples WHERE id IN (SELECT old FROM thin WHERE old <> new)",
+			"DELETE FROM thin",
+		} {
+			try run(c, stmt, none)
+		}
+	}
+}

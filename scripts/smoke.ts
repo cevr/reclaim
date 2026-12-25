@@ -8,19 +8,19 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { programs } from "./programs.ts";
+import { subject, tools } from "./programs.ts";
 
 type Item = { id: string; kind: string; method: string; own: number; allocated: number };
 type Result = { id: string; outcome: string };
 
-const bin = resolve(process.argv[2] ?? join(import.meta.dir, "..", "bin", "reclaim"));
+const bin = subject(process.argv[2]);
 const under = resolve(process.argv[3] ?? join(import.meta.dir, "..", "tmp"));
 mkdirSync(under, { recursive: true });
 const root = realpathSync(mkdtempSync(join(under, "smoke-")));
 const home = join(root, "home");
 const env = {
   // The system's own programs only: another would be asked for its store, which is not here.
-  PATH: programs(root),
+  PATH: tools,
   HOME: home,
   TMPDIR: join(home, "tmp"),
   XDG_CONFIG_HOME: join(home, ".config"),

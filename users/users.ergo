@@ -1,0 +1,65 @@
+// Package users says whose a process is: this user's, or not. What cannot be
+// read is not this user's, so nothing is ever stopped on a guess.
+
+import fs
+import fstest
+import slices
+import strings
+
+// Users answers whether the process pid belongs, in every one of its user
+// numbers, to the user this program runs as.
+type Users { Mine(pid int) bool }
+
+// Proc reads a Linux host's /proc.
+type Proc { files fs.Files } implements Users
+
+// NewProc is the Users of the /proc that files reads.
+func NewProc(files fs.Files) Proc { Proc{files: files} }
+
+func Mine(p Proc, pid int) bool {
+	let me = numbers(p, "self")
+	me != "" && numbers(p, "\(pid)") == me
+}
+
+// numbers is the user numbers of a process as its status spells them, or
+// nothing when they cannot be read or are not all the same.
+func numbers(p Proc, of string) string {
+	let text = p.files.ReadFile("/proc/\(of)/status") catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return ""
+	}
+	for line in strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "Uid:") {
+			let ids = strings.Fields(strings.TrimPrefix(line, "Uid:"))
+			return if ids.Len() == 4 && slices.All(ids, func(id string) bool { id == ids[0] }) { ids[0] } else { "" }
+		}
+	}
+	""
+}
+
+// Fixed is a Users for the laws: every process but Others is this user's.
+type Fixed { Others []int } implements Users
+
+func Mine(f Fixed, pid int) bool { !slices.Contains(f.Others, pid) }
+
+// OnlyTheSameUserIsMine: a process is this user's when all four numbers of its
+// status are the program's own; one of another user, one that runs with
+// another's rights, and one with no status are not.
+law OnlyTheSameUserIsMine(me uint16, other uint16) {
+	let disk = fstest.NewMemory()
+	let say = func(pid string, ids string) {
+		disk.MkdirAll("/proc/" + pid) catch {
+		case fs.Denied, fs.Failed:
+		}
+		disk.WriteFile("/proc/"+pid+"/status", "Name:\tx\nUid:\t"+ids+"\nGid:\t0\t0\t0\t0\n") catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+		}
+	}
+	let all = func(id int) string { "\(id)\t\(id)\t\(id)\t\(id)" }
+	say("self", all(int(me)))
+	say("5", all(int(me)))
+	say("6", all(int(other)))
+	say("7", "\(int(me))\t\(int(me) + 1)\t\(int(me))\t\(int(me))")
+	let p = NewProc(disk)
+	p.Mine(5) && p.Mine(6) == (me == other) && !p.Mine(7) && !p.Mine(8) && !NewProc(fstest.NewMemory()).Mine(5)
+}

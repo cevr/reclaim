@@ -10,9 +10,11 @@ flag.
 ```
 reclaim survey [--json] [--processes N]          # and on a Mac: [--roots DIR,DIR...] [--idle-days N]
                 [--build-days N] [--transcript-days N] [--keep-since YYYY-MM-DD] [--jobs N]
-reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json]
+reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...]
+                [--stop-processes] [--json]
 reclaim tend [--dry-run [--free GIB]] [--receipt FILE] [--json]              # the unattended run
 reclaim tend (--install | --uninstall | --status) [--json]
+reclaim programs   # the name of every program it may run
 reclaim mcp        # survey and apply as MCP tools on stdin/stdout
 ```
 
@@ -23,8 +25,8 @@ reclaim mcp        # survey and apply as MCP tools on stdin/stdout
 - `--force` removes those of every regenerable rule (the caches tools
   rebuild).
 - `--items` with `--yes` names items one by one: any tier, and a process
-  when the config says `processes stop` (SIGTERM, checked against the
-  process's start time).
+  when the config says `processes stop` and the same call says
+  `--stop-processes` ([Safety](#safety)).
 - `--dry-run` says what either would do and changes nothing.
 
 Neither flag ever takes a costly or user-data item or a process: those are
@@ -63,6 +65,44 @@ trim removes entries past 5 days). Pass a trim's id to `--items` to remove
 only those entries; no consent flag takes a trim.
 
 Plans live in `$XDG_STATE_HOME/reclaim/plans` (else `~/.local/state`).
+
+## Safety
+
+What it stops, always with SIGTERM and never with SIGKILL, is a process that an
+item of the plan names by its number and its start time. Two rules have such
+items, each on its own evidence:
+
+| Rule | Why the item names the process | Stopped when |
+| --- | --- | --- |
+| `process` | it was among the `--processes N` that hold the most memory (15 with no number, none with 0): a list to read, no advice | its own id is in `--items`, with `--yes` and `--stop-processes`, and the config says `processes stop` |
+| `bun-webview` | its command line is a headless Chrome's, on a profile of the item's (`.HEX-HEX.bun-chrome`, a name Bun generates, in the temp folder), and its parent is gone | the item is taken with `--stop-processes`; a tend takes it by `tend bun-webview` alone |
+
+The consent is the call's, each time. A line of the config, `--yes` and
+`--force` stop nothing by themselves: without `--stop-processes` they leave such
+an item out, and one named by id fails `NeedsConsent`. No tier's line lets a tend
+stop a process.
+
+These it never stops, whatever a flag, the config or a plan says. The survey
+lists the first three as not removable, and each is judged again, on a new reading
+of the process table, before the signal (`spared`, with the reason):
+
+- itself, and every process it runs below: the shell, the terminal, the agent, up
+  to the first process;
+- the first process (launchd, systemd or a container's own);
+- anything, when it cannot see the whole chain of its parents;
+- a process of another user, or one that runs with another user's rights; one whose
+  user cannot be read counts as another's;
+- a process the item does not name: the number with another start time is another
+  process.
+
+One place sends the signal (`stop.Tell`), and one list holds the programs the tool
+may run (`reclaim programs`): another name is refused as if it were not installed.
+
+The tests keep to this too. Each script runs in a sandbox that denies signals to
+any process outside it (on Linux in a pid namespace, or, where the host gives none,
+with the stand-ins alone, and the gate says which), and the binary only starts on a
+`PATH` where each of those names is a stand-in: `kill` signals the processes the
+script planted and no other, and `git` only reads.
 
 ## The unattended run
 
@@ -144,14 +184,17 @@ The compiler is the one pinned in `ergo-toolchain.json`; the scripts run on
 ```
 go mod download                    # once: Ergo reads modules from the cache and fetches none
 ERGO=/path/to/ergo bun run build   # bin/reclaim, whole or not at all
-ERGO=/path/to/ergo bun run gate    # format, check, lint, laws, build, smoke, mutants
+ERGO=/path/to/ergo bun run gate    # format, check, lint, laws, build, mutants and the scripts
 bun scripts/gate.ts --fixture      # on Linux: the btrfs fixture too
 ```
 
 `ERGO` may be left out when `ergo` is on PATH. The smoke step surveys a
 scratch home under `tmp/` with the built binary, runs `apply --dry-run` on
-the plan, and compares every path, time and byte before and after. The step
-after it (`scripts/tend-live.ts`) runs `tend` on generated homes under generated
+the plan, and compares every path, time and byte before and after.
+`scripts/stops.ts` starts processes and holds that only the one named is stopped.
+`scripts/wrap-holds.ts` proves the wrap on two processes, and
+`scripts/no-host-tool.ts` that no script reached a program of the host.
+`scripts/tend-live.ts` runs `tend` on generated homes under generated
 configs, two at once, killed at 20 points, idle and installed with stand-ins. CI runs
 the gate on Linux and macOS.
 
@@ -223,8 +266,9 @@ Ergo's library lacks for it. The btrfs fixture runs on Linux only
     `--transcript-days`, or before `--keep-since` when that is earlier. A
     session's own transcript and memory stay, so it still resumes.
   - *Bun WebView profiles* nobody uses for an hour. A headless Chrome whose
-    parent is gone is stopped first (SIGTERM), when it is still the process the
-    survey saw.
+    parent is gone is stopped first (SIGTERM), when the call says
+    `--stop-processes` and it is still the process the survey saw; else the item is
+    left as it is.
 
 User data and what a tool warns of are taken by id alone (`--yes --items`). On
 Linux nothing moves to a trash: no rule there lists the owner's own files but the
@@ -318,6 +362,12 @@ An earlier version kept a record of the host in `$XDG_STATE_HOME/reclaim`
 | CacheLineOpensOnlyItsFolder | `reclaim/config.ergo` | a cache line opens its folder and nothing else of a never tree; a folder that is not the rule's cache is refused typed; a line that is or holds a never line fails to load |
 | CacheSecretsAreFiles | `reclaim/guard.ergo` | a package's `lib/credentials/` folder leaves a cache listed; a `credentials` file in a cache refuses it; outside caches the folder still refuses |
 | StopsOnlyTheApprovedProcess | `stop/stop.ergo` | only a process approved by id is sent SIGTERM; a pid reused since the survey is Stale; held processes fail approval |
+| OnlyTheNamedAreSignalled | `stop/stop.ergo` | over made process tables, only a process an approved item names, unchanged since the survey, this user's and no parent of the tool is signalled |
+| ParentsAreNeverStopped | `reclaim/processes.ergo` | the tool, all it runs below and the first process are refused; all are when a link of the chain is missing |
+| AProcessTakesItsOwnConsent | `disk/disk.ergo` | a survey lists the number of processes asked for, 0 none; one is stopped only by its id, the config's line and the call's flag together |
+| OnlyItsOwnNameStops | `reclaim/tend.ergo` | no consent flag takes an item that stops a process without the call's own; a tend only by the line of its rule |
+| OnlyTheSameUserIsMine | `users/users.ergo` | a process of another user, with another's rights or unread is not this user's |
+| OnlyListedProgramsRun | `programs/programs.ergo` | the list has the tool of every command the tool may run, and no other name runs |
 | DryChangesNothing | `dry/dry.ergo` | the dry run changes nothing |
 | NeverLineAnywhereGuards | `reclaim/config.ergo` | on a Mac a never line in any config folder guards its tree; a cache line elsewhere cannot open it; an unreadable config fails |
 | NeverLineFollowsLinks | `reclaim/config.ergo` | a never line or kept path through a link guards the folder it leads to |
@@ -388,7 +438,9 @@ into after the survey.
 | `unowned/` | the browsers nobody owns, and their profiles |
 | `moves/` | a rename that never replaces or crosses volumes, a file's times, the user number |
 | `finished/` | git asked again before a finished clone goes |
-| `stop/` | the process stopper |
+| `stop/` | the process stopper: the one place that signals |
+| `users/` | whose a process is |
+| `programs/` | the list of programs the tool may run |
 | `statfs/` | the volume gauge |
 | `clones/` | what a set of files owns when files are clones, over any `Clones` |
 | `holds/` | what processes hold open or work in |

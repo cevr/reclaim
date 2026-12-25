@@ -1,0 +1,120 @@
+import option
+import os/host
+import slices
+
+// HowMany is how many processes a survey lists: Default leaves it to the tool
+// (usualProcesses), Count is the number asked for, and 0 is none.
+type HowMany = Default{} | Count{N int}
+
+// usualProcesses is what Default lists.
+let usualProcesses = 15
+
+func processLimit(h HowMany) int {
+	match h {
+	case Default:
+		usualProcesses
+	case Count as c:
+		c.N
+	}
+}
+
+// Unstoppable is why the tool does not stop a process, whatever a config or a
+// flag says: it is the tool itself, a parent of it (its shell, the terminal, the
+// agent that runs it), the system's first process, one of another user, or not
+// one the item being applied names; or the tool cannot see its own parents, so
+// it cannot tell.
+type Unstoppable = Itself{} | Ancestor{} | FirstProcess{} | OtherUser{} | NotNamed{} | Unseen{}
+
+// WhyNot is u in words.
+func WhyNot(u Unstoppable) string {
+	match u {
+	case Itself:
+		"it is reclaim itself"
+	case Ancestor:
+		"reclaim runs below it"
+	case FirstProcess:
+		"it is the system's first process"
+	case OtherUser:
+		"it is not a process of this user"
+	case NotNamed:
+		"the item does not name it"
+	case Unseen:
+		"reclaim cannot see its own parents, so it stops nothing"
+	}
+}
+
+// Parents is the parent chain of self in all, nearest first, or None when the
+// chain breaks before the first process: a parent the table does not show may
+// be any of them.
+func Parents(all []host.Process, self int) option.Option[[]int] {
+	let mut chain = []int{}
+	let mut at = self
+	for _ in 0..all.Len()+1 {
+		let i = slices.IndexFunc(all, func(p host.Process) bool { p.PID == at })
+		if i < 0 {
+			return option.None
+		}
+		at = all[i].PPID
+		if at == 0 {
+			return option.Some[[]int]{Value: chain}
+		}
+		chain = chain.Append(at)
+	}
+	option.None
+}
+
+// Kin is why pid is never stopped by a tool that runs as self, by the table all
+// alone: whose it is and what an item names are asked elsewhere (stop.Judge).
+func Kin(all []host.Process, self int, pid int) option.Option[Unstoppable] {
+	if pid <= 1 {
+		return option.Some[Unstoppable]{Value: FirstProcess}
+	}
+	if pid == self {
+		return option.Some[Unstoppable]{Value: Itself}
+	}
+	match Parents(all, self) {
+	case option.None:
+		option.Some[Unstoppable]{Value: Unseen}
+	case option.Some[[]int] as up:
+		if slices.Contains(up.Value, pid) { option.Some[Unstoppable]{Value: Ancestor} } else { option.None }
+	}
+}
+
+// StopsOf is the processes c stops when it is applied. The memory rule names one
+// process, on the evidence that it was among those that hold the most memory,
+// and takes it by its own id alone; the browser rule names each headless Chrome
+// that was started on a profile of the item and whose parent is gone.
+func StopsOf(c Candidate) []Lost {
+	match c.How {
+	case Held:
+		return []Lost{}
+	case Unowned as u:
+		return u.Lost
+	case ByCommand, ByPath, Contents, Trim, ToTrash, Cull, Prune, Finished:
+	}
+	match c.Target {
+	case Proc as p:
+		[]Lost{Lost{Pid: p.Pid, StartTicks: int(p.StartTicks)}}
+	case Tree, Trees:
+		[]Lost{}
+	}
+}
+
+// ── Laws ──
+
+// ParentsAreNeverStopped: in a chain of any length, the tool, each process it
+// runs below and the first one are refused, a child of the tool and a stranger
+// are not, and a chain with one link missing refuses every process.
+law ParentsAreNeverStopped(depth uint8, cut uint8) {
+	let n = 2 + int(depth)%9
+	let link = func(pid int, parent int) host.Process { host.Process{PID: pid, PPID: parent, State: "S", Comm: "x", Cmdline: []string{}, UserTicks: int64(0), SysTicks: int64(0), StartTicks: int64(pid), RSSBytes: int64(1), VSizeBytes: int64(1), Threads: 1} }
+	let mut all = []host.Process{}
+	for i in 1..n+1 {
+		all = all.Append(link(i, i-1))
+	}
+	all = all.Append(link(100, n)).Append(link(101, 1))
+	let ok = slices.All(all, func(p host.Process) bool { (Kin(all, n, p.PID) != option.None) == (p.PID <= n) })
+	let gone = 1 + int(cut)%(n-1)
+	let broken = slices.Filter(all, func(p host.Process) bool { p.PID != gone })
+	ok && slices.All(broken, func(p host.Process) bool { Kin(broken, n, p.PID) != option.None }) && Kin(all, n, -5) != option.None && Kin(all, n, 0) != option.None
+}

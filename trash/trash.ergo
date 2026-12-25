@@ -291,12 +291,12 @@ law OwnersFilesMoveWhole(text string, taken bool) {
 				let name = filepath.Base(reclaim.Text(paths[i]))
 				ok = ok && was[i].Len() > 0 && textsBelow(h, to) == was[i] && !memory.Has(h.Disk, reclaim.Text(paths[i])) && to == "\(lawHome)/.Trash/\(name)\(if taken && name != "claude" { " 3.04.05 PM" } else { "" })"
 			}
-		case reclaim.Removed, reclaim.WouldRemove, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool:
+		case reclaim.Removed, reclaim.WouldRemove, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool, reclaim.Spared:
 			ok = false
 		}
 		match r.Remove(c) {
 		case reclaim.Stale:
-		case reclaim.Removed, reclaim.WouldRemove, reclaim.Trashed, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool:
+		case reclaim.Removed, reclaim.WouldRemove, reclaim.Trashed, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool, reclaim.Spared:
 			ok = false
 		}
 	}
@@ -325,7 +325,7 @@ func refusedNoTrash(o reclaim.Outcome) bool {
 	match o {
 	case reclaim.NoTrash:
 		true
-	case reclaim.Removed, reclaim.WouldRemove, reclaim.Trashed, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Ran, reclaim.NoTool:
+	case reclaim.Removed, reclaim.WouldRemove, reclaim.Trashed, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Ran, reclaim.NoTool, reclaim.Spared:
 		false
 	}
 }
@@ -334,7 +334,7 @@ func wentTo(o reclaim.Outcome) []string {
 	match o {
 	case reclaim.Trashed as t:
 		t.To
-	case reclaim.Removed, reclaim.WouldRemove, reclaim.NoTrash, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Ran, reclaim.NoTool:
+	case reclaim.Removed, reclaim.WouldRemove, reclaim.NoTrash, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Ran, reclaim.NoTool, reclaim.Spared:
 		[]string{}
 	}
 }
@@ -420,7 +420,7 @@ law StoppedAnywhereEachIsWhole(text string, cut uint8) {
 	let said = match o {
 	case reclaim.Broke as b:
 		b.Reason
-	case reclaim.Trashed, reclaim.Removed, reclaim.WouldRemove, reclaim.NoTrash, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Ran, reclaim.NoTool:
+	case reclaim.Trashed, reclaim.Removed, reclaim.WouldRemove, reclaim.NoTrash, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Ran, reclaim.NoTool, reclaim.Spared:
 		""
 	}
 	let mut there = 0
@@ -474,7 +474,7 @@ law OnlyTheSurveyedMove(text string, kind uint8) {
 		int(kind)%3 < 2
 	case reclaim.Blocked:
 		int(kind)%3 == 2
-	case reclaim.Trashed, reclaim.Removed, reclaim.WouldRemove, reclaim.NoTrash, reclaim.Broke, reclaim.Skipped, reclaim.Ran, reclaim.NoTool:
+	case reclaim.Trashed, reclaim.Removed, reclaim.WouldRemove, reclaim.NoTrash, reclaim.Broke, reclaim.Skipped, reclaim.Ran, reclaim.NoTool, reclaim.Spared:
 		false
 	}
 	stayed && memory.Has(h.Disk, p+"/left.md") && !memory.Has(h.Disk, lawHome+"/.Trash/loose")

@@ -333,7 +333,7 @@ law ApplyRemovesOnlyApproved(n int, text string, pick int) {
 	let gone = match removed {
 	case reclaim.Removed:
 		!memory.Has(h.Disk, path)
-	case reclaim.WouldRemove, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool:
+	case reclaim.WouldRemove, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool, reclaim.Spared:
 		false
 	}
 	let other = trees[(k+1)%trees.Len()]
@@ -369,7 +369,7 @@ law ApplyRemovesOnlyApproved(n int, text string, pick int) {
 	let stale = match applyOne(h, plan, s, other) {
 	case reclaim.Stale:
 		memory.Has(h.Disk, otherPath)
-	case reclaim.Removed, reclaim.WouldRemove, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool:
+	case reclaim.Removed, reclaim.WouldRemove, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool, reclaim.Spared:
 		false
 	}
 	gone && kept == after && stale && blocksNewGit(n, text)
@@ -394,7 +394,7 @@ func blocksNewGit(n int, text string) bool {
 			return match applyOne(h, plan, s, c) {
 			case reclaim.Blocked:
 				memory.Has(h.Disk, dir+"/.git")
-			case reclaim.Removed, reclaim.WouldRemove, reclaim.Stale, reclaim.Skipped, reclaim.Broke, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool:
+			case reclaim.Removed, reclaim.WouldRemove, reclaim.Stale, reclaim.Skipped, reclaim.Broke, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool, reclaim.Spared:
 				false
 			}
 		}
@@ -458,7 +458,7 @@ func receiptOf(n int, text string, noise string) (reclaim.Report, reclaim.Applie
 	let report = try surveyAndSave(h, setup, store)
 	let plan = reclaim.PlanOf(setup, reclaim.Usual(), 1060)
 	let real = NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk), h.Held, h.Disk, plan.Guard)
-	let ask = reclaim.ApplyAsk{Plan: report.Plan, Yes: false, Force: true, DryRun: false, Items: []string{}}
+	let ask = reclaim.ApplyAsk{Plan: report.Plan, Yes: false, Force: true, StopProcesses: false, DryRun: false, Items: []string{}}
 	let applied = if noise == "" {
 		applyBy(h, setup, store, ask, real) catch {
 		case reclaim.NoPlan, reclaim.StalePlan, reclaim.BadPlan, reclaim.NeedsConsent, reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
@@ -496,7 +496,7 @@ law DryExpectsWhatApplyRemoves(n int, text string) {
 	case reclaim.PlanFailed:
 		return false
 	}
-	let ask = reclaim.ApplyAsk{Plan: report.Plan, Yes: false, Force: true, DryRun: true, Items: []string{}}
+	let ask = reclaim.ApplyAsk{Plan: report.Plan, Yes: false, Force: true, StopProcesses: false, DryRun: true, Items: []string{}}
 	let d = applyBy(h, setup, store, ask, dry.NewRemover()) catch {
 	case reclaim.NoPlan, reclaim.StalePlan, reclaim.BadPlan, reclaim.NeedsConsent, reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
 		return false
@@ -549,7 +549,7 @@ law SetRemovedOnlyUnchanged(turn int, text string) {
 			change == "checkout" && left == 2
 		case reclaim.Broke:
 			change == "unread" && left == 2
-		case reclaim.WouldRemove, reclaim.Skipped, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool:
+		case reclaim.WouldRemove, reclaim.Skipped, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool, reclaim.Spared:
 			false
 		}
 		if !ok {
@@ -621,7 +621,7 @@ law GoTrimKeepsRecent(text string) {
 	case memory.Broken:
 		return false
 	}
-	let applied = applyAt(h, setup, store, reclaim.ApplyAsk{Plan: report.Plan, Yes: true, Force: false, DryRun: false, Items: []string{id}}, NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk), h.Held, h.Disk, plan.Guard), now+60) catch {
+	let applied = applyAt(h, setup, store, reclaim.ApplyAsk{Plan: report.Plan, Yes: true, Force: false, StopProcesses: false, DryRun: false, Items: []string{id}}, NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk), h.Held, h.Disk, plan.Guard), now+60) catch {
 	case reclaim.NoPlan, reclaim.StalePlan, reclaim.BadPlan, reclaim.NeedsConsent, reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
 		return false
 	}
@@ -650,7 +650,7 @@ law ApplyTakesOnlyWhatItIsTold(n int, text string) {
 		return false
 	}
 	let before = memory.Snapshot(h.Disk)
-	let ask = reclaim.ApplyAsk{Plan: report.Plan, Yes: false, Force: false, DryRun: false, Items: []string{}}
+	let ask = reclaim.ApplyAsk{Plan: report.Plan, Yes: false, Force: false, StopProcesses: false, DryRun: false, Items: []string{}}
 	let refused = applyFails(h, setup, store, ask) == 1 && applyFails(h, setup, store, reclaim.ApplyAsk{..ask, Items: []string{"go-build:/home/u/.cache/go-build"}}) == 1 &&
 		applyFails(h, setup, store, reclaim.ApplyAsk{..ask, Force: true, Items: []string{"go-build:/home/u/.cache/go-build"}}) == 1 &&
 		applyFails(h, setup, store, reclaim.ApplyAsk{..ask, Yes: true, Plan: "p0"}) == 2 && applyFails(h, sampleSetup(""), store, reclaim.ApplyAsk{..ask, Yes: true}) == 3 &&
@@ -694,7 +694,7 @@ func surveyAndSave(h memory.Home, setup reclaim.Setup, store planfile.Store) rec
 
 func surveyAndSaveAt(h memory.Home, setup reclaim.Setup, store planfile.Store, now int) reclaim.Report fails reclaim.PlanFailed {
 	with context { fs.Pages: h.Disk, clones.Clones: clones.NewExtents(h.Disk), holds.Holds: h.Held, tools.Tools: h.Tools, host.System: h.Table, host.Volumes: h.Table, reclaim.Links: reclaim.LinksOf(h), reclaim.Plans: store } {
-		try reclaim.SurveyPlan(setup, reclaim.SurveyAsk{..reclaim.Usual(), Processes: 5}, now)
+		try reclaim.SurveyPlan(setup, reclaim.SurveyAsk{..reclaim.Usual(), Processes: reclaim.Count{N: 5}}, now)
 	}
 }
 
@@ -726,6 +726,62 @@ func applyFails(h memory.Home, setup reclaim.Setup, store planfile.Store, ask re
 		return 4
 	}
 	0
+}
+
+// consentAsked is the flag applying ask says it lacks, or nothing.
+func consentAsked(h memory.Home, setup reclaim.Setup, store planfile.Store, ask reclaim.ApplyAsk) string {
+	let _ = applyWith(h, setup, store, ask) catch {
+	case reclaim.NeedsConsent as n:
+		return n.Flag
+	case reclaim.NoPlan, reclaim.StalePlan, reclaim.BadPlan, reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
+		return "other"
+	}
+	""
+}
+
+// AProcessTakesItsOwnConsent: a survey lists as many processes as it is asked
+// for, none for 0, and refuses a count below 0. Where the config lets processes
+// be stopped, one is still stopped only by its own id and with StopProcesses in
+// that same call: Yes and Force take none, with StopProcesses or without; and
+// where the config does not, StopProcesses alone stops nothing.
+law AProcessTakesItsOwnConsent(count uint8, force bool, text string) {
+	let h = memory.NewHome(2, text) catch {
+	case memory.Broken:
+		return false
+	}
+	let store = planfile.NewStore(h.Disk, h.Disk, "/state/plans")
+	let listed = func(setup reclaim.Setup, p reclaim.HowMany) (string, []string) {
+		let report = with context { fs.Pages: h.Disk, clones.Clones: clones.NewExtents(h.Disk), holds.Holds: h.Held, tools.Tools: h.Tools, host.System: h.Table, host.Volumes: h.Table, reclaim.Links: reclaim.LinksOf(h), reclaim.Plans: store } {
+			reclaim.SurveyPlan(setup, reclaim.SurveyAsk{..reclaim.Usual(), Processes: p}, 1000) catch {
+			case reclaim.PlanFailed:
+				return ("", []string{"refused"})
+			}
+		}
+		let mut ids = []string{}
+		for it in report.Items {
+			if it.Kind == "process" {
+				ids = ids.Append(it.ID)
+			}
+		}
+		(report.Plan, ids)
+	}
+	let stops = sampleSetup("processes stop\n")
+	let n = int(count) % 5
+	let (_, some) = listed(stops, reclaim.Count{N: n})
+	let (_, none) = listed(stops, reclaim.Count{N: -1 - n})
+	let (silent, _) = listed(sampleSetup(""), reclaim.Default)
+	let (plan, all) = listed(stops, reclaim.Default)
+	let mine = slices.Filter(all, func(i string) bool { strings.HasPrefix(i, "proc:77:") })
+	if some.Len() != (if n > 3 { 3 } else { n }) || none != []string{"refused"} || all.Len() != 3 || mine.Len() != 1 {
+		return false
+	}
+	let ask = reclaim.ApplyAsk{Plan: plan, Yes: true, Force: false, StopProcesses: false, DryRun: false, Items: mine}
+	let whole = applyWith(h, stops, store, reclaim.ApplyAsk{..ask, Yes: !force, Force: force, StopProcesses: true, DryRun: true, Items: []string{}}) catch {
+	case reclaim.NoPlan, reclaim.StalePlan, reclaim.BadPlan, reclaim.NeedsConsent, reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
+		return false
+	}
+		!slices.Any(whole.Results, func(d reclaim.Done) bool { d.Rule == "process" }) && consentAsked(h, stops, store, ask) == "--stop-processes" &&
+		consentAsked(h, sampleSetup(""), store, reclaim.ApplyAsk{..ask, Plan: silent, StopProcesses: true}) == "other" && consentAsked(h, stops, store, reclaim.ApplyAsk{..ask, StopProcesses: true}) == ""
 }
 
 // pathsAt is texts as paths.

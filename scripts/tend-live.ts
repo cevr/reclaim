@@ -12,11 +12,12 @@
 //	bun scripts/tend-live.ts [reclaim-binary]
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { programs } from "./programs.ts";
+import { bare, itself, ledger, standIn, subject, tools } from "./programs.ts";
+import { noSignals } from "./wrap.ts";
 
-const bin = resolve(process.argv[2] ?? join(import.meta.dir, "..", "bin", "reclaim"));
+const bin = subject(process.argv[2]);
 const mac = process.platform === "darwin";
 const [MINUTE, HOUR, DAY] = [60_000, 3_600_000, 86_400_000];
 mkdirSync(join(import.meta.dir, "..", "tmp"), { recursive: true });
@@ -37,23 +38,12 @@ const random = (seed: number) => () => {
 
 type Place = { root: string; home: string; bins: string; env: Record<string, string> };
 
-/** A stand-in for a program, checked to run before anything can look past it for the real one. */
-const standIn = (bins: string, name: string, body: string) => {
-  const path = join(bins, name);
-  writeFileSync(path, `#!/bin/sh
-[ "$1" = stand-in ] && exit 42
-${body}
-`);
-  chmodSync(path, 0o755);
-  if (spawnSync(path, ["stand-in"], { env: {} }).status !== 42) throw new Error(`the stand-in for ${name} does not run`);
-};
-
 const place = (name: string): Place => {
   const root = join(base, name);
   const home = join(root, "home");
   const bins = join(root, "bins");
   for (const d of [bins, join(home, "T"), join(home, ".config/reclaim")]) mkdirSync(d, { recursive: true });
-  const p: Place = { root, home, bins, env: { PATH: `${bins}:${programs(root)}`, HOME: home, TMPDIR: join(home, "T"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: join(root, "state"), RAN: join(root, "ran") } };
+  const p: Place = { root, home, bins, env: { PATH: `${bins}:${tools}`, HOME: home, TMPDIR: join(home, "T"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: join(root, "state"), RAN: join(root, "ran") } };
   // Go's own clean: the 256 folders, and no other file. The tool gives it the owner's whole environment.
   standIn(bins, "go", `[ "$*" = "env GOCACHE" ] && echo "$HOME/Library/Caches/go-build" && exit 0
 [ "$*" = "clean -cache" ] || exit 9
@@ -347,7 +337,7 @@ const idle = () => {
     writeFileSync(profile, `(version 1)
 (allow default)
 (deny file-read-data (with send-signal SIGKILL) (require-all (subpath ${JSON.stringify(p.home)}) (vnode-type DIRECTORY)))
-`);
+${noSignals}`);
     const closed = () => spawnSync("/usr/bin/sandbox-exec", ["-f", profile, bin, "tend"], { cwd: p.root, encoding: "utf8", env: p.env });
     const quiet = closed();
     check(quiet.status === 0, `idle: with no folder to read: ${quiet.status} ${quiet.signal} ${quiet.stderr}`);
@@ -357,7 +347,7 @@ const idle = () => {
     proof = ", no folder of the home read";
   }
   rmSync(p.root, { recursive: true, force: true });
-  console.log(`tend: idle: ${median(0)} ms, ${median(1)} ms of processor (median of 20)${proof}`);
+  console.log(`tend: idle: ${median(0)} ms, ${median(1)} ms of processor (median of 20, the look at PATH before each run included)${proof}`);
 };
 
 /** The shell job this replaces, on a tree made alike, at both of its levels: what goes is the same but for what is declared here. */
@@ -381,8 +371,8 @@ const guard = async (script: string) => {
           check(r.status === 0, `guard: tend: exit ${r.status} ${r.err}`);
         } else {
           const profile = join(p.root, "closed.sb");
-          writeFileSync(profile, `(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n(allow file-write* (subpath ${JSON.stringify(p.root)}) (literal "/dev/null"))\n`);
-          const job = spawn("/usr/bin/sandbox-exec", ["-f", profile, "/bin/sh", script], { cwd: p.root, env: { ...p.env, PATH: `${p.bins}:/usr/bin:/bin` }, detached: true, stdio: ["ignore", "pipe", "ignore"] });
+          writeFileSync(profile, `(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n(allow file-write* (subpath ${JSON.stringify(p.root)}) (subpath ${JSON.stringify(ledger)}) (literal "/dev/null"))\n${noSignals}`);
+          const job = spawn("/usr/bin/sandbox-exec", ["-f", profile, "/bin/sh", script], { cwd: p.root, env: { ...p.env, PATH: `${p.bins}:${bare}:/usr/bin:/bin` }, detached: true, stdio: ["ignore", "pipe", "ignore"] });
           await new Promise<void>((done) => {
             let said = "";
             job.stdout.setEncoding("utf8").on("data", (d: string) => (said += d).includes("free now") && done());
@@ -442,7 +432,7 @@ const installs = () => {
   check(on.status === 0 && JSON.parse(on.out).installed === true && JSON.parse(on.out).every === 300, `install: ${on.status} ${on.err}`);
   const files = mac ? ["Library/LaunchAgents/com.github.cevr.reclaim.tend.plist"] : [".config/systemd/user/reclaim-tend.service", ".config/systemd/user/reclaim-tend.timer"];
   const text = files.map((f) => readFileSync(join(p.home, f), "utf8")).join("");
-  check([bin, log, p.env.PATH!, mac ? "<integer>300</integer>" : "OnUnitInactiveSec=300"].every((w) => text.includes(w)), "the files name the binary, the log, PATH and the seconds");
+  check([itself(), log, p.env.PATH!, mac ? "<integer>300</integer>" : "OnUnitInactiveSec=300"].every((w) => text.includes(w)), "the files name the binary, the log, PATH and the seconds");
   if (mac) check(spawnSync("/usr/bin/plutil", ["-lint", join(p.home, files[0]!)]).status === 0, "the agent's file is a property list");
   writeFileSync(log, "x".repeat((1 << 20) + 1));
   check(tend(p).status === 0 && !existsSync(log) && lstatSync(log + ".1").size === (1 << 20) + 1, "a log past 1 MiB is set aside");

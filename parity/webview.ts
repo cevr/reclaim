@@ -8,7 +8,8 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync, utimesSync } from "node:fs";
 import { join } from "node:path";
-import { bytesOf, check, compare, DAY, eachSeed, MiB, original, put, random, reclaim, snapshot, start, survey, type Applied } from "./tree.ts";
+import { bare, planted } from "../scripts/programs.ts";
+import { bytesOf, check, compare, DAY, eachSeed, MiB, original, put, random, reclaim, snapshot, start, survey, wrapAlone, type Applied } from "./tree.ts";
 
 const script = original("bun-webview-leftovers.ts");
 const HOUR = 3_600_000;
@@ -55,6 +56,7 @@ const plant = (tmp: string, seed: number, now: number): Map<string, number> => {
   return pids;
 };
 
+wrapAlone();
 await eachSeed("webview", async (root, seed) => {
   const now = Math.floor(Date.now() / 1000) * 1000;
   const [a, b] = [join(root, "a"), join(root, "b")];
@@ -64,6 +66,7 @@ await eachSeed("webview", async (root, seed) => {
       mkdirSync(join(h, "T"), { recursive: true });
       const pids = plant(join(h, "T"), seed, now);
       mine.push(...pids.values());
+      for (const name of ["100", "101"]) planted(pids.get(name)!);
       return pids;
     }) as [Map<string, number>, Map<string, number>];
     await Bun.sleep(300);
@@ -73,10 +76,10 @@ await eachSeed("webview", async (root, seed) => {
     reclaim<Applied>(root, a, ["apply", "--plan", plan, "--dry-run", "--force"]);
     check(snapshot(join(a, "T")).size === before.size && [...ours.values()].every(alive), `seed ${seed}: the dry run acted`);
     // ps is setuid, which no sandbox runs: the script names the generated folder and gets no other.
-    const told = spawnSync(process.execPath, [script, "--apply", "--tmp", join(b, "T")], { encoding: "utf8", timeout: 60_000, env: { PATH: "/usr/bin:/bin", HOME: b, TMPDIR: join(b, "T"), BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" } });
+    const told = spawnSync(process.execPath, [script, "--apply", "--tmp", join(b, "T")], { encoding: "utf8", timeout: 60_000, env: { PATH: `${bare}:/usr/bin:/bin`, HOME: b, TMPDIR: join(b, "T"), BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" } });
     if (told.status !== 0) throw new Error(told.stderr);
     const skill = JSON.parse(told.stdout) as { profiles: number; orphans: number; bytes: number; kept: number };
-    const done = reclaim<Applied>(root, a, ["apply", "--plan", plan, "--yes", "--items", items[0]!.id]).results[0]!;
+    const done = reclaim<Applied>(root, a, ["apply", "--plan", plan, "--yes", "--stop-processes", "--items", items[0]!.id]).results[0]!;
     check(done.outcome === "removed", `seed ${seed}: ${done.outcome}: ${done.detail}`);
     const left = snapshot(join(a, "T"));
     const same = compare(seed, left, snapshot(join(b, "T")), []);

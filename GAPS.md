@@ -67,6 +67,9 @@ Answers `unavailable /proc: not found`.
 `sysctl` (kern.proc.all, KERN_PROCARGS2) and `proc_info`, and what each holds
 (`holds.Holds`: working folder and open files, which std has on no system). Another
 user's processes give only pid, parent, start time and name, as the kernel allows.
+`host.Process` has no user either, on any system: whose a process is, which decides
+whether it may be stopped, `users/` reads from `/proc/PID/status` on Linux and
+`darwin/` from the same `sysctl`.
 On Linux `holds` has no provider yet, so nothing is marked busy there: a reader of
 `/proc/PID/cwd` and `/proc/PID/fd` is what is missing.
 
@@ -203,3 +206,11 @@ tend. A `Held()` beside `host.Processes`, on both systems, is what std would nee
 Std has nothing for launchd or systemd. `schedule/` writes the property list and
 the units as text, with the escaping each format asks for, and runs their tools;
 it names nothing of reclaim but its label, its unit and the argument `tend`.
+
+## No wrap that denies signals on every Linux host
+
+Every script that runs the binary runs where no signal reaches a process outside:
+on a Mac in a sandbox profile, on Linux in a pid namespace, by passwordless sudo or
+in a user namespace. A host that gives neither (a container without the right, a
+distribution that closes user namespaces) has the stand-ins alone; the gate's
+first line and the step "the wrap" say so.

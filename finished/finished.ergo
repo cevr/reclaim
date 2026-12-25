@@ -78,7 +78,7 @@ law AskedAgainBeforeItGoes(since uint8, text string) {
 		what == 0 && !has(row) && !has("/home/u/rows/scratch-r1") && has("/home/u/rows/r2/a.go")
 	case reclaim.Stale:
 		what > 0 && memory.Snapshot(h.Disk) == before
-	case reclaim.Ran, reclaim.Trashed, reclaim.NoTrash, reclaim.NoTool, reclaim.WouldRemove, reclaim.Blocked, reclaim.Skipped, reclaim.Broke:
+	case reclaim.Ran, reclaim.Trashed, reclaim.NoTrash, reclaim.NoTool, reclaim.WouldRemove, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Spared:
 		false
 	}
 }

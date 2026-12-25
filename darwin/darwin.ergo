@@ -8,6 +8,8 @@ import bits
 import fs
 import github.com/cevr/reclaim/clones
 import github.com/cevr/reclaim/holds
+import github.com/cevr/reclaim/moves
+import github.com/cevr/reclaim/users
 import os/host
 import slices
 import strings
@@ -75,7 +77,7 @@ func OwnedOf(record string) clones.Owned {
 }
 
 // Table is this Mac's processes. Status is std's.
-type Table { std host.System } implements host.System, holds.Holds
+type Table { std host.System } implements host.System, holds.Holds, users.Users
 
 // NewTable is the process table of this Mac, with std's Status.
 func NewTable(std host.System) Table { Table{std: std} }
@@ -100,6 +102,12 @@ func Processes(_ Table) []host.Process fails host.Unavailable | host.Malformed n
 	out
 }
 
+// Mine is whether pid runs as this user, by its real and its effective number.
+func Mine(_ Table, pid int) bool needs go.Foreign {
+	let me = moves.User()
+	slices.Any(EntriesOf(rawTable()), func(e Entry) bool { e.PID == pid && e.Real == me && e.Effective == me })
+}
+
 // Held is every path each process of this user holds.
 func Held(_ Table) []holds.Hold fails host.Unavailable needs go.Foreign {
 	let table = rawTable()
@@ -118,7 +126,7 @@ func Held(_ Table) []holds.Hold fails host.Unavailable needs go.Foreign {
 }
 
 // Entry is what kinfo_proc says of one process.
-type Entry { PID int, PPID int, State string, Comm string, StartTicks int64 }
+type Entry { PID int, PPID int, Real int, Effective int, State string, Comm string, StartTicks int64 }
 
 // entryBytes is the size of struct kinfo_proc on a 64-bit Mac.
 let entryBytes = 648
@@ -131,7 +139,7 @@ func EntriesOf(table string) []Entry {
 		let p = at * entryBytes
 		let pid = u32(table, p+40)
 		if pid > 0 {
-			out = out.Append(Entry{PID: pid, PPID: u32(table, p+560), State: stateOf(int(table[p+36])), Comm: text(table, p+243, 17), StartTicks: int64(i64(table, p)*100 + u32(table, p+8)/10000)})
+			out = out.Append(Entry{PID: pid, PPID: u32(table, p+560), Real: u32(table, p+392), Effective: u32(table, p+420), State: stateOf(int(table[p+36])), Comm: text(table, p+243, 17), StartTicks: int64(i64(table, p)*100 + u32(table, p+8)/10000)})
 		}
 		at = at - 1
 	}
@@ -243,6 +251,15 @@ law OwnedDecodes(blocks int, shared int, spare int, refs int) {
 
 func abs(n int) int { if n < 0 { -n } else { n } }
 
+// EntriesDecode: an entry of the kernel's table gives its pid, its parent and
+// both of its user numbers, each from its own place.
+law EntriesDecode(pid uint16, parent uint16, real uint16, effective uint16) {
+	let at = 1 + int(pid)
+	let text = le(0, 40) + le(at, 4) + le(0, 348) + le(int(real), 4) + le(0, 24) + le(int(effective), 4) + le(0, 136) + le(int(parent), 4) + le(0, entryBytes-564)
+	let all = EntriesOf(text)
+	all.Len() == 1 && all[0].PID == at && all[0].PPID == int(parent) && all[0].Real == int(real) && all[0].Effective == int(effective)
+}
+
 // ProcessDecodes: a process's times in the kernel's units are read as
 // hundredths of a second and its arguments come back whole; one the kernel
 // will not describe keeps its pid and start with no memory or time.
@@ -255,7 +272,7 @@ law ProcessDecodes(args []string, seconds int) {
 		want = want.Append(w)
 		packed = packed + w + "\x00"
 	}
-	let e = Entry{PID: 5, PPID: 1, State: "S", Comm: "x", StartTicks: int64(12)}
+	let e = Entry{PID: 5, PPID: 1, Real: 0, Effective: 0, State: "S", Comm: "x", StartTicks: int64(12)}
 	let task = le(1000, 8) + le(4096, 8) + le(secs*24000000+12000000, 8) + le(0, 8) + le(0, 16) + le(0, 36) + le(3, 4) + le(0, 8)
 	let p = ProcessOf(e, task, packed, 24000000)
 	let other = ProcessOf(e, "", "", 24000000)

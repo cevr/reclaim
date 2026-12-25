@@ -221,7 +221,7 @@ func took(o reclaim.Outcome) (int, int) {
 	match o {
 	case reclaim.Removed as r:
 		(r.Own, r.Files)
-	case reclaim.WouldRemove, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke:
+	case reclaim.WouldRemove, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Spared:
 		(-1, -1)
 	}
 }

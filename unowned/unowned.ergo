@@ -9,16 +9,18 @@ import github.com/cevr/reclaim/clones
 import github.com/cevr/reclaim/disk
 import github.com/cevr/reclaim/memory
 import github.com/cevr/reclaim/reclaim
+import github.com/cevr/reclaim/stop
+import github.com/cevr/reclaim/users
 import option
 import os/host
 import slices
-import strconv
 import strings
 
 // Remover stops what holds an Unowned item and hands the item, measured
 // again, to then: a browser writes to its profile until it is gone.
 type Remover {
 	table  host.System,
+	signal stop.Signal,
 	runner exec.Runner,
 	pages  fs.Pages,
 	owns   clones.Clones,
@@ -26,9 +28,10 @@ type Remover {
 	then   reclaim.Remover,
 } implements reclaim.Remover
 
-// NewRemover is the remover over the given capabilities.
-func NewRemover(table host.System, runner exec.Runner, pages fs.Pages, owns clones.Clones, guard reclaim.Guard, then reclaim.Remover) Remover {
-	Remover{table: table, runner: runner, pages: pages, owns: owns, guard: guard, then: then}
+// NewRemover is the remover over the given capabilities, whose processes signal
+// stops.
+func NewRemover(table host.System, signal stop.Signal, runner exec.Runner, pages fs.Pages, owns clones.Clones, guard reclaim.Guard, then reclaim.Remover) Remover {
+	Remover{table: table, signal: signal, runner: runner, pages: pages, owns: owns, guard: guard, then: then}
 }
 
 // waits is how many seconds a stopped process has to end.
@@ -60,10 +63,25 @@ func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 			return reclaim.Stale{Why: "in use since the survey: \(p.Comm) (pid \(p.PID))"}
 		}
 	}
+	// All are judged before the first is told.
+	let live = r.table.Processes() catch {
+	case host.Unavailable, host.Malformed:
+		return reclaim.Broke{Reason: "cannot read the process table"}
+	}
 	for p in on {
-		let _ = r.runner.Run(exec.New("kill", []string{"-TERM", strconv.Itoa(p.PID)})) catch {
-		case exec.NotFound, exec.Denied, exec.Failed:
-			return reclaim.Broke{Reason: "cannot stop pid \(p.PID)"}
+		match r.signal.Judge(live, reclaim.Lost{Pid: p.PID, StartTicks: int(p.StartTicks)}, lost) {
+		case option.Some[reclaim.Unstoppable] as u:
+			return reclaim.Spared{Pid: p.PID, Why: u.Value}
+		case option.None:
+		}
+	}
+	for p in on {
+		match r.signal.Tell(reclaim.Lost{Pid: p.PID, StartTicks: int(p.StartTicks)}, lost) {
+		case stop.Sent, stop.Gone:
+		case stop.Spared as x:
+			return reclaim.Spared{Pid: p.PID, Why: x.Why}
+		case stop.Unsent as x:
+			return reclaim.Broke{Reason: "cannot stop pid \(p.PID): \(x.Reason)"}
 		}
 	}
 	let mut left = on.Len()
@@ -138,8 +156,9 @@ func Start(_ signals, c exec.Command, _ exec.Streams) exec.Running fails exec.No
 
 // OnlyTheUnownedStop: a profile that a headless Chrome without a parent runs on
 // is removed after that Chrome, and no other process, is stopped. A Chrome that
-// has a parent, that started since the survey, that shows a window, or that
-// does not end leaves the profile whole, and all but the last are not signaled.
+// has a parent, that started since the survey, that shows a window, that does
+// not end or that is another user's leaves the profile whole; of these only the
+// one that does not end was signaled, and each is refused by its own name.
 law OnlyTheUnownedStop(text string, kind uint8) {
 	let h = memory.NewHome(0, text) catch {
 	case memory.Broken:
@@ -150,7 +169,7 @@ law OnlyTheUnownedStop(text string, kind uint8) {
 	case memory.Broken:
 		return false
 	}
-	let k = int(kind) % 5
+	let k = int(kind) % 6
 	let mut procs = []host.Process{}
 	let base = h.Table.Processes() catch {
 	case host.Unavailable, host.Malformed:
@@ -175,13 +194,26 @@ law OnlyTheUnownedStop(text string, kind uint8) {
 		return false
 	}
 	let c = reclaim.Candidate{ID: "x", Rule: "bun-webview", Target: reclaim.Trees{Paths: []reclaim.Path{path}, Size: reclaim.Size{Allocated: 0, Own: 0, Method: reclaim.Blocks, Files: 0}, Stamp: "old"}, Tier: reclaim.Regenerable, How: reclaim.Unowned{Lost: []reclaim.Lost{reclaim.Lost{Pid: 77, StartTicks: if k == 2 { 7699 } else { 7700 }}}}, Why: "", Note: reclaim.NoNote()}
-	let r = NewRemover(table, signals{disk: h.Disk}, h.Disk, own, g, disk.NewRemover(h.Disk, h.Disk, own, h.Held, h.Disk, g))
-	let removed = match r.Remove(c) {
+	let r = NewRemover(table, stop.NewSignal(table, users.Fixed{Others: if k == 5 { []int{77} } else { []int{} }}, signals{disk: h.Disk}, 40), signals{disk: h.Disk}, h.Disk, own, g, disk.NewRemover(h.Disk, h.Disk, own, h.Held, h.Disk, g))
+	let got = r.Remove(c)
+	let removed = match got {
 	case reclaim.Removed as x:
 		x.Files == 1
-	case reclaim.WouldRemove, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke:
+	case reclaim.WouldRemove, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Spared:
 		false
 	}
 	let told = memory.Has(h.Disk, "/killed/77")
-	removed == (k == 0) && memory.Has(h.Disk, dir+"/Default/Cache") == (k != 0) && told == (k == 0 || k == 4) && !memory.Has(h.Disk, "/killed/1") && !memory.Has(h.Disk, "/killed/40")
+	let named = match got {
+	case reclaim.Stale:
+		k == 1 || k == 2 || k == 3
+	case reclaim.Broke:
+		k == 4
+	case reclaim.Spared as x:
+		k == 5 && x.Pid == 77 && x.Why == reclaim.OtherUser
+	case reclaim.Removed:
+		k == 0
+	case reclaim.WouldRemove, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool, reclaim.Blocked, reclaim.Skipped:
+		false
+	}
+	named && removed == (k == 0) && memory.Has(h.Disk, dir+"/Default/Cache") == (k != 0) && told == (k == 0 || k == 4) && !memory.Has(h.Disk, "/killed/1") && !memory.Has(h.Disk, "/killed/40")
 }

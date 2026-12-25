@@ -9,8 +9,9 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync, appendFileSync, existsSync, rmSync, mkdtempSync, symlinkSync, utimesSync, readdirSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
+import { subject, tools } from "./programs.ts";
 
-const bin = process.argv[2];
+const bin = subject(process.argv[2]);
 const ROOT = mkdtempSync(`${tmpdir()}/reclaim-fixture-`);
 const IMG = `${ROOT}/vol.img`;
 const MNT = `${ROOT}/mnt`;
@@ -49,7 +50,7 @@ try {
   must(sh("sudo", ["-n", "chown", `${process.getuid!()}:${process.getgid!()}`, MNT]), "chown");
   const home = `${MNT}/home`;
   const work = `${MNT}/work`;
-  const env = { HOME: home, TMPDIR: `${MNT}/tmp`, XDG_CONFIG_HOME: `${MNT}/config`, XDG_STATE_HOME: `${MNT}/state` };
+  const env = { PATH: tools, HOME: home, TMPDIR: `${MNT}/tmp`, XDG_CONFIG_HOME: `${MNT}/config`, XDG_STATE_HOME: `${MNT}/state` };
   for (const d of [`${home}/.cache`, `${home}/.cache/gopls`, `${home}/.npm/_cacache`, `${home}/.bun/install/cache/sdk@2.0.0@@@1/lib/credentials`, `${MNT}/data/shaders`, `${work}/other`, `${MNT}/tmp`, `${MNT}/config/reclaim`]) mkdirSync(d, { recursive: true });
   goCache(`${home}/.cache/go-build`);
   writeFileSync(`${home}/.cache/go-build/00/a-d`, randomBytes(8 << 20));

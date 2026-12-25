@@ -30,12 +30,20 @@ type Item {
 	RSS        int,
 	CPUTicks   int,
 	Cutoff     int,
+	Paths      []string,
+	Stamp      string,
+	Category   string,
+	What       string,
+	Busy       string,
+	IdleDays   int,
+	Comes      string,
 }
 
 // Report is a survey as an agent reads it: the plan id to pass to apply,
 // the items, what the guard refused, the cache lines that name no cache,
-// and what could not be read.
-type Report { Plan string, Items []Item, Refused []string, NotCaches []NotACache, Problems []string }
+// what could not be read, and the free and
+// all bytes of a Mac's data volume (0 elsewhere).
+type Report { Plan string, Items []Item, Refused []string, NotCaches []NotACache, Problems []string, FreeBytes int, TotalBytes int }
 
 // Saved is a plan file: the report, the digest of the config it was made
 // under and when it was made (Unix seconds).
@@ -47,7 +55,7 @@ type BadPlan { Plan string, Why string }
 
 // ItemOf is c as an Item.
 func ItemOf(c Candidate) Item {
-	let base = Item{ID: c.ID, Rule: c.Rule, Kind: "", Path: "", Tier: TierName(c.Tier), How: "", Argv: []string{}, Action: ActionOf(c), Removable: Removable(c), Why: c.Why, Allocated: 0, Own: 0, Method: "", Files: 0, Dev: 0, Ino: 0, ModUnix: 0, Pid: 0, StartTicks: 0, Comm: "", RSS: 0, CPUTicks: 0, Cutoff: 0}
+	let base = Item{ID: c.ID, Rule: c.Rule, Kind: "", Path: "", Tier: TierName(c.Tier), How: "", Argv: []string{}, Action: ActionOf(c), Removable: Removable(c) && c.Note.Busy == "", Why: c.Why, Allocated: 0, Own: 0, Method: "", Files: 0, Dev: 0, Ino: 0, ModUnix: 0, Pid: 0, StartTicks: 0, Comm: "", RSS: 0, CPUTicks: 0, Cutoff: 0, Paths: []string{}, Stamp: "", Category: c.Note.Category, What: c.Note.What, Busy: c.Note.Busy, IdleDays: c.Note.IdleDays, Comes: c.Note.Comes}
 	let how = match c.How {
 	case ByCommand as b:
 		Item{..base, How: "command", Argv: b.Argv}
@@ -63,6 +71,12 @@ func ItemOf(c Candidate) Item {
 	match c.Target {
 	case Tree as t:
 		Item{..how, Kind: "tree", Path: t.Path.text, Allocated: t.Size.Allocated, Own: t.Size.Own, Method: MethodName(t.Size.Method), Files: t.Size.Files, Dev: int(fs.Dev(t.Identity.ID)), Ino: int(fs.Ino(t.Identity.ID)), ModUnix: int(t.Identity.ModUnix)}
+	case Trees as t:
+		let mut paths = []string{}
+		for p in t.Paths {
+			paths = paths.Append(p.text)
+		}
+		Item{..how, Kind: "trees", Path: if paths.Len() == 0 { "" } else { paths[0] }, Paths: paths, Allocated: t.Size.Allocated, Own: t.Size.Own, Method: MethodName(t.Size.Method), Files: t.Size.Files, Stamp: t.Stamp}
 	case Proc as p:
 		Item{..how, Kind: "process", Path: p.Cmdline, Pid: p.Pid, StartTicks: int(p.StartTicks), Comm: p.Comm, RSS: int(p.RSSBytes), CPUTicks: int(p.CPUTicks)}
 	}
@@ -88,7 +102,7 @@ func ReportOf(s Surveyed) Report {
 	for r in s.Refused {
 		refused = refused.Append("\(r.Path): \(r.Why)")
 	}
-	Report{Plan: PlanID(s), Items: items, Refused: refused, NotCaches: s.NotCaches, Problems: s.Problems}
+	Report{Plan: PlanID(s), Items: items, Refused: refused, NotCaches: s.NotCaches, Problems: s.Problems, FreeBytes: s.FreeBytes, TotalBytes: s.TotalBytes}
 }
 
 // Restore is the survey a plan file holds: its candidates as the survey
@@ -96,7 +110,7 @@ func ReportOf(s Surveyed) Report {
 // changed since is Stale, never removed.
 func Restore(saved Saved) Surveyed fails BadPlan {
 	let id = saved.Report.Plan
-	let mut out = Surveyed{made: true, Candidates: []Candidate{}, Refused: []Refusal{}, NotCaches: []NotACache{}, Problems: []string{}}
+	let mut out = EmptySurvey()
 	for it in saved.Report.Items {
 		out.Candidates = out.Candidates.Append(try candidateOf(id, it))
 	}
@@ -139,12 +153,22 @@ func candidateOf(id string, it Item) Candidate fails BadPlan {
 		}
 		let method = if it.Method == "exclusive" { Exclusive } else { Blocks }
 		Tree{Path: p, Size: Size{Allocated: it.Allocated, Own: it.Own, Method: method, Files: it.Files}, Identity: Identity{ID: fs.NewFileID(uint64(it.Dev), uint64(it.Ino)), ModUnix: int64(it.ModUnix)}}
+	case "trees":
+		let mut paths = []Path{}
+		for text in it.Paths {
+			let p = NewPath(text) catch {
+			case BadPath as b:
+				return BadPlan{Plan: id, Why: "item \(it.ID): \(b.Reason)"}
+			}
+			paths = paths.Append(p)
+		}
+		Trees{Paths: paths, Size: Size{Allocated: it.Allocated, Own: it.Own, Method: if it.Method == "exclusive" { Exclusive } else { Blocks }, Files: it.Files}, Stamp: it.Stamp}
 	case "process":
 		Proc{Pid: it.Pid, StartTicks: int64(it.StartTicks), Comm: it.Comm, Cmdline: it.Path, RSSBytes: int64(it.RSS), CPUTicks: int64(it.CPUTicks)}
 	case _:
 		return BadPlan{Plan: id, Why: "item \(it.ID): kind \(it.Kind)"}
 	}
-	Candidate{ID: it.ID, Rule: it.Rule, Target: target, Tier: tier, How: how, Why: it.Why}
+	Candidate{ID: it.ID, Rule: it.Rule, Target: target, Tier: tier, How: how, Why: it.Why, Note: Note{Category: it.Category, What: it.What, Busy: it.Busy, IdleDays: it.IdleDays, Comes: it.Comes}}
 }
 
 // Digest is a short digest of parts, as plan ids and config digests are

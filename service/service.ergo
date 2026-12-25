@@ -3,8 +3,11 @@
 // dry run is always applied by package dry, whatever remover it holds.
 
 import fs
+import github.com/cevr/reclaim/clones
 import github.com/cevr/reclaim/dry
+import github.com/cevr/reclaim/holds
 import github.com/cevr/reclaim/reclaim
+import github.com/cevr/reclaim/tools
 import os/host
 import time
 
@@ -12,7 +15,9 @@ import time
 type Service {
 	setup   reclaim.Setup,
 	pages   fs.Pages,
-	owns    fs.Owns,
+	owns    clones.Clones,
+	held    holds.Holds,
+	tools   tools.Tools,
 	system  host.System,
 	volumes host.Volumes,
 	links   reclaim.Links,
@@ -26,7 +31,9 @@ type Service {
 // Providers is what a Service reads and acts through.
 type Providers {
 	Pages   fs.Pages,
-	Owns    fs.Owns,
+	Owns    clones.Clones,
+	Held    holds.Holds,
+	Tools   tools.Tools,
 	System  host.System,
 	Volumes host.Volumes,
 	Links   reclaim.Links,
@@ -39,12 +46,12 @@ type Providers {
 
 // New is the Service of setup over p.
 func New(setup reclaim.Setup, p Providers) Service {
-	Service{setup: setup, pages: p.Pages, owns: p.Owns, system: p.System, volumes: p.Volumes, links: p.Links, plans: p.Plans, remover: p.Remover, stopper: p.Stopper, gauge: p.Gauge, clock: p.Clock}
+	Service{setup: setup, pages: p.Pages, owns: p.Owns, held: p.Held, tools: p.Tools, system: p.System, volumes: p.Volumes, links: p.Links, plans: p.Plans, remover: p.Remover, stopper: p.Stopper, gauge: p.Gauge, clock: p.Clock}
 }
 
 // Survey surveys the host and saves the plan.
 func Survey(s Service, ask reclaim.SurveyAsk) reclaim.Report fails reclaim.PlanFailed {
-	with context { fs.Pages: s.pages, fs.Owns: s.owns, host.System: s.system, host.Volumes: s.volumes, reclaim.Links: s.links, reclaim.Plans: s.plans } {
+	with context { fs.Pages: s.pages, clones.Clones: s.owns, holds.Holds: s.held, tools.Tools: s.tools, host.System: s.system, host.Volumes: s.volumes, reclaim.Links: s.links, reclaim.Plans: s.plans } {
 		try reclaim.SurveyPlan(s.setup, ask, int(s.clock.Now().UnixSeconds()))
 	}
 }

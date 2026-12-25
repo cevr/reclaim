@@ -1,12 +1,14 @@
+import fs
+import fstest
 import github.com/cevr/reclaim/memory
 import option
 import slices
 import strings
 
 // Config is one host's own additions to the built-in catalog and
-// never-touch list, read from a file outside the repository
-// (`$XDG_CONFIG_HOME/reclaim/config`): no host's paths are compiled into
-// the tool. An absent file is EmptyConfig, the generic defaults only.
+// never-touch list, read from files outside the repository (ConfigDirs
+// says where): no host's paths are compiled into the tool. No file at all
+// is EmptyConfig, the generic defaults only.
 //
 // The file has one entry per line, `#` starts a comment, and `~/` is the
 // home:
@@ -19,6 +21,7 @@ import strings
 //	processes stop    processes may be stopped, each after its own approval
 //	cache RULE PATH   the folder PATH is a cache of RULE (go-build, npm),
 //	                  surveyed as that rule's root even inside a never tree
+//	tmp PATH          the temp folder every user shares (/private/tmp on a Mac)
 //
 // A cache line opens exactly its folder and what is inside it, nothing
 // else of a never tree: the folder must look like the rule's cache (its
@@ -32,41 +35,133 @@ type Config {
 	Unattended []string,
 	Stop       bool,
 	Caches     []NamedCache,
+	Tmp        option.Option[Path],
 }
 
 // NamedCache is a cache line: the folder Path is a cache of the rule Rule.
 type NamedCache { Rule string, Path Path, Line int }
 
-// BadConfig is the failure of a config line that is not an entry.
-type BadConfig { Line int, Text string, Reason string }
+// BadConfig is the failure of a config line that is not an entry, or that
+// another file's line forbids; File is the config file it is in.
+type BadConfig { File string, Line int, Text string, Reason string }
+
+// ConfigFile is one config file's path and text.
+type ConfigFile { Path string, Text string }
+
+// UnreadConfig is the failure of a config or keep file that is there and
+// cannot be read: its never lines are unknown, so nothing is surveyed.
+type UnreadConfig { Path string }
+
+// ConfigDirs is where a host's config folder may be: on a Mac each of
+// `$XDG_CONFIG_HOME/reclaim`, `~/.config/reclaim` and the system's own
+// `~/Library/Application Support/reclaim`, once; elsewhere the system's own
+// (which is the XDG folder). All of them are read, so a never line is never
+// dropped for being in the other one.
+func ConfigDirs(mac bool, home string, xdg string, system string) []string {
+	let mut out = []string{}
+	for d in if mac { []string{xdg, home + "/.config", system} } else { []string{system} } {
+		if d != "" && !slices.Contains(out, d+"/reclaim") {
+			out = out.Append(d + "/reclaim")
+		}
+	}
+	out
+}
+
+// ReadConfigs is the config files of dirs that are there.
+func ReadConfigs(dirs []string) []ConfigFile fails UnreadConfig needs fs.Files {
+	let mut out = []ConfigFile{}
+	for d in dirs {
+		let path = d + "/config"
+		let text = fs.Files.ReadFile(path) catch {
+		case fs.NotFound:
+			continue
+		case fs.Denied, fs.Failed:
+			return UnreadConfig{Path: path}
+		}
+		out = out.Append(ConfigFile{Path: path, Text: text})
+	}
+	out
+}
+
+// MergeConfigs is every line of files as one config. A cache line opens
+// nothing of a never tree another file names: it fails BadConfig naming
+// both files, as two different tmp lines do. So a never line guards all it
+// guards in its own file, whatever the other files say.
+func MergeConfigs(files []ConfigFile, home Path) Config fails BadConfig {
+	let mut out = EmptyConfig()
+	let mut parsed = []Config{}
+	for f in files {
+		let c = ParseConfig(f.Text, home) catch {
+		case BadConfig as b:
+			return BadConfig{..b, File: f.Path}
+		}
+		parsed = parsed.Append(c)
+		match (out.Tmp, c.Tmp) {
+		case (option.Some[Path] as a, option.Some[Path] as b):
+			if a.Value.text != b.Value.text {
+				return BadConfig{File: f.Path, Line: 0, Text: b.Value.text, Reason: "another config file says tmp \(a.Value.text)"}
+			}
+		case (option.None, _):
+			out.Tmp = c.Tmp
+		case (_, option.None):
+		}
+		out.Never = out.Never.Concat(c.Never)
+		out.Names = out.Names.Concat(c.Names)
+		out.Scratch = out.Scratch.Concat(c.Scratch)
+		out.Hold = out.Hold.Concat(c.Hold)
+		out.Unattended = out.Unattended.Concat(c.Unattended)
+		out.Stop = out.Stop || c.Stop
+		out.Caches = out.Caches.Concat(c.Caches)
+	}
+	for i, c in parsed {
+		for k in c.Caches {
+			for j, other in parsed {
+				if i == j {
+					continue
+				}
+				for n in other.Never {
+					if Within(n.text, k.Path.text) || Within(k.Path.text, n.text) {
+						return BadConfig{File: files[i].Path, Line: k.Line, Text: k.Path.text, Reason: "this cache line opens what \(files[j].Path) says never of (\(n.text)); keep both lines in one file"}
+					}
+				}
+			}
+			openable(out, k) catch {
+			case BadConfig as b:
+				return BadConfig{..b, File: files[i].Path}
+			}
+		}
+	}
+	out
+}
 
 // EmptyConfig is the config of a host with no config file.
 func EmptyConfig() Config {
-	Config{Never: []Path{}, Names: []string{}, Scratch: []Path{}, Hold: []string{}, Unattended: []string{}, Stop: false, Caches: []NamedCache{}}
+	Config{Never: []Path{}, Names: []string{}, Scratch: []Path{}, Hold: []string{}, Unattended: []string{}, Stop: false, Caches: []NamedCache{}, Tmp: option.None}
 }
 
 // ParseConfig is the config text says, with `~/` read as home.
 func ParseConfig(text string, home Path) Config fails BadConfig {
 	let mut c = EmptyConfig()
 	for i, raw in strings.Split(text, "\n") {
-		let line = strings.TrimSpace(strings.Split(raw, "#")[0])
+		let line = strings.TrimSpace(uncommented(raw))
 		if line == "" {
 			continue
 		}
 		let f = strings.Fields(line)
-		if f.Len() == 3 && f[0] == "cache" {
+		if f.Len() >= 3 && f[0] == "cache" {
 			match NamedRule(f[1]) {
 			case option.Some[Rule]:
 			case option.None:
-				return BadConfig{Line: i + 1, Text: raw, Reason: "cache names a rule whose cache the tool can recognize (go-build, npm), not \(f[1])"}
+				return BadConfig{File: "", Line: i + 1, Text: raw, Reason: "cache names a rule whose cache the tool can recognize (go-build, npm), not \(f[1])"}
 			}
-			c.Caches = c.Caches.Append(NamedCache{Rule: f[1], Path: try configPath(f[2], home, i+1), Line: i + 1})
+			c.Caches = c.Caches.Append(NamedCache{Rule: f[1], Path: try configPath(after(after(line)), home, i+1), Line: i + 1})
 			continue
 		}
-		if f.Len() != 2 {
-			return BadConfig{Line: i + 1, Text: raw, Reason: "an entry is a keyword and one value (cache takes a rule and a path)"}
+		// A path may hold spaces, as a Mac's own folders do; a word may not.
+		if f.Len() < 2 || (f.Len() > 2 && !slices.Contains([]string{"never", "scratch", "tmp"}, f[0])) {
+			return BadConfig{File: "", Line: i + 1, Text: raw, Reason: "an entry is a keyword and one value (cache takes a rule and a path)"}
 		}
-		let v = f[1]
+		let v = after(line)
 		match f[0] {
 		case "never":
 			c.Never = c.Never.Append(try configPath(v, home, i+1))
@@ -74,17 +169,19 @@ func ParseConfig(text string, home Path) Config fails BadConfig {
 			c.Scratch = c.Scratch.Append(try configPath(v, home, i+1))
 		case "name":
 			c.Names = c.Names.Append(v)
+		case "tmp":
+			c.Tmp = option.Some[Path]{Value: try configPath(v, home, i+1)}
 		case "hold":
 			c.Hold = c.Hold.Append(v)
 		case "unattended":
 			c.Unattended = c.Unattended.Append(v)
 		case "processes":
 			if v != "stop" {
-				return BadConfig{Line: i + 1, Text: raw, Reason: "processes takes stop"}
+				return BadConfig{File: "", Line: i + 1, Text: raw, Reason: "processes takes stop"}
 			}
 			c.Stop = true
 		case _:
-			return BadConfig{Line: i + 1, Text: raw, Reason: "unknown keyword \(f[0])"}
+			return BadConfig{File: "", Line: i + 1, Text: raw, Reason: "unknown keyword \(f[0])"}
 		}
 	}
 	for k in c.Caches {
@@ -99,14 +196,30 @@ func ParseConfig(text string, home Path) Config fails BadConfig {
 func openable(c Config, k NamedCache) fails BadConfig {
 	for n in c.Never {
 		if Within(n.text, k.Path.text) {
-			return BadConfig{Line: k.Line, Text: k.Path.text, Reason: "a cache line may not be a never line or above one (\(n.text))"}
+			return BadConfig{File: "", Line: k.Line, Text: k.Path.text, Reason: "a cache line may not be a never line or above one (\(n.text))"}
 		}
 	}
 	for seg in strings.Split(k.Path.text, "/") {
 		if slices.Contains(protectedNames, seg) || slices.Contains(c.Names, seg) || strings.HasPrefix(seg, ".env.") {
-			return BadConfig{Line: k.Line, Text: k.Path.text, Reason: "a cache line may not hold the protected name \(seg)"}
+			return BadConfig{File: "", Line: k.Line, Text: k.Path.text, Reason: "a cache line may not hold the protected name \(seg)"}
 		}
 	}
+}
+
+// uncommented is line without its comment: a # that begins it or follows a
+// blank, so a name may hold one.
+func uncommented(line string) string {
+	let mut out = line
+	for mark in []string{" #", "\t#"} {
+		out = strings.Split(out, mark)[0]
+	}
+	if strings.HasPrefix(out, "#") { "" } else { out }
+}
+
+// after is line without its first word.
+func after(line string) string {
+	let word = strings.Fields(line)[0]
+	strings.TrimSpace(strings.Slice(line, word.Len(), line.Len()))
 }
 
 func configPath(v string, home Path, line int) Path fails BadConfig {
@@ -115,12 +228,12 @@ func configPath(v string, home Path, line int) Path fails BadConfig {
 	} else if strings.HasPrefix(v, "~/") {
 		Join(home, strings.Slice(v, 2, v.Len())) catch {
 		case BadPath as b:
-			return BadConfig{Line: line, Text: v, Reason: b.Reason}
+			return BadConfig{File: "", Line: line, Text: v, Reason: b.Reason}
 		}
 	} else {
 		NewPath(v) catch {
 		case BadPath as b:
-			return BadConfig{Line: line, Text: v, Reason: b.Reason}
+			return BadConfig{File: "", Line: line, Text: v, Reason: b.Reason}
 		}
 	}
 	p
@@ -164,7 +277,7 @@ law CacheLineOpensOnlyItsFolder(name string) {
 				onlyIt = onlyIt && t.Path.text == "/work/gocache"
 				listed = listed || x.ID == "go-build:/work/gocache"
 			}
-		case Proc:
+		case Trees, Proc:
 		}
 	}
 	let notGo = s.NotCaches.Len() == 1 && s.NotCaches[0].Path == "/work/notgo"
@@ -180,6 +293,93 @@ law CacheLineOpensOnlyItsFolder(name string) {
 		configFails("cache bun /x\n") && configFails("cache go-build\n")
 	listed && onlyIt && notGo && forced && stillNever && refused
 }
+
+// NeverLineAnywhereGuards: on a Mac a never line guards its tree from
+// either config folder, with a file in the other or not, and with
+// $XDG_CONFIG_HOME set or not; a cache line in the other file that would
+// open that tree is refused, never obeyed; and a config that is there and
+// cannot be read is a failure, not an empty config. The path may hold blanks
+// and a #, and a comment may follow it.
+law NeverLineAnywhereGuards(which int, name string, xdg bool) {
+	let home = Path{text: "/Users/u"}
+	let dirs = ConfigDirs(true, "/Users/u", if xdg { "/Users/u/xdg" } else { "" }, "/Users/u/Library/Application Support")
+	let n = if which < 0 { -(which % dirs.Len()) } else { which % dirs.Len() }
+	let m = fstest.NewMemory()
+	for i, d in dirs {
+		memory.Write(m, d+"/config", if i == n { "never ~/.cache/mi ne#1 # why\n" } else { "hold vim\n" }) catch {
+		case memory.Broken:
+			return false
+		}
+	}
+	let files = with context { fs.Files: m } {
+		ReadConfigs(dirs) catch {
+		case UnreadConfig:
+			return false
+		}
+	}
+	let c = MergeConfigs(files, home) catch {
+	case BadConfig:
+		return false
+	}
+	let g = MacGuard(home, c, []Path{})
+	let below = Join(Path{text: "/Users/u/.cache/mi ne#1"}, name) catch {
+	case BadPath:
+		Path{text: "/Users/u/.cache/mi ne#1/x"}
+	}
+	let opened = files.Append(ConfigFile{Path: "/other", Text: "cache go-build ~/.cache/mi ne#1/go\n"})
+	let mut named = false
+	let _ = MergeConfigs(opened, home) catch {
+	case BadConfig as b:
+		named = b.File == "/other" && strings.Contains(b.Reason, dirs[n])
+		EmptyConfig()
+	}
+	let unread = with context { fs.Files: sealed } {
+		ReadConfigs(dirs) catch {
+		case UnreadConfig as u:
+			[]ConfigFile{ConfigFile{Path: "unread", Text: u.Path}}
+		}
+	}
+	files.Len() == dirs.Len() && dirs.Len() == (if xdg { 3 } else { 2 }) && slices.Contains(c.Hold, "vim") && Forbids(g, Path{text: "/Users/u/.cache/mi ne#1"}) && Forbids(g, below) && named && unread.Len() == 1 && unread[0].Path == "unread"
+}
+
+// NeverLineFollowsLinks: a never line and a kept path that go through a link
+// guard the folder they lead to, though that folder is not there yet.
+law NeverLineFollowsLinks(name string, there bool, text string) {
+	let h = memory.NewHome(1, text) catch {
+	case memory.Broken:
+		return false
+	}
+	for f in []string{"/private/tmp/a", if there { "/private/tmp/held/b" } else { "/private/tmp/c" }} {
+		memory.Write(h.Disk, f, text) catch {
+		case memory.Broken:
+			return false
+		}
+	}
+	let l = LinksOf(memory.WithLink(h, "/tmp", "/private/tmp"))
+	let below = Join(Path{text: "/private/tmp/held"}, name) catch {
+	case BadPath:
+		Path{text: "/private/tmp/held/x"}
+	}
+	let home = Path{text: "/home/u"}
+	let guards = func(configs []ConfigFile, kept []Path) bool {
+		let plain = NewSetup(true, home, home, configs, kept, 1) catch {
+		case BadConfig:
+			return false
+		}
+		let s = with context { Links: l } { WithRealPaths(plain) }
+		let g = MacGuard(home, s.Config, s.Kept)
+		Forbids(g, below) && Forbids(g, Path{text: "/private/tmp/held"}) && !Forbids(g, Path{text: "/private/tmp/other"})
+	}
+	guards([]ConfigFile{ConfigFile{Path: "c", Text: "never /tmp/held\n"}}, []Path{}) && guards([]ConfigFile{}, []Path{Path{text: "/tmp/held"}})
+}
+
+// sealed is a file system that lets nothing be read, for the law.
+type sealed {} implements fs.Files
+
+func ReadFile(_ sealed, path string) string fails fs.NotFound | fs.Denied | fs.Failed  { fs.Denied{Path: path} }
+func ReadDir(_ sealed, path string) []string fails fs.NotFound | fs.Denied | fs.Failed { fs.Denied{Path: path} }
+func Stat(_ sealed, path string) fs.Info fails fs.NotFound | fs.Denied | fs.Failed     { fs.Denied{Path: path} }
+func Lstat(_ sealed, path string) fs.Info fails fs.NotFound | fs.Denied | fs.Failed    { fs.Denied{Path: path} }
 
 // configFails reports whether text is a BadConfig.
 func configFails(text string) bool {

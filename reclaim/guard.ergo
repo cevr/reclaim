@@ -12,6 +12,10 @@ import strings
 // The config's never trees are kept apart from the built-in ones: a
 // config cache line opens its own folder and what is inside it, in a
 // config never tree only, and nothing else.
+//
+// A Mac's guard (MacGuard) also names the owner's home, and the home
+// folders that hold source (code), where only what a tool makes again
+// (Regrows) may be removed.
 type Guard {
 	exact  []string,
 	trees  []string,
@@ -19,6 +23,8 @@ type Guard {
 	caches []string,
 	names  []string,
 	kept   []string,
+	code   []string,
+	mac    string,
 }
 
 // Refusal says why Guard refuses a path: the protected entry it hits.
@@ -50,7 +56,7 @@ let protectedNames = []string{".git", ".env", ".envrc", ".lock", "credentials", 
 // folder of that name is a package's code (aws-sdk's lib/credentials),
 // not a secret, so there they protect a tree only as a file; everywhere
 // else, and always for .git and .lock, a name protects as any kind.
-let secretNames = []string{".env", ".envrc", "credentials", "id_rsa", "id_ed25519"}
+let secretNames = []string{".env", ".envrc", "credentials", "id_rsa", "id_ed25519", ".credentials.json", "id_ecdsa", ".netrc", ".pgpass"}
 
 // NewGuard is the never-touch list of a host whose home is home, with the
 // config's never trees and names, and kept (the paths sessions listed in
@@ -73,7 +79,105 @@ func NewGuard(home Path, c Config, kept []Path) Guard {
 	for k in kept {
 		keptText = keptText.Append(k.text)
 	}
-	Guard{exact: exact, trees: trees, nevers: nevers, caches: caches, names: protectedNames.Concat(c.Names), kept: keptText}
+	Guard{exact: exact, trees: trees, nevers: nevers, caches: caches, names: protectedNames.Concat(c.Names), kept: keptText, code: []string{}, mac: ""}
+}
+
+// macHomeTrees are the folders of a Mac's home, beside homeTrees, that
+// macOS and its apps keep the owner's data in.
+let macHomeTrees = []string{
+	"Library/Photos", "Library/Containers", "Library/Group Containers", "Library/Mobile Documents", "Library/CloudStorage",
+	"Library/Accounts", "Library/Calendars", "Library/Safari", "Library/Cookies", "Library/IdentityServices", "Pictures",
+}
+
+// macNames are the names that protect a path on a Mac beside protectedNames.
+let macNames = []string{".credentials.json", "id_ecdsa", ".netrc", ".pgpass"}
+
+// codeTrees are the folders of a Mac's home that hold source.
+let codeTrees = []string{"Developer", "Documents"}
+
+// MacGuard is NewGuard for a Mac. The parts of /private and /var where a
+// user's own folders live (UserPlace) are open, and everything else of
+// them stays refused, as is every home in /Users but this one. In the
+// folders that hold source, build output and node_modules are open.
+func MacGuard(home Path, c Config, kept []Path) Guard {
+	let g = NewGuard(home, c, kept)
+	let mut trees = []string{}
+	for t in g.trees {
+		if t != "/private" && t != "/var" {
+			trees = trees.Append(t)
+		}
+	}
+	for t in macHomeTrees {
+		trees = trees.Append(filepath.Join([]string{home.text, t}))
+	}
+	let mut code = []string{}
+	for t in codeTrees {
+		code = code.Append(filepath.Join([]string{home.text, t}))
+	}
+	Guard{..g, trees: trees, names: g.names.Concat(macNames), code: code, mac: home.text}
+}
+
+// UserPlace reports whether q lies strictly inside a folder of /private or
+// /var a Mac user's programs write to: /private/tmp, and the user's
+// temporary (T), cache (C) and code-signing (X) folders below
+// /private/var/folders.
+func UserPlace(q string) bool {
+	let p = strings.Split(strings.TrimPrefix(q, "/private"), "/")
+	if p.Len() > 2 && p[1] == "tmp" && strings.HasPrefix(q, "/private/") {
+		return true
+	}
+	p.Len() > 6 && p[1] == "var" && p[2] == "folders" && slices.Contains([]string{"T", "C", "X"}, p[5])
+}
+
+// buildNames are the folders build tools make again.
+let buildNames = []string{".next", "dist", "build", ".turbo", ".parcel-cache", "target", ".gradle", "DerivedData"}
+
+// Regrows reports whether the folder named name is one a tool makes
+// again: build output, or node_modules.
+func Regrows(name string) bool { name == "node_modules" || slices.Contains(buildNames, name) }
+
+// madeAgain reports whether q is a folder a tool makes again, below the
+// source tree e of g.
+func madeAgain(g Guard, q string, e string) bool {
+	slices.Contains(g.code, e) && q != e && Regrows(filepath.Base(q))
+}
+
+// macRefusal is why a Mac's guard refuses q for where it lies, if it does.
+func macRefusal(g Guard, q string) string {
+	if g.mac == "" {
+		return ""
+	}
+	for e in []string{"/private", "/var"} {
+		if Within(q, e) && !UserPlace(q) {
+			return e
+		}
+	}
+	if Within(q, "/Users") && !Within(q, g.mac) {
+		return "/Users"
+	}
+	if strings.Contains(q+"/", ".photoslibrary/") {
+		return "a Photos library"
+	}
+	""
+}
+
+// Reserved is why the owner keeps q for themselves: a never line of the
+// config, or a path a session keeps, at it, above it or below it. An item
+// the tool only names (its removal is another tool's, or the owner's) may
+// lie in a source tree, and never in these.
+func Reserved(g Guard, p Path) option.Option[Refusal] {
+	let q = p.text
+	for e in g.nevers {
+		if Within(e, q) || Within(q, e) {
+			return option.Some[Refusal]{Value: Refusal{Path: q, Entry: e, Why: "never-touch \(e)"}}
+		}
+	}
+	for e in g.kept {
+		if Within(e, q) || Within(q, e) {
+			return option.Some[Refusal]{Value: Refusal{Path: q, Entry: e, Why: "kept by a session (keep.d)"}}
+		}
+	}
+	option.None
 }
 
 // opened reports whether q is a config cache line's folder or inside it.
@@ -99,7 +203,13 @@ func StopNames(g Guard, cache bool) ([]string, []string) {
 			any = any.Append(n)
 		}
 	}
-	(any, secretNames)
+	let mut files = []string{}
+	for n in secretNames {
+		if slices.Contains(g.names, n) {
+			files = files.Append(n)
+		}
+	}
+	(any, files)
 }
 
 // Protects is the reason g refuses p, if it does: p is an exact entry or
@@ -112,8 +222,12 @@ func Protects(g Guard, p Path) option.Option[Refusal] {
 			return option.Some[Refusal]{Value: Refusal{Path: q, Entry: e, Why: if e == q { "a root the tool never removes" } else { "above \(e)" }}}
 		}
 	}
+	let place = macRefusal(g, q)
+	if place != "" {
+		return option.Some[Refusal]{Value: Refusal{Path: q, Entry: place, Why: "never-touch \(place)"}}
+	}
 	for e in g.trees {
-		if Within(e, q) || Within(q, e) {
+		if Within(e, q) || (Within(q, e) && !madeAgain(g, q, e)) {
 			return option.Some[Refusal]{Value: Refusal{Path: q, Entry: e, Why: "never-touch \(e)"}}
 		}
 	}

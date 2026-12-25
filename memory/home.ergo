@@ -5,17 +5,22 @@
 
 import fs
 import fstest
+import github.com/cevr/reclaim/holds
+import github.com/cevr/reclaim/tools
 import option
 import os/host
 import strings
 
 // Home is a sample host: its disk, its static process table and mount
-// table, both of a home at /home/u, and its symbolic links (a link's
-// path to its target; the disk itself holds none).
+// table, both of a home at /home/u, its symbolic links (a link's path to
+// its target; the disk itself holds none), what its processes hold and
+// what its programs answer.
 type Home {
 	Disk  fstest.Memory,
 	Table host.Static,
 	Links Map[string, string],
+	Held  holds.Fixed,
+	Tools tools.Fixed,
 }
 
 // WithLink is h with a link at path to target.
@@ -98,7 +103,36 @@ func NewHome(n int, text string) Home fails Broken {
 		Disk:  m,
 		Table: table,
 		Links: Map[string, string]{},
+		Held:  holds.Fixed{All: []holds.Hold{}, Unread: false},
+		Tools: tools.None(),
 	}
+}
+
+// NewMacHome is a Mac home at home, with tmp as the shared temp folder:
+// one item of most of a Mac's rules, a checkout whose dist and node_modules
+// git ignores, a dist folder it does not, and what is never touched. Each
+// file holds body.
+func NewMacHome(home string, tmp string, text string) Home fails Broken {
+	let base = try NewHome(0, text)
+	let m = fstest.NewMemory()
+	let body = if text == "" { "x" } else { text }
+	let app = home + "/Developer/app"
+	for f in []string{
+		home + "/.npm/_cacache/a", home + "/.cache/puppeteer/b", home + "/.gradle/caches/c", home + "/.Trash/d", home + "/.ollama/models/e",
+		home + "/Library/Caches/x.ShipIt/f", home + "/.ssh/id_ed25519", home + "/Pictures/p.photoslibrary/o",
+		app + "/.git/HEAD", app + "/main.ts", app + "/dist/out.js", app + "/node_modules/x/index.js",
+		home + "/Developer/kept/.git/HEAD", home + "/Developer/kept/dist/source.js",
+		home + "/Developer/.work/app/w/.git/HEAD", home + "/Developer/.work/app/w/main.ts", home + "/Developer/.work/app/.registry",
+		home + "/.claude/projects/p/s/subagents/a.jsonl", tmp + "/jiti/g", tmp + "/left/h", tmp + "/claude-501/p/s/i",
+		home + "/.local/share/claude/versions/2.1.9", home + "/.local/share/claude/versions/2.1.10", home + "/.local/share/claude/versions/2.1.11", home + "/.local/share/claude/versions/latest",
+	} {
+		try write(m, f, body)
+	}
+	let mut answers = Map[string, tools.Answer]{}
+	answers["git -C \(app) check-ignore -z --stdin"] = tools.Answer{Out: app + "/dist\x00", Status: 0}
+	answers["docker system df"] = tools.Answer{Out: "TYPE RECLAIMABLE\nImages 1 1 2GB 1.5GB (70%)\nLocal Volumes 1 1 9MB 9MB (100%)\n", Status: 0}
+	let links = Map[string, string]{}
+	Home{..base, Disk: m, Links: links, Tools: tools.Fixed{Answers: answers}}.WithLink(home+"/.local/bin/claude", home+"/.local/share/claude/versions/2.1.11").WithLink(home+"/.cache/turbo", home+"/.cache/puppeteer")
 }
 
 // MakeGoCache makes root look as Go makes its build cache: its README

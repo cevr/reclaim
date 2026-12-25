@@ -1,12 +1,26 @@
 import fs
+import github.com/cevr/reclaim/clones
+import github.com/cevr/reclaim/holds
+import github.com/cevr/reclaim/tools
 import option
 import os/host
+import filepath
 import slices
 import strings
 
 // SurveyAsk is what a survey is asked: how many processes to list (0 for
-// the default, 15).
-type SurveyAsk { Processes int }
+// the default, 15), and on a Mac the code folders to scan (none for
+// ~/Developer), the days without a change after which a project's
+// node_modules (0 for 30), a build output (0 for 2) and an agent's files
+// (0 for 7) are listed, the Unix time from which agent files are kept
+// whatever their age (0 for none), and how many trees are sized at once (0
+// for 4). Elsewhere those change nothing.
+type SurveyAsk { Processes int, Roots []string, IdleDays int, BuildDays int, TranscriptDays int, KeepSince int, Jobs int }
+
+// Usual is the ask that takes every default.
+func Usual() SurveyAsk {
+	SurveyAsk{Processes: 0, Roots: []string{}, IdleDays: 0, BuildDays: 0, TranscriptDays: 0, KeepSince: 0, Jobs: 0}
+}
 
 // ApplyAsk is what an apply is asked. Plan is the id a survey gave. Yes
 // removes the plan's items of the rules the config approves unattended;
@@ -39,7 +53,8 @@ type Applied { Plan string, DryRun bool, Results []Done, ByRule []RuleShare, Exp
 // saved.
 type NoPlan { Plan string }
 
-// PlanFailed is the failure of a survey whose plan could not be saved.
+// PlanFailed is the failure of a survey asked for a folder that is no
+// path, or whose plan could not be saved.
 type PlanFailed { Why string }
 
 // NeedsConsent is the failure of an apply that removes without saying so:
@@ -69,30 +84,118 @@ type Plans {
 	Load(plan string) Saved fails NoPlan,
 }
 
-// Setup is one host as the tool sees it: its home, temp folder, config
+// Setup is one host as the tool sees it: whether it is a Mac (its rules
+// and guard are then MacCatalog's and MacGuard), its home, temp folder, config
 // (and the config's digest, which a plan records), the paths sessions
 // keep, and the tool's own pid.
-type Setup { Home Path, Tmp Path, Config Config, ConfigDigest string, Kept []Path, SelfPid int }
+type Setup { Home Path, Tmp Path, Config Config, ConfigDigest string, Kept []Path, SelfPid int, Mac bool }
 
-// NewSetup is the setup of a host whose config file holds configText.
-func NewSetup(home Path, tmp Path, configText string, kept []Path, selfPid int) Setup fails BadConfig {
-	let c = try ParseConfig(configText, home)
-	let mut parts = []string{configText}
+// WithRealPaths is s with every never line and kept path also as its file
+// system has it: a line may name a folder through a link (/tmp), or in
+// another case, and guards it all the same. The end of a path that is not
+// there yet stays as written, below the folder that is.
+func WithRealPaths(s Setup) Setup needs Links {
+	let never = s.Config.Never.Concat(realPaths(s.Config.Never))
+	let tmp = match s.Config.Tmp {
+	case option.Some[Path] as t:
+		option.Some[Path]{Value: realPath(t.Value)}
+	case option.None:
+		option.None
+	}
+	Setup{..s, Config: Config{..s.Config, Never: never, Tmp: tmp}, Kept: s.Kept.Concat(realPaths(s.Kept))}
+}
+
+func realPaths(paths []Path) []Path needs Links {
+	let mut out = []Path{}
+	for p in paths {
+		let at = realPath(p)
+		if at != p {
+			out = out.Append(at)
+		}
+	}
+	out
+}
+
+func realPath(p Path) Path needs Links {
+	let mut above = p.text
+	let mut rest = ""
+	for above != "/" {
+		let at = Links.Resolve(above) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			rest = "/" + filepath.Base(above) + rest
+			above = filepath.Dir(above)
+			continue
+		}
+		return NewPath((if at == "/" { "" } else { at }) + rest) catch {
+		case BadPath:
+			p
+		}
+	}
+	p
+}
+
+// NewSetup is the setup of a host with the given config files.
+func NewSetup(mac bool, home Path, tmp Path, configs []ConfigFile, kept []Path, selfPid int) Setup fails BadConfig {
+	let c = try MergeConfigs(configs, home)
+	let mut parts = []string{}
+	for f in configs {
+		parts = parts.Append(f.Path).Append(f.Text)
+	}
 	for k in kept {
 		parts = parts.Append(k.text)
 	}
-	Setup{Home: home, Tmp: tmp, Config: c, ConfigDigest: Digest(parts), Kept: kept, SelfPid: selfPid}
+	Setup{Home: home, Tmp: tmp, Config: c, ConfigDigest: Digest(parts), Kept: kept, SelfPid: selfPid, Mac: mac}
 }
 
-// PlanOf is the survey plan of setup listing processes processes, at now.
-func PlanOf(setup Setup, processes int, now int) Plan {
-	NewPlan(setup.Home, setup.Tmp, setup.Config, setup.Kept, setup.SelfPid, if processes > 0 { processes } else { 15 }, now)
+// PlanOf is the plan of setup for ask, at now. A folder of ask that is no
+// absolute path is left out (SurveyPlan refuses such an ask).
+func PlanOf(setup Setup, ask SurveyAsk, now int) Plan {
+	let processes = orElse(ask.Processes, 15)
+	if !setup.Mac {
+		return NewPlan(setup.Home, setup.Tmp, setup.Config, setup.Kept, setup.SelfPid, processes, now)
+	}
+	let mut roots = []Path{}
+	for r in if ask.Roots.Len() == 0 { []string{"~/Developer"} } else { ask.Roots } {
+		let p = rootPath(setup.Home, r) catch {
+		case BadPath:
+			continue
+		}
+		roots = roots.Append(p)
+	}
+	NewMacPlan(setup.Home, setup.Tmp, setup.Config, setup.Kept, setup.SelfPid, processes, now, MacPlan{
+		Roots:          roots,
+		IdleDays:       orElse(ask.IdleDays, 30),
+		BuildDays:      orElse(ask.BuildDays, 2),
+		TranscriptDays: orElse(ask.TranscriptDays, 7),
+		KeepSince:      ask.KeepSince,
+		Shared:         option.GetOr(setup.Config.Tmp, Path{text: "/private/tmp"}),
+		Temp:           setup.Tmp,
+		Jobs:           orElse(ask.Jobs, 4),
+		Least:          Least,
+		LeastLoose:     LeastLoose,
+	})
+}
+
+func orElse(n int, otherwise int) int { if n > 0 { n } else { otherwise } }
+
+// rootPath is a code folder as an ask spells it, `~` being home.
+func rootPath(home Path, text string) Path fails BadPath {
+	if text == "~" {
+		return home
+	}
+	try NewPath(if strings.HasPrefix(text, "~/") { home.text + strings.TrimPrefix(text, "~") } else { text })
 }
 
 // SurveyPlan surveys the host and saves the plan, made at now (Unix
 // seconds).
-func SurveyPlan(setup Setup, ask SurveyAsk, now int) Report fails PlanFailed needs fs.Pages | fs.Owns | host.System | host.Volumes | Links | Plans {
-	let r = ReportOf(Survey(PlanOf(setup, ask.Processes, now)))
+func SurveyPlan(setup Setup, ask SurveyAsk, now int) Report fails PlanFailed needs fs.Pages | clones.Clones | host.System | host.Volumes | Links | holds.Holds | tools.Tools | Plans {
+	for text in ask.Roots {
+		let _ = rootPath(setup.Home, text) catch {
+		case BadPath as b:
+			return PlanFailed{Why: "root \(text): \(b.Reason)"}
+		}
+	}
+	let r = ReportOf(Survey(PlanOf(setup, ask, now)))
 	try Plans.Save(Saved{Report: r, Config: setup.ConfigDigest, MadeUnix: now})
 	r
 }
@@ -110,7 +213,7 @@ func ApplyPlan(setup Setup, ask ApplyAsk, now int) Applied fails NoPlan | StaleP
 	}
 	let saved = try Plans.Load(ask.Plan)
 	let s = try Fresh(saved, ask.Plan, setup.ConfigDigest, now)
-	let plan = PlanOf(setup, 0, now)
+	let plan = PlanOf(setup, Usual(), now)
 	let ids = if ask.Items.Len() > 0 {
 		ask.Items
 	} else if ask.Force {

@@ -1,10 +1,11 @@
-// Package links is the reclaim.Links of the host: a path's symbolic
-// links resolved by the host's file system (Go's filepath.EvalSymlinks).
+// Package links is the reclaim.Links of the host: the real path of a path.
 
 import fs
+import github.com/cevr/reclaim/darwin
 import github.com/cevr/reclaim/reclaim
 
-// Host resolves links through the host's file system.
+// Host resolves links through the host's file system (Go's
+// filepath.EvalSymlinks).
 type Host { files fs.Host } implements reclaim.Links
 
 // NewHost is the host's Links.
@@ -12,3 +13,13 @@ func NewHost(files fs.Host) Host { Host{files: files} }
 
 // Resolve is path with every link in it replaced by its target.
 func Resolve(h Host, path string) string fails fs.NotFound | fs.Denied | fs.Failed { try h.files.Resolve(path) }
+
+// Mac resolves a path as macOS does: its links, and the spelling the volume
+// has for each part.
+type Mac { made bool } implements reclaim.Links
+
+// NewMac is a Mac's Links.
+func NewMac() Mac { Mac{made: true} }
+
+// Resolve is the kernel's own name for what path leads to.
+func Resolve(_ Mac, path string) string fails fs.NotFound | fs.Denied | fs.Failed needs go.Foreign { try darwin.RealName(path) }

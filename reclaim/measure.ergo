@@ -1,5 +1,6 @@
 import filepath
 import fs
+import github.com/cevr/reclaim/clones
 import option
 import strings
 
@@ -11,7 +12,7 @@ type Measured { Size Size, Unreadable int, Refusal option.Option[Refusal] }
 // pageLimit is how many children of one folder a walk holds at once.
 let pageLimit = 1024
 
-// Measure sums the tree at root with std fs.TallyTree: on its own file
+// Measure sums the tree at root with clones.Tally: on its own file
 // system, without following links, allocated bytes (a hard-linked file
 // once), files, and with exclusive the bytes no other file shares (any
 // file it cannot measure makes the figure Blocks). The tally holds a page
@@ -19,16 +20,46 @@ let pageLimit = 1024
 // a folder of millions of files costs one page. It stops at the first
 // name the guard protects; in a Regenerable cache (cache), at a secret
 // name only when it is a file (StopNames).
-func Measure(g Guard, root Path, exclusive bool, cache bool) Measured fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | fs.Owns {
+func Measure(g Guard, root Path, exclusive bool, cache bool) Measured fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | clones.Clones {
+	try MeasureAll(g, []Path{root}, exclusive, cache)
+}
+
+// MeasureAll is Measure of the trees at roots together: a clone family with
+// files in several of them counts once when none lies outside them all.
+func MeasureAll(g Guard, roots []Path, exclusive bool, cache bool) Measured fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | clones.Clones {
 	let (stop, files) = StopNames(g, cache)
-	let t = try fs.TallyTree(root.text, fs.TallyOptions{Exclusive: exclusive, Stop: stop, StopPrefixes: []string{".env."}, StopFiles: files, PageLimit: pageLimit})
-	let size = if t.Measured { Size{Allocated: t.Allocated, Own: t.Exclusive, Method: Exclusive, Files: t.Files} } else { Size{Allocated: t.Allocated, Own: t.Allocated, Method: Blocks, Files: t.Files} }
+	try measured(roots, clones.Options{Exclusive: exclusive, Stop: stop, StopPrefixes: []string{".env."}, StopFiles: files, PageLimit: pageLimit})
+}
+
+// MeasureNamed is MeasureAll of trees the tool only names and never
+// removes: a protected name inside them does not stop it.
+func MeasureNamed(roots []Path, exclusive bool) Measured fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | clones.Clones {
+	try measured(roots, clones.Options{..clones.Everything(), Exclusive: exclusive})
+}
+
+func measured(roots []Path, o clones.Options) Measured fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | clones.Clones {
+	let mut texts = []string{}
+	for r in roots {
+		texts = texts.Append(r.text)
+	}
+	let t = try clones.Tally(texts, o)
+	let size = if t.Measured { Size{Allocated: t.Allocated, Own: t.Own, Method: Exclusive, Files: t.Files} } else { Size{Allocated: t.Allocated, Own: t.Allocated, Method: Blocks, Files: t.Files} }
 	match t.Stopped {
 	case option.Some[string] as at:
 		let name = filepath.Base(at.Value)
 		let n = if strings.HasPrefix(name, ".env.") { ".env" } else { name }
-		Measured{Size: size, Unreadable: t.Unreadable, Refusal: option.Some[Refusal]{Value: Refusal{Path: root.text, Entry: at.Value, Why: "holds \(n) at \(at.Value)"}}}
+		Measured{Size: size, Unreadable: t.Unreadable, Refusal: option.Some[Refusal]{Value: Refusal{Path: holding(texts, at.Value), Entry: at.Value, Why: "holds \(n) at \(at.Value)"}}}
 	case option.None:
 		Measured{Size: size, Unreadable: t.Unreadable, Refusal: option.None}
 	}
+}
+
+// holding is the one of roots that at is in.
+func holding(roots []string, at string) string {
+	for r in roots {
+		if Within(at, r) {
+			return r
+		}
+	}
+	at
 }

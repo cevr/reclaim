@@ -1,5 +1,8 @@
 import fs
+import github.com/cevr/reclaim/clones
+import github.com/cevr/reclaim/holds
 import github.com/cevr/reclaim/memory
+import github.com/cevr/reclaim/tools
 import option
 import os/host
 import slices
@@ -20,6 +23,7 @@ type Plan {
 	SelfPid      int,
 	ProcessLimit int,
 	Now          int,
+	Mac          option.Option[MacPlan],
 }
 
 // NewPlan is the plan of a host whose home is home and temp folder tmp,
@@ -35,7 +39,21 @@ func NewPlan(home Path, tmp Path, c Config, kept []Path, selfPid int, processLim
 		SelfPid:      selfPid,
 		ProcessLimit: processLimit,
 		Now:          now,
+		Mac:          option.None,
 	}
+}
+
+// NewMacPlan is NewPlan of a Mac: its guard and its own rules (m), with the
+// config's scratch and cache lines beside them.
+func NewMacPlan(home Path, tmp Path, c Config, kept []Path, selfPid int, processLimit int, now int, m MacPlan) Plan {
+	let p = NewPlan(home, tmp, c, kept, selfPid, processLimit, now)
+	let mut rules = []Rule{}
+	for r in p.Rules {
+		if r.Name == "scratch" {
+			rules = rules.Append(r)
+		}
+	}
+	Plan{..p, Rules: rules, Guard: MacGuard(home, c, kept), Mac: option.Some[MacPlan]{Value: m}}
 }
 
 // Links resolves the symbolic links of a path. A rule's root may be a
@@ -63,6 +81,13 @@ type Surveyed {
 	Refused    []Refusal,
 	NotCaches  []NotACache,
 	Problems   []string,
+	FreeBytes  int,
+	TotalBytes int,
+}
+
+// EmptySurvey is a survey that found nothing yet.
+func EmptySurvey() Surveyed {
+	Surveyed{made: true, Candidates: []Candidate{}, Refused: []Refusal{}, NotCaches: []NotACache{}, Problems: []string{}, FreeBytes: 0, TotalBytes: 0}
 }
 
 // rooted is a rule with its root: the folder At it surveys, and the path
@@ -72,7 +97,7 @@ type rooted { rule Rule, at Path, via option.Option[Path] }
 // sharingFileSystems are the file system types whose files can share
 // extents (reflinks, snapshots), where the bytes a removal frees are read
 // from each file's extent map.
-let sharingFileSystems = []string{"btrfs", "xfs", "bcachefs", "ocfs2"}
+let sharingFileSystems = []string{"btrfs", "xfs", "bcachefs", "ocfs2", "apfs"}
 
 // protectedProcesses are processes the tool never offers to stop: the
 // init system, remote access, terminal multiplexers and container
@@ -91,8 +116,8 @@ let protectedProcesses = []string{"systemd", "init", "sshd", "tailscaled", "tmux
 // answer the same folder gets reached directly (LinkedRootIsDirect). A
 // cache line's folder is surveyed as its rule's root when it looks like
 // that rule's cache, and is a NotACache otherwise.
-func Survey(plan Plan) Surveyed needs fs.Pages | fs.Owns | host.System | host.Volumes | Links {
-	let mut out = Surveyed{made: true, Candidates: []Candidate{}, Refused: []Refusal{}, NotCaches: []NotACache{}, Problems: []string{}}
+func Survey(plan Plan) Surveyed needs fs.Pages | clones.Clones | host.System | host.Volumes | Links | holds.Holds | tools.Tools {
+	let mut out = EmptySurvey()
 	let mut roots = []rooted{}
 	for r in plan.Rules {
 		let written = RootOf(r, plan.Home) catch {
@@ -176,6 +201,11 @@ func Survey(plan Plan) Surveyed needs fs.Pages | fs.Owns | host.System | host.Vo
 			}
 		}
 	}
+	match plan.Mac {
+	case option.Some[MacPlan] as m:
+		surveyMac(plan, m.Value, &out)
+	case option.None:
+	}
 	let procs = surveyProcesses(plan) catch {
 	case host.Unavailable, host.Malformed:
 		out.Problems = out.Problems.Append("cannot read the process table")
@@ -201,7 +231,7 @@ func PlanID(s Surveyed) string {
 // stateOf is every field of an item: what PlanID digests, so a plan file
 // whose item was edited is not its plan.
 func stateOf(it Item) string {
-	"\(it.ID)|\(it.Rule)|\(it.Kind)|\(it.Path)|\(it.Tier)|\(it.How)|\(strings.Join(it.Argv, " "))|\(it.Action)|\(it.Why)|\(it.Allocated)|\(it.Own)|\(it.Method)|\(it.Files)|\(it.Dev)|\(it.Ino)|\(it.ModUnix)|\(it.Pid)|\(it.StartTicks)|\(it.Comm)|\(it.RSS)|\(it.CPUTicks)|\(it.Cutoff)"
+	"\(it.ID)|\(it.Rule)|\(it.Kind)|\(it.Path)|\(it.Tier)|\(it.How)|\(strings.Join(it.Argv, " "))|\(it.Action)|\(it.Why)|\(it.Allocated)|\(it.Own)|\(it.Method)|\(it.Files)|\(it.Dev)|\(it.Ino)|\(it.ModUnix)|\(it.Pid)|\(it.StartTicks)|\(it.Comm)|\(it.RSS)|\(it.CPUTicks)|\(it.Cutoff)|\(strings.Join(it.Paths, "\x00"))|\(it.Stamp)|\(it.Category)|\(it.What)|\(it.Busy)|\(it.IdleDays)|\(it.Comes)"
 }
 
 func fnv(h uint64, s string) uint64 {
@@ -313,7 +343,7 @@ let daySeconds = 86400
 // which Go moves forward on use) more than that many days before the
 // survey, their bytes and count. Its id names the age as a word
 // (go-build:<root>:trim-5d), so an agent picks a trim by id, no flag.
-func goTrims(plan Plan, r Rule, p Path, root fs.Entry, out mut Surveyed) needs fs.Pages | fs.Owns | host.Volumes {
+func goTrims(plan Plan, r Rule, p Path, root fs.Entry, out mut Surveyed) needs fs.Pages | clones.Clones | host.Volumes {
 	let exclusive = sharesExtents(p.text)
 	let mut measured = exclusive
 	let mut alloc = []int{0, 0, 0, 0}
@@ -383,20 +413,21 @@ func goTrimsOf(plan Plan, r Rule, p Path, root fs.Entry, alloc []int, own []int,
 			Tier:   r.Tier,
 			How:    Trim{Cutoff: plan.Now - d*daySeconds},
 			Why:    "the Go cache entries unused for \(d) days or more (Go's own trim removes them past 5); \(trimmed)",
+			Note:   NoNote(),
 		})
 	}
 }
 
 // exclusiveOf is the bytes of the file at path no other file shares, or
 // None when its extent map cannot be read.
-func exclusiveOf(path string) option.Option[int] needs fs.Owns {
-	let o = fs.Owns.ReadOwnership(path) catch {
+func exclusiveOf(path string) option.Option[int] needs clones.Clones {
+	let o = clones.Clones.ReadOwned(path) catch {
 	case fs.NotFound, fs.Denied, fs.Failed:
 		return option.None
 	}
 	match o.Method {
 	case fs.Extents:
-		option.Some[int]{Value: fs.Exclusive(o)}
+		option.Some[int]{Value: o.Allocated - o.Shared}
 	case fs.Unmeasured:
 		option.None
 	}
@@ -415,7 +446,7 @@ func claimedElsewhere(roots []string, self int, p string) bool {
 
 // surveyTree sizes the tree at p and lists it, or records why it is not
 // listed. A protected path is never sized.
-func surveyTree(plan Plan, r Rule, p Path, out mut Surveyed) needs fs.Pages | fs.Owns | host.Volumes {
+func surveyTree(plan Plan, r Rule, p Path, out mut Surveyed) needs fs.Pages | clones.Clones | host.Volumes {
 	match Protects(plan.Guard, p) {
 	case option.Some[Refusal] as hit:
 		out.Refused = out.Refused.Append(hit.Value)
@@ -461,6 +492,7 @@ func surveyTree(plan Plan, r Rule, p Path, out mut Surveyed) needs fs.Pages | fs
 		Tier:   r.Tier,
 		How:    r.How,
 		Why:    why,
+		Note:   NoNote(),
 	})
 	match r.Shape {
 	case GoCacheShape:
@@ -517,6 +549,7 @@ func surveyProcesses(plan Plan) []Candidate fails host.Unavailable | host.Malfor
 			Tier:   Costly,
 			How:    processHow(plan, p),
 			Why:    "\(p.Threads) threads, \(p.RSSBytes / int64(1048576)) MiB resident",
+			Note:   NoNote(),
 		})
 	}
 	out
@@ -538,6 +571,8 @@ func processHow(plan Plan, p host.Process) How {
 func ownOf(c Candidate) int {
 	match c.Target {
 	case Tree as t:
+		t.Size.Own
+	case Trees as t:
 		t.Size.Own
 	case Proc:
 		0
@@ -587,7 +622,7 @@ law SurveyListsOnlyAllowed(n int, text string) {
 			if c.Rule == "go-build" {
 				goCache = t.Size.Method == Exclusive && t.Size.Own < t.Size.Allocated
 			}
-		case Proc:
+		case Trees, Proc:
 			ok = ok && !Removable(c)
 		}
 	}
@@ -695,7 +730,7 @@ func Resolve(l HomeLinks, path string) string fails fs.NotFound | fs.Denied | fs
 
 // SurveyHome is the survey of plan on the sample home h.
 func SurveyHome(h memory.Home, plan Plan) Surveyed {
-	with context { fs.Pages: h.Disk, fs.Owns: h.Disk, host.System: h.Table, host.Volumes: h.Table, Links: LinksOf(h) } {
+	with context { fs.Pages: h.Disk, clones.Clones: clones.NewExtents(h.Disk), holds.Holds: h.Held, tools.Tools: h.Tools, host.System: h.Table, host.Volumes: h.Table, Links: LinksOf(h) } {
 		Survey(plan)
 	}
 }
@@ -709,7 +744,7 @@ func SampleSetup(extra string) Setup {
 	case BadConfig:
 		SampleConfig()
 	}
-	Setup{Home: home, Tmp: Path{text: "/tmp"}, Config: c, ConfigDigest: Digest([]string{text}), Kept: []Path{}, SelfPid: 40}
+	Setup{Home: home, Tmp: Path{text: "/tmp"}, Config: c, ConfigDigest: Digest([]string{text}), Kept: []Path{}, SelfPid: 40, Mac: false}
 }
 
 // samplePlan is SamplePlan of SampleConfig.

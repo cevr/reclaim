@@ -4,7 +4,9 @@
 // prints its id; apply takes that id and a consent flag, and a call that
 // would remove without one fails at once naming the flag.
 //
-//	reclaim survey [--json] [--processes N]
+//	reclaim survey [--json] [--processes N] [--roots DIR,DIR...]
+//	    [--idle-days N] [--build-days N] [--transcript-days N]
+//	    [--keep-since YYYY-MM-DD] [--jobs N]
 //	reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json]
 //	reclaim mcp
 //	    serve survey and apply as MCP tools on standard input and output
@@ -12,11 +14,14 @@
 // This binary is the only place that picks providers: the host's file
 // system, process table, kill and sync commands and clock, and the plans
 // folder `$XDG_STATE_HOME/reclaim/plans`. The host's own additions come
-// from `$XDG_CONFIG_HOME/reclaim/config` (see README).
+// from the config files of reclaim.ConfigDirs (see README).
 
 import exec
 import fs
+import github.com/cevr/reclaim/clones
+import github.com/cevr/reclaim/darwin
 import github.com/cevr/reclaim/disk
+import github.com/cevr/reclaim/holds
 import github.com/cevr/reclaim/links
 import github.com/cevr/reclaim/planfile
 import github.com/cevr/reclaim/reclaim
@@ -24,6 +29,7 @@ import github.com/cevr/reclaim/reclaim/reclaimmcp
 import github.com/cevr/reclaim/service
 import github.com/cevr/reclaim/statfs
 import github.com/cevr/reclaim/stop
+import github.com/cevr/reclaim/tools
 import io
 import json
 import mcp
@@ -31,12 +37,14 @@ import mcp/stdio
 import option
 import os
 import os/host
+import filepath
+import slices
 import strconv
 import strings
 import time
 
 // Usage is the text of a usage failure.
-let Usage = "usage: reclaim survey [--json] [--processes N] | reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json] | reclaim mcp"
+let Usage = "usage: reclaim survey [--json] [--processes N] [--roots DIR,DIR...] [--idle-days N] [--build-days N] [--transcript-days N] [--keep-since YYYY-MM-DD] [--jobs N] | reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json] | reclaim mcp"
 
 // Command is what the arguments ask for.
 type Command = SurveyCmd{JSON bool, Ask reclaim.SurveyAsk} | ApplyCmd{JSON bool, Ask reclaim.ApplyAsk} | McpCmd{}
@@ -47,7 +55,7 @@ func Parse(args []string) Command fails os.Exit {
 		return os.Exit{Code: 2, Message: Usage}
 	}
 	let mut asJSON = false
-	let mut processes = 15
+	let mut survey = reclaim.Usual()
 	let mut ask = reclaim.ApplyAsk{Plan: "", Yes: false, Force: false, DryRun: false, Items: []string{}}
 	let mut i = 1
 	for i < args.Len() {
@@ -60,18 +68,32 @@ func Parse(args []string) Command fails os.Exit {
 			ask.Yes = true
 		} else if a == "--force" {
 			ask.Force = true
-		} else if (a == "--processes" || a == "--plan" || a == "--items") && i+1 < args.Len() {
+		} else if slices.Contains(valued, a) && i+1 < args.Len() {
 			let v = args[i+1]
 			i = i + 1
-			if a == "--plan" {
+			match a {
+			case "--plan":
 				ask.Plan = v
-			} else if a == "--items" {
+			case "--items":
 				ask.Items = strings.Split(v, ",")
-			} else {
-				processes = strconv.Atoi(v) catch {
-				case strconv.Malformed, strconv.OutOfRange:
-					return os.Exit{Code: 2, Message: "reclaim: --processes takes a count\n\(Usage)"}
+			case "--roots":
+				survey.Roots = strings.Split(v, ",")
+			case "--keep-since":
+				let day = time.Parse(time.DateOnly, v) catch {
+				case _:
+					return os.Exit{Code: 2, Message: "reclaim: --keep-since takes a date, YYYY-MM-DD\n\(Usage)"}
 				}
+				survey.KeepSince = int(day.UnixSeconds())
+			case "--processes":
+				survey.Processes = if v == "0" { 0 } else { try count(a, v) }
+			case "--idle-days":
+				survey.IdleDays = try count(a, v)
+			case "--build-days":
+				survey.BuildDays = try count(a, v)
+			case "--transcript-days":
+				survey.TranscriptDays = try count(a, v)
+			case _:
+				survey.Jobs = try count(a, v)
 			}
 		} else {
 			return os.Exit{Code: 2, Message: "reclaim: unknown argument \(a)\n\(Usage)"}
@@ -80,7 +102,7 @@ func Parse(args []string) Command fails os.Exit {
 	}
 	match args[0] {
 	case "survey":
-		SurveyCmd{JSON: asJSON, Ask: reclaim.SurveyAsk{Processes: processes}}
+		SurveyCmd{JSON: asJSON, Ask: survey}
 	case "apply":
 		if ask.Plan == "" {
 			return os.Exit{Code: 2, Message: "reclaim: apply needs --plan ID (the id a survey printed)\n\(Usage)"}
@@ -91,6 +113,21 @@ func Parse(args []string) Command fails os.Exit {
 	case _:
 		os.Exit{Code: 2, Message: Usage}
 	}
+}
+
+// valued are the flags that take a value.
+let valued = []string{"--processes", "--plan", "--items", "--roots", "--idle-days", "--build-days", "--transcript-days", "--keep-since", "--jobs"}
+
+// count is the value v of flag, one or more.
+func count(flag string, v string) int fails os.Exit {
+	let n = strconv.Atoi(v) catch {
+	case strconv.Malformed, strconv.OutOfRange:
+		0
+	}
+	if n < 1 {
+		return os.Exit{Code: 2, Message: "reclaim: \(flag) takes a count of 1 or more\n\(Usage)"}
+	}
+	n
 }
 
 // human is n bytes in the largest unit that keeps it at least 1.
@@ -113,13 +150,17 @@ func human(n int) string {
 func printReport(r reclaim.Report) needs io.Stdout {
 	let mut total = 0
 	for it in r.Items {
-		if it.Kind == "tree" {
+		if it.Kind != "process" {
 			total = total + it.Own
 		}
 	}
 	io.Stdout.Println("plan \(r.Plan): \(r.Items.Len()) candidates, \(human(total)) of storage")
 	for it in r.Items {
-		if it.Kind == "tree" {
+		if it.Kind == "trees" {
+			let age = if it.IdleDays < 0 { "" } else { ", idle \(it.IdleDays) days" }
+			let busy = if it.Busy == "" { "" } else { "\tin use: \(it.Busy)" }
+			io.Stdout.Println("  \(human(it.Own))\t\(it.Tier)\t\(it.Method)\t\(it.ID)\t\(it.What)\(age)\t\(it.Action)\(busy)")
+		} else if it.Kind == "tree" {
 			io.Stdout.Println("  \(human(it.Own))\t\(it.Tier)\t\(it.Method)\t\(it.ID)\t\(it.Action)")
 		} else {
 			io.Stdout.Println("  \(human(it.RSS)) rss\t\(it.Tier)\tpid \(it.Pid)\t\(it.Path)\t\(it.Action)")
@@ -162,39 +203,44 @@ func printApplied(a reclaim.Applied) needs io.Stdout {
 
 // setupOf is this host's setup: its home, temp folder, config and keep
 // files, and the folder of its plans.
-func setupOf() (reclaim.Setup, string) fails os.Exit needs os.Ambient | fs.Files {
+func setupOf(mac bool) (reclaim.Setup, string) fails os.Exit needs os.Ambient | fs.Files | reclaim.Links {
 	let h = os.NewHost()
 	let homeText = h.HomeDir() catch {
 	case os.NoDir:
 		return os.Exit{Code: 1, Message: "reclaim: no home folder"}
 	}
-	let home = reclaim.NewPath(homeText) catch {
+	let home = reclaim.NewPath(if mac { macPath(homeText) } else { homeText }) catch {
 	case reclaim.BadPath as b:
 		return os.Exit{Code: 1, Message: "reclaim: home \(b.Text): \(b.Reason)"}
 	}
 	let tmpText = strings.TrimSuffix(envOr(h, "TMPDIR", "/tmp"), "/")
-	let tmp = reclaim.NewPath(if tmpText == "" { "/tmp" } else { tmpText }) catch {
+	let tmp = reclaim.NewPath(if tmpText == "" { "/tmp" } else if mac { macPath(tmpText) } else { tmpText }) catch {
 	case reclaim.BadPath as b:
 		return os.Exit{Code: 1, Message: "reclaim: TMPDIR \(b.Text): \(b.Reason)"}
 	}
-	let configDir = h.ConfigDir() catch {
+	let system = h.ConfigDir() catch {
 	case os.NoDir:
 		reclaim.Text(home) + "/.config"
 	}
-	let dir = configDir + "/reclaim"
-	let text = fs.Files.ReadFile(dir + "/config") catch {
-	case fs.NotFound:
-		""
-	case fs.Denied, fs.Failed:
-		return os.Exit{Code: 1, Message: "reclaim: cannot read \(dir)/config"}
+	let dirs = reclaim.ConfigDirs(mac, reclaim.Text(home), envOr(h, "XDG_CONFIG_HOME", ""), system)
+	let configs = reclaim.ReadConfigs(dirs) catch {
+	case reclaim.UnreadConfig as u:
+		return os.Exit{Code: 1, Message: "reclaim: cannot read \(u.Path)"}
 	}
-	let setup = reclaim.NewSetup(home, tmp, text, keptPaths(dir+"/keep.d"), h.Pid()) catch {
+	let mut kept = []reclaim.Path{}
+	for d in dirs {
+		kept = kept.Concat(try keptPaths(d+"/keep.d", reclaim.Text(home)))
+	}
+	let setup = reclaim.NewSetup(mac, home, tmp, configs, kept, h.Pid()) catch {
 	case reclaim.BadConfig as b:
-		return os.Exit{Code: 2, Message: "reclaim: \(dir)/config:\(b.Line): \(b.Reason): \(b.Text)"}
+		return os.Exit{Code: 2, Message: "reclaim: \(b.File):\(b.Line): \(b.Reason): \(b.Text)"}
 	}
 	let state = envOr(h, "XDG_STATE_HOME", reclaim.Text(home)+"/.local/state")
-	(setup, state + "/reclaim/plans")
+	(reclaim.WithRealPaths(setup), state + "/reclaim/plans")
 }
+
+// macPath is path as macOS files it: /tmp and /var are links into /private.
+func macPath(path string) string { if reclaim.Within(path, "/tmp") || reclaim.Within(path, "/var") { "/private" + path } else { path } }
 
 func envOr(h os.Host, key string, otherwise string) string {
 	match h.Getenv(key) {
@@ -205,25 +251,36 @@ func envOr(h os.Host, key string, otherwise string) string {
 	}
 }
 
-// keptPaths is every path the files of the config folder's keep.d list,
-// one per line: sessions name there what they still need.
-func keptPaths(dir string) []reclaim.Path needs fs.Files {
+// keptPaths is every path the files of the config folder's keep.d list, one
+// per line: sessions name there what they still need. A folder, file or line
+// that cannot be read stops the tool, which would else remove what it names.
+func keptPaths(dir string, home string) []reclaim.Path fails os.Exit needs fs.Files {
 	let names = fs.Files.ReadDir(dir) catch {
-	case fs.NotFound, fs.Denied, fs.Failed:
+	case fs.NotFound:
 		return []reclaim.Path{}
+	case fs.Denied, fs.Failed:
+		return os.Exit{Code: 1, Message: "reclaim: cannot read \(dir)"}
 	}
 	let mut out = []reclaim.Path{}
 	for n in names {
-		let text = fs.Files.ReadFile(dir + "/" + n) catch {
-		case fs.NotFound, fs.Denied, fs.Failed:
+		let file = dir + "/" + n
+		let text = fs.Files.ReadFile(file) catch {
+		case fs.NotFound:
 			continue
+		case fs.Denied, fs.Failed:
+			return os.Exit{Code: 1, Message: "reclaim: cannot read \(file)"}
 		}
-		for line in strings.Split(text, "\n") {
-			let p = reclaim.NewPath(strings.TrimSpace(line)) catch {
-			case reclaim.BadPath:
+		for i, raw in strings.Split(text, "\n") {
+			let line = strings.TrimSpace(raw)
+			if line == "" || strings.HasPrefix(line, "#") {
 				continue
 			}
-			out = out.Append(p)
+			let whole = if strings.HasPrefix(line, "~/") { home + strings.Slice(line, 1, line.Len()) } else { line }
+			let clean = if strings.HasPrefix(whole, "/") { filepath.Clean(whole) } else { whole }
+			out = out.Append(reclaim.NewPath(clean) catch {
+			case reclaim.BadPath as b:
+				return os.Exit{Code: 2, Message: "reclaim: \(file):\(i + 1): \(b.Reason): \(line)"}
+			})
 		}
 	}
 	out
@@ -279,25 +336,33 @@ func run(command Command, r reclaim.Reclaimer) fails os.Exit needs io.Stdout | o
 	}
 }
 
-func main() fails os.Exit needs os.Ambient {
+func main() fails os.Exit needs os.Ambient | go.Foreign {
 	let command = try Parse(os.NewHost().Args())
 	let files = fs.NewHost()
-	let table = host.NewHost()
+	let mac = os.Current().OS == "darwin"
+	let linux = host.NewHost()
+	let mine = darwin.NewTable(linux)
+	let table host.System = if mac { mine } else { linux }
+	let owns clones.Clones = if mac { darwin.NewFiles() } else { clones.NewExtents(files) }
+	let held holds.Holds = if mac { mine } else { holds.Fixed{All: []holds.Hold{}, Unread: false} }
 	let runner = exec.NewHost().InheritEnv(exec.PathOf(os.NewHost().Environ()))
-	let (setup, plans) = with context { fs.Files: files } {
-		try setupOf()
+	let real reclaim.Links = if mac { links.NewMac() } else { links.NewHost(files) }
+	let (setup, plans) = with context { fs.Files: files, reclaim.Links: real } {
+		try setupOf(mac)
 	}
-	let guard = reclaim.PlanOf(setup, 0, 0).Guard
+	let guard = reclaim.PlanOf(setup, reclaim.Usual(), 0).Guard
 	let s = service.New(setup, service.Providers{
 		Pages:   files,
-		Owns:    files,
+		Owns:    owns,
+		Held:    held,
+		Tools:   tools.NewHost(runner),
 		System:  table,
-		Volumes: table,
-		Links:   links.NewHost(files),
+		Volumes: linux,
+		Links:   real,
 		Plans:   planfile.NewStore(files, files, plans),
-		Remover: disk.NewRemover(files, files, files, files, guard),
+		Remover: disk.NewRemover(files, files, owns, held, files, guard),
 		Stopper: stop.NewSignal(table, runner),
-		Gauge:   statfs.NewGauge(table, table, runner),
+		Gauge:   statfs.NewGauge(linux, linux, runner),
 		Clock:   time.NewHost(),
 	})
 	with context { io.Stdout: io.NewHost() } {

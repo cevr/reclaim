@@ -22,8 +22,8 @@ type Approved { picks []Candidate }
 func Picks(a Approved) []Candidate { a.picks }
 
 // Approve is the approval of the candidates of s named by ids. Each id
-// must be one s lists, removable, allowed by g, and a process only when
-// the policy lets processes be stopped. An id named twice is approved
+// must be one s lists, removable, allowed by g, held by no process, and a
+// process only when the policy lets processes be stopped. An id named twice is approved
 // once.
 func Approve(s Surveyed, ids []string, g Guard, policy Policy) Approved fails Unknown | NotRemovable | Refused {
 	let mut byID = Map[string, Candidate]{}
@@ -48,13 +48,18 @@ func Approve(s Surveyed, ids []string, g Guard, policy Policy) Approved fails Un
 			return NotRemovable{ID: id, Reason: h.Reason}
 		case ByCommand, ByPath, Contents, Trim:
 		}
-		match c.Target {
-		case Tree as t:
-			match Protects(g, t.Path) {
+		for p in PathsOf(c) {
+			match Protects(g, p) {
 			case option.Some[Refusal] as hit:
 				return Refused{ID: id, Refusal: hit.Value}
 			case option.None:
 			}
+		}
+		if c.Note.Busy != "" {
+			return NotRemovable{ID: id, Reason: "in use: \(c.Note.Busy)"}
+		}
+		match c.Target {
+		case Tree, Trees:
 		case Proc:
 			match policy.Processes {
 			case ListOnly:
@@ -76,7 +81,8 @@ func Approve(s Surveyed, ids []string, g Guard, policy Policy) Approved fails Un
 type Consent = Yes{} | Force{}
 
 // Chosen is the ids of s that consent takes: removable Regenerable trees
-// of the rules it takes that g allows (the never-touch list beats Force).
+// of the rules it takes that g allows (the never-touch list beats Force)
+// and no process holds.
 func Chosen(s Surveyed, consent Consent, g Guard, policy Policy) []string {
 	let mut ids = []string{}
 	for c in s.Candidates {
@@ -99,12 +105,9 @@ func Chosen(s Surveyed, consent Consent, g Guard, policy Policy) []string {
 		if !takes || !Removable(c) {
 			continue
 		}
-		match c.Target {
-		case Tree as t:
-			if !Forbids(g, t.Path) {
-				ids = ids.Append(c.ID)
-			}
-		case Proc:
+		let paths = PathsOf(c)
+		if paths.Len() > 0 && c.Note.Busy == "" && !slices.Any(paths, func(p Path) bool { Forbids(g, p) }) {
+			ids = ids.Append(c.ID)
 		}
 	}
 	ids
@@ -159,7 +162,7 @@ law ApproveNamesOnlySurveyed(n int, text string, pick int) {
 	let mut procs = []Candidate{}
 	for c in s.Candidates {
 		match c.Target {
-		case Tree:
+		case Tree, Trees:
 			if Removable(c) {
 				trees = trees.Append(c)
 			}
@@ -179,7 +182,7 @@ law ApproveNamesOnlySurveyed(n int, text string, pick int) {
 	let kept = match chosen.Target {
 	case Tree as t:
 		NewGuard(plan.Home, SampleConfig(), []Path{t.Path})
-	case Proc:
+	case Trees, Proc:
 		plan.Guard
 	}
 	one && approvalFails(s, "tmp:/nowhere", plan.Guard, plan.Policy) == 1 && approvalFails(s, procs[0].ID, plan.Guard, plan.Policy) == 2 && approvalFails(s, chosen.ID, kept, plan.Policy) == 3

@@ -45,13 +45,14 @@ A tree is only sized: no file in it is opened, and links are not followed.
 
 | Bound | Default | What happens past it |
 | --- | --- | --- |
-| entries walked | 100,000 | the walk stops, its place is saved, the next sample goes on from there |
+| entries walked | 200,000 | the walk stops, its place is saved, the next sample goes on from there |
 | walk time | 10 s | the same |
 | one folder read at once | 200,000 entries where the system can only list a folder whole (macOS) | the folder is not read: its entries are counted from its link count, its bytes are left out, and the item is marked a lower bound |
 
 Trees a process works in are walked first, with at most half the budget; then
-the tree walked longest ago. So a tree of N entries is measured at least every
-`total entries / 50,000` samples, and one of 7 million files is spread over
+the tree read longest ago. None takes more than a 20th of the budget while
+others wait. So a tree of N entries is measured at least every
+`total entries / 100,000` samples, and one of 7 million files is spread over
 many samples instead of blocking one. A figure is recorded only when its walk
 ends; its row says how long ago the walk before it ended. A file with several
 hard links is counted once per tree and sample.
@@ -114,12 +115,19 @@ repository). Nothing is guessed. The names below are rows of a table
 | no host up to the first process, and markers of one agent | the agent and the session (a server an agent left running) |
 | an ancestor is a multiplexer (`tmux`, `screen`, `zellij`) | the pane: the multiplexer's child it descends from |
 | none of these, environment read | `none` |
+| none of these, another user's process, or a program in the system's own folders (`/System`, `/usr/libexec`, `/usr/sbin`, `/sbin`) | `none` |
 | none of these, environment not readable | `unknown` |
 | its working folder | lane and project, by the path rules |
 
 Markers: `OPENCODE_SESSION_ID`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`.
-The reader looks for those names only: every other variable is dropped where
+A process inherits a marker, so where its own environment cannot be read (macOS
+hides that of its own programs: `/bin/sh`, `/usr/bin/git`), the nearest readable
+process between it and the host stands for it. The reader looks for those names
+only: every other variable is dropped where
 the block is read, and neither it nor any command line reaches the store.
+
+Nothing tells the session of a system program that an agent host started itself:
+`unknown`.
 
 CPU of a process that started and ended between two samples is not seen: a
 figure is a lower bound. A process first seen gives all its CPU to that
@@ -141,3 +149,26 @@ track-each ~/models       # each entry of it
 agent mytool one          # an agent host: one or many sessions per process, or panes
 marker MYTOOL_SESSION mytool
 ```
+
+## Measured
+
+`scripts/history-live.ts` makes a home of its own and measures there.
+
+| What | Figure |
+| --- | --- |
+| a sample of 300,000 empty files in 10 lanes | 200,000 entries, 0.5 s, 0.45 s CPU, 66 MiB peak, on an M-series laptop |
+| one sample of a working laptop, disk cache cold, when the bound was 100,000 entries | 2.6 s, 0.85 s CPU, 68 MiB peak; 950 processes, 149 trees |
+| of its processes | 90% belong to no agent, 6% to one, 4% unknown; 77% of those of an agent that runs many sessions in one process have no known session |
+| bytes a sample | 1,400 with 36 process groups and 10 changed trees |
+| a year at one sample every 5 minutes | 21 MB thinned; it would be 145 MB as taken |
+
+The year is a simulation: the 36 groups are measured, the changed trees and how
+many differ in an hour or a day are assumed (`size` in the script names them).
+
+## Limits
+
+- macOS: std's process table reads `/proc` only, so `reclaim sample` records no
+  processes there until the binary binds one that reads the kernel's.
+- On APFS a file's bytes are what is allocated to it: a cloned lane weighs as
+  much as its source until own bytes are read.
+- A sample every 5 minutes is the caller's to start (cron, launchd, a timer).

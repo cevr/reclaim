@@ -347,10 +347,12 @@ func accounted(l ledger, units []Unit, path string) string {
 	""
 }
 
-// walkUnits walks units inside the budget, those at work first with at most
-// half of it, then the one walked longest ago, none with more than a quarter
-// until each had its turn; it settles every one that came to its end, and is
-// the entries it read.
+// walkUnits walks units inside the budget: those at work first, with at most
+// half of it, then the others, and with what is left whichever is not done. In
+// each turn the one read longest ago comes first, and until the last turn none
+// gets more than a 20th: a tree of millions goes on a slice at a time and holds
+// up no small one. It settles every one that came to its end, and is the
+// entries it read.
 func walkUnits(setup Setup, prior Prior, procs []Known, units []Unit, began time.Time, seen mut places, out mut Batch) int needs Trees | Receipts | time.Clock {
 	let limits = setup.Limits
 	let at = workers(setup.Rules, procs)
@@ -378,15 +380,25 @@ func walkUnits(setup Setup, prior Prior, procs []Known, units []Unit, began time
 		}
 	}
 	let last = func(u Unit) int { option.GetOr(prior.Walked.Get(u.Root), 0) }
-	let queue = slices.SortStableFunc(units, func(a Unit, b Unit) int { last(a) - last(b) })
+	let touched = func(u Unit) int {
+		match saved.Get(u.Root) {
+		case Some as w:
+			w.Value.Touched
+		case None:
+			last(u)
+		}
+	}
+	let queue = slices.SortStableFunc(units, func(a Unit, b Unit) int { touched(a) - touched(b) })
+	let slice = limits.Entries/20 + 1
 	let mut read = 0
 	let mut ended = Map[string, bool]{}
 	for turn in []int{0, 1, 2} {
 		for u in queue {
 			let left = limits.Entries - read
-			let room = if turn == 0 { left - limits.Entries/2 } else if turn == 1 && left > limits.Entries/4 { limits.Entries / 4 } else { left }
+			let share = if turn == 0 { left - limits.Entries/2 } else { left }
+			let room = if turn < 2 && share > slice { slice } else { share }
 			let idle = key(u.Place) == "" || at.Get(key(u.Place)) == None
-			if ended.Get(u.Root) != None || room <= 0 || (turn == 0 && idle) || millisSince(began) >= limits.Millis {
+			if ended.Get(u.Root) != None || room <= 0 || (turn == 0 && idle) || (turn == 1 && !idle) || millisSince(began) >= limits.Millis {
 				continue
 			}
 			let from = match saved.Get(u.Root) {
@@ -401,7 +413,7 @@ func walkUnits(setup Setup, prior Prior, procs []Known, units []Unit, began time
 				let (got, mine) = goOn(w.Value, u.Each, claimed, limits, room, began)
 				read = read + mine
 				if got.Pending.Len() > 0 {
-					saved[u.Root] = got
+					saved[u.Root] = Walk{..got, Touched: out.At}
 					continue
 				}
 				parts = got.Parts

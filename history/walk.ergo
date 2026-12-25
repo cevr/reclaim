@@ -33,7 +33,7 @@ type Limits { Entries int, Millis int, Page int, Wide int, Floor int }
 // DefaultLimits is the budget docs/history.md states. wide says that the
 // system lists a folder only whole, so that its size bounds a read.
 func DefaultLimits(wide bool) Limits {
-	Limits{Entries: 100000, Millis: 10000, Page: if wide { 200000 } else { 1024 }, Wide: if wide { 200000 } else { 0 }, Floor: 1048576}
+	Limits{Entries: 200000, Millis: 10000, Page: if wide { 200000 } else { 1024 }, Wide: if wide { 200000 } else { 0 }, Floor: 1048576}
 }
 
 // Sum is the size of a tree. Low says that a part of it could not be read,
@@ -52,8 +52,9 @@ type Pending { Dir string, From int, Part string }
 
 // Walk is a walk of the unit at Root as far as it came: the folders still to
 // read, the sum of each part and, of each file met by one of its links, how
-// many are not met yet. Began is when it started.
-type Walk { Root string, Began int, Pending []Pending, Parts Map[string, Sum], Linked Map[int, int] }
+// many are not met yet. Began is when it started, Touched
+// the last sample that read on.
+type Walk { Root string, Began int, Touched int, Pending []Pending, Parts Map[string, Sum], Linked Map[int, int] }
 
 // start is a walk of u with nothing read yet, or none when nothing is there.
 func start(u Unit, now int) Option[Walk] needs Trees {
@@ -61,14 +62,14 @@ func start(u Unit, now int) Option[Walk] needs Trees {
 	case fs.NotFound:
 		return None
 	case fs.Denied, fs.Failed:
-		return Some{Walk{Root: u.Root, Began: now, Pending: []Pending{}, Parts: Map[string, Sum]{"": Sum{Own: 0, Files: 0, Low: true}}, Linked: Map[int, int]{}}}
+		return Some{Walk{Root: u.Root, Began: now, Touched: now, Pending: []Pending{}, Parts: Map[string, Sum]{"": Sum{Own: 0, Files: 0, Low: true}}, Linked: Map[int, int]{}}}
 	}
 	match top.Kind {
 	case fs.DirEntry:
 		let first = if u.Each { zero } else { Sum{..zero, Own: top.Bytes} }
-		Some{Walk{Root: u.Root, Began: now, Pending: []Pending{Pending{Dir: u.Root, From: 0, Part: ""}}, Parts: Map[string, Sum]{"": first}, Linked: Map[int, int]{}}}
+		Some{Walk{Root: u.Root, Began: now, Touched: now, Pending: []Pending{Pending{Dir: u.Root, From: 0, Part: ""}}, Parts: Map[string, Sum]{"": first}, Linked: Map[int, int]{}}}
 	case fs.FileEntry:
-		Some{Walk{Root: u.Root, Began: now, Pending: []Pending{}, Parts: Map[string, Sum]{"": Sum{Own: top.Bytes, Files: 1, Low: false}}, Linked: Map[int, int]{}}}
+		Some{Walk{Root: u.Root, Began: now, Touched: now, Pending: []Pending{}, Parts: Map[string, Sum]{"": Sum{Own: top.Bytes, Files: 1, Low: false}}, Linked: Map[int, int]{}}}
 	case fs.SymlinkEntry, fs.OtherEntry:
 		None
 	}

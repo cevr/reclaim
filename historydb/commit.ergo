@@ -19,9 +19,9 @@ func Load(s Store) history.Prior fails history.Broken {
 	for r in try ask(s.db, "SELECT DISTINCT receipt FROM removals", none) {
 		out.Seen = out.Seen.Append(text(r, 0))
 	}
-	for w in try ask(s.db, "SELECT root, began FROM walks ORDER BY root", none) {
+	for w in try ask(s.db, "SELECT root, began, touched FROM walks ORDER BY root", none) {
 		let root = text(w, 0)
-		let mut walk = history.Walk{Root: root, Began: number(w, 1), Pending: []history.Pending{}, Parts: Map[string, history.Sum]{}, Linked: Map[int, int]{}}
+		let mut walk = history.Walk{Root: root, Began: number(w, 1), Touched: number(w, 2), Pending: []history.Pending{}, Parts: Map[string, history.Sum]{}, Linked: Map[int, int]{}}
 		for r in try ask(s.db, "SELECT dir, place, part FROM pending WHERE root = ? ORDER BY n", []sql.Value{t(root)}) {
 			walk.Pending = walk.Pending.Append(history.Pending{Dir: text(r, 0), From: number(r, 1), Part: text(r, 2)})
 		}
@@ -103,7 +103,7 @@ func working(c sql.Conn, b history.Batch) fails history.Broken {
 	let mut pending = []left{}
 	let mut links = []link{}
 	for w in b.Walks {
-		try run(c, "INSERT INTO walks (root, began) VALUES (?, ?)", []sql.Value{t(w.Root), n(w.Began)})
+		try run(c, "INSERT INTO walks (root, began, touched) VALUES (?, ?, ?)", []sql.Value{t(w.Root), n(w.Began), n(w.Touched)})
 		for name, s in w.Parts {
 			parts = parts.Append(part{R: w.Root, P: name, O: s.Own, F: s.Files, W: s.Low})
 		}

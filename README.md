@@ -10,9 +10,15 @@ flag.
 ```
 reclaim survey [--json] [--processes N]
 reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json]
+reclaim sample [--json]                      # record this host now
+reclaim history [QUERY] [--since 24h] [--by WHAT] [--json]
 reclaim mcp        # survey and apply as MCP tools on stdin/stdout
 ```
 
+- `sample` records disk, CPU and memory in a small database and `history`
+  answers from it: what grew, what shrank and who removed it, what burned CPU,
+  when the disk is full ([docs/history.md](docs/history.md)). Neither removes
+  anything.
 - `--yes` removes the plan's items of the rules the config approves
   unattended (`unattended go-build`).
 - `--force` removes those of every regenerable rule (the caches tools
@@ -151,6 +157,14 @@ Sessions list paths they still need, one per line, in files under
 | CacheSecretsAreFiles | `reclaim/guard.ergo` | a package's `lib/credentials/` folder leaves a cache listed; a `credentials` file in a cache refuses it; outside caches the folder still refuses |
 | StopsOnlyTheApprovedProcess | `stop/stop.ergo` | only a process approved by id is sent SIGTERM; a pid reused since the survey is Stale; held processes fail approval |
 | DryChangesNothing | `dry/dry.ergo` | the dry run changes nothing |
+| TheRecordTellsWhatHappened | `historydb/laws_test.ergo` | two simulated days with planted facts: who grew, who burned, what an apply removed, when the disk is full |
+| ThinningKeepsSumsAndPeaks | `historydb/laws_test.ergo` | samples merged by the hour and the day keep every sum and peak |
+| AKilledSampleLeavesNoTrace | `historydb/laws_test.ergo` | a sample killed at any statement leaves the store as it was |
+| ASampleKeepsItsBudget | `historydb/laws_test.ergo` | a sample reads no more than its bound, and enough of them walk everything |
+| ProcessesHaveOneOwner | `history/place.ergo` | a process's agent and session by the evidence table, and unknown where there is none |
+| ASampleChangesNoFile | `probe/probe.ergo` | a sample leaves every path of the disk as it was |
+
+`bun scripts/history-live.ts watch|kill|cost|size` records a home it makes itself.
 
 `bun scripts/fixture.ts <reclaim-binary>` runs the same apply on a real btrfs
 volume made in a loop image (it needs passwordless sudo to mount it). The
@@ -170,6 +184,10 @@ into after the survey.
 | `statfs/` | the volume gauge |
 | `links/` | the host's symbolic link resolution |
 | `dry/` | the dry run |
+| `history/` | the record over time: attribution, the walk, a sample, the answers |
+| `historydb/` | the record in SQLite |
+| `probe/` | what a sample reads of the host |
+| `receipts/` | what applies leave for the record |
 | `memory/` | a sample host in memory |
 | `cmd/reclaim/main.ergo` | the only place that picks providers |
 

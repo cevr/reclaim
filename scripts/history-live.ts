@@ -4,6 +4,9 @@
 //	bun scripts/history-live.ts watch   20 samples, 3 s apart, while a folder grows and a process spins
 //	bun scripts/history-live.ts kill    a sample killed (SIGKILL) at 40 points, two samples at once
 //
+//	bun scripts/history-live.ts cost    samples of a home of 300,000 files
+//	bun scripts/history-live.ts size    a year's rows in a store, as thinning leaves them
+//
 // RECLAIM names the binary (bin/reclaim).
 
 import { Database } from "bun:sqlite";
@@ -133,12 +136,62 @@ async function kill() {
   check(`of two samples at once one is refused (exits ${codes.join(" and ")})`, codes[0] === 0 && (codes[1] === 4 || codes[1] === 0));
 }
 
+async function cost() {
+  for (let d = 0; d < 3000; d++) {
+    const dir = join(home, `src/.work/app/l${d % 10}/d${d}`);
+    mkdirSync(dir, { recursive: true });
+    for (let f = 0; f < 100; f++) writeFileSync(join(dir, String(f)), "");
+  }
+  for (let i = 0; i < 4; i++) {
+    const { report, cpu, peak } = await sample();
+    console.log(`  sample ${report.sample}: ${report.entries} entries, ${report.millis} ms, ${cpu} s CPU, ${peak >> 20} MiB peak, ${report.waiting} trees wait`);
+  }
+}
+
+// size assumes what the one sample of a working laptop showed (36 groups a
+// sample) and guesses the rest: 10 changed items a sample, and the distinct
+// ones of an hour and a day.
+async function size() {
+  await sample();
+  const store = new Database(db);
+  const bytes = () => (store.query("SELECT page_count * page_size AS n FROM pragma_page_count, pragma_page_size").get() as { n: number }).n;
+  const grow = store.transaction((from: number, count: number, uses: number, deltas: number) => {
+    const s = store.prepare("INSERT INTO samples VALUES (?, ?, 0, 300, 900, 1e9, 2e9, 5e10, 3e10, 950, 40)");
+    const v = store.prepare("INSERT INTO volumes VALUES (?, 1, 4e10, 4e10, 5e11)");
+    const u = store.prepare("INSERT INTO uses VALUES (?, ?, 123456, 1234567890, 77, 12)");
+    const d = store.prepare("INSERT INTO deltas VALUES (?, ?, ?, 123456789, 12345678, 1234567890, 300)");
+    for (let i = from; i < from + count; i++) {
+      s.run(i, 1.8e9 + i * 300);
+      v.run(i);
+      for (let k = 0; k < uses; k++) u.run(i, 1000 + ((i * 7 + k * 13) % 30000));
+      for (let k = 0; k < deltas; k++) d.run(i, 1 + ((i * 7 + k * 13) % 5000), 1 + (k % 3));
+    }
+  });
+  const empty = bytes();
+  grow(10, 2016, 36, 10);
+  const week = bytes();
+  console.log(`  ${Math.round((week - empty) / 2016)} bytes a sample; a week of them ${((week - empty) / 1e6).toFixed(1)} MB`);
+  grow(10_000, 84 * 24, 80, 30);
+  grow(20_000, 274, 300, 150);
+  const lane = "/home/user/source/.work/project/a-lane-with-a-long-name";
+  store.transaction(() => {
+    const g = store.prepare("INSERT INTO groups (program, agent, session, project, lane) VALUES (?, 'opencode', ?, '/home/user/source/project', 'a-lane-with-a-long-name')");
+    for (let i = 0; i < 30_000; i++) g.run(`program${i % 50}`, `ses_0123456789abcdef${i}`);
+    const t = store.prepare("INSERT INTO items (path, unit, rule, project, lane, own, files, low, removed) VALUES (?, ?, 'lane', '/home/user/source/project', 'a-lane-with-a-long-name', 1e9, 1e5, 0, 0)");
+    for (let i = 0; i < 5000; i++) t.run(`${lane}${i}`, `${lane}${i}`);
+  })();
+  console.log(`  a year: ${((bytes() - empty) / 1e6).toFixed(1)} MB; not thinned it would be ${(((week - empty) * 52) / 1e6).toFixed(0)} MB`);
+  store.close();
+}
+
 if (existsSync(base)) throw new Error("the scratch is there already");
 try {
   make();
   if (process.argv[2] === "watch") await watch();
   else if (process.argv[2] === "kill") await kill();
-  else throw new Error("say watch or kill");
+  else if (process.argv[2] === "cost") await cost();
+  else if (process.argv[2] === "size") await size();
+  else throw new Error("say watch, kill, cost or size");
 } finally {
   rmSync(base, { recursive: true, force: true });
 }

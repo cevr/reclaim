@@ -61,6 +61,7 @@
     {"name":"history-shrank-by-unknown","file":"historydb/answers.ergo","from":"min(lost.bytes, coalesce(took.bytes, 0))","to":"0","rule":"What an apply removed is told as removed by its plan.","anchor":{"tests":["historydb:law:Recorded.TheRecordTellsWhatHappened"]}},
     {"name":"history-free-no-slope","file":"history/answer.ergo","from":"let fit = if slope < 0.0 {","to":"let fit = if slope > 0.0 {","rule":"Free space that falls runs out when its line says.","anchor":{"tests":["history:law:AStraightFallMeetsZero"]}},
     {"name":"history-receipt-of-dry-run","file":"receipts/receipts.ergo","from":"\tif applied.DryRun {\n\t\treturn out\n\t}\n","to":"","rule":"A dry run leaves no receipt.","anchor":{"tests":["receipts:law:AnApplyLeavesOneReceipt"]}},
-    {"name":"history-receipt-of-skipped","file":"receipts/receipts.ergo","from":"if d.Outcome == \"removed\" && ","to":"if ","rule":"An item an apply left alone is not told as removed.","anchor":{"tests":["receipts:law:AnApplyLeavesOneReceipt"]}}
+    {"name":"history-receipt-of-skipped","file":"receipts/receipts.ergo","from":"if d.Outcome == \"removed\" && ","to":"if ","rule":"An item an apply left alone is not told as removed.","anchor":{"tests":["receipts:law:AnApplyLeavesOneReceipt"]}},
+    {"name":"history-sample-big-tree-first","file":"history/sample.ergo","from":"let slice = limits.Entries/20 + 1","to":"let slice = limits.Entries + 1","rule":"No tree takes more than its share of a sample while others wait.","anchor":{"tests":["historydb:law:Recorded.ABigTreeHoldsUpNoOther"]}}
   ]
 }

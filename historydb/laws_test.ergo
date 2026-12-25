@@ -16,6 +16,7 @@ type Recorded {
 	CheckKilled() bool,
 	CheckOvertaken() bool,
 	CheckBudget(entries uint8) bool,
+	CheckFair(small uint8) bool,
 	CheckPrivate() bool,
 	CheckVersions() bool,
 
@@ -50,6 +51,10 @@ type Recorded {
 	// ASampleKeepsItsBudget: a sample reads no more than its bound of a home
 	// of any size, and enough samples walk all of it to the right sum.
 	law ASampleKeepsItsBudget(entries uint8) { CheckBudget(entries) },
+
+	// ABigTreeHoldsUpNoOther: beside a tree that takes many samples to walk,
+	// every small one is measured in the first.
+	law ABigTreeHoldsUpNoOther(small uint8) { CheckFair(small) },
 
 	// NoSecretIsStored: no command line is in the store.
 	law NoSecretIsStored() { CheckPrivate() },
@@ -331,6 +336,27 @@ func CheckBudget(_ onMemory, entries uint8) bool needs go.Foreign {
 			}
 		}
 		most <= 100+16 && level == files*1000+4096
+	})
+}
+
+func CheckFair(_ onMemory, small uint8) bool needs go.Foreign {
+	opened(func(_ sql.DB, s Store) bool fails history.Broken | history.Raced {
+		let w = lived([]spin{})
+		for i in 0..1000 {
+			w.plot.Plant("\(cache)/d\(i % 9)/f\(i)", 1000)
+		}
+		let lanes = 1 + int(small%6)
+		for i in 0..lanes {
+			w.plot.Plant("/home/u/src/.work/big/l\(i)/a", 1000)
+		}
+		let r = try sampled(s, w, history.Setup{..setup(), Limits: history.Limits{..history.DefaultLimits(false), Entries: 400}})
+		let mut measured = 0
+		for it in (try s.Load()).Items {
+			if it.Place.Project == "/home/u/src/big" && it.Own == 1000 {
+				measured = measured + 1
+			}
+		}
+		r.Waiting == 1 && measured == lanes
 	})
 }
 

@@ -13,17 +13,11 @@ reclaim survey [--json] [--processes N]          # and on a Mac: [--roots DIR,DI
 reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json]
 reclaim tend [--dry-run [--free GIB]] [--receipt FILE] [--json]              # the unattended run
 reclaim tend (--install | --uninstall | --status) [--json]
-reclaim sample [--json]                      # record this host now
-reclaim history [QUERY] [--since 24h] [--by WHAT] [--json]
 reclaim mcp        # survey and apply as MCP tools on stdin/stdout
 ```
 
 - `tend` takes, with nobody asked, only what the config lets it when space runs
   low, and `--install` has the system run it ([below](#the-unattended-run)).
-- `sample` records disk, CPU and memory in a small database and `history`
-  answers from it: what grew, what shrank and who removed it, what burned CPU,
-  when the disk is full ([docs/history.md](docs/history.md)). Neither removes
-  anything.
 - `--yes` removes the plan's items of the rules the config approves
   unattended (`unattended go-build`).
 - `--force` removes those of every regenerable rule (the caches tools
@@ -286,6 +280,10 @@ always for `.git` and `.lock`, a protected name protects as any kind.
 Sessions list paths they still need, one per line, in files under
 `keep.d/` beside any of the configs.
 
+An earlier version kept a record of the host in `$XDG_STATE_HOME/reclaim`
+(`~/.local/state/reclaim`): reclaim no longer reads, writes or removes
+`history.db*`, `history.lock` and `receipts/` there, and you can delete them by hand.
+
 ## Laws (run with `ergo test ./...`, on a host in memory)
 
 | Law | Where | Says |
@@ -321,14 +319,6 @@ Sessions list paths they still need, one per line, in files under
 | CacheSecretsAreFiles | `reclaim/guard.ergo` | a package's `lib/credentials/` folder leaves a cache listed; a `credentials` file in a cache refuses it; outside caches the folder still refuses |
 | StopsOnlyTheApprovedProcess | `stop/stop.ergo` | only a process approved by id is sent SIGTERM; a pid reused since the survey is Stale; held processes fail approval |
 | DryChangesNothing | `dry/dry.ergo` | the dry run changes nothing |
-| TheRecordTellsWhatHappened | `historydb/laws_test.ergo` | two simulated days with planted facts: who grew, who burned, what an apply removed, when the disk is full |
-| ThinningKeepsSumsAndPeaks | `historydb/laws_test.ergo` | samples merged by the hour and the day keep every sum and peak |
-| AKilledSampleLeavesNoTrace | `historydb/laws_test.ergo` | a sample killed at any statement leaves the store as it was |
-| ACloneIsNobodysLoss | `historydb/laws_test.ergo` | a lane made as a clone weighs what it wrote; its project neither shrinks when it comes nor grows when it goes |
-| AHomeOfClonesWeighsNoMore | `historydb/laws_test.ergo` | the store keeps nothing for each clone met |
-| ASampleKeepsItsBudget | `historydb/laws_test.ergo` | a sample reads no more than its bound, and enough of them walk everything |
-| ProcessesHaveOneOwner | `history/place.ergo` | a process's agent and session by the evidence table, and unknown where there is none |
-| ASampleChangesNoFile | `probe/probe.ergo` | a sample leaves every path of the disk as it was |
 | NeverLineAnywhereGuards | `reclaim/config.ergo` | on a Mac a never line in any config folder guards its tree; a cache line elsewhere cannot open it; an unreadable config fails |
 | NeverLineFollowsLinks | `reclaim/config.ergo` | a never line or kept path through a link guards the folder it leads to |
 | NeverTouchBeatsEveryFlagOnAMac | `reclaim/mac.ergo` | each never-touch place of a Mac is refused to `--yes`, `--force` and an id; the user's own temp and cache folders are open |
@@ -357,7 +347,7 @@ Sessions list paths they still need, one per line, in files under
 | EveryWayIsSaved | `reclaim/mac.ergo` | a saved plan keeps each item's way with all it needs |
 | DfReadsAnyMount | `statfs/statfs.ergo` | a Mac volume's free bytes are read whatever its name holds |
 
-On a Mac the gate also runs eight comparisons with the real thing, each in a
+On a Mac the gate also runs seven comparisons with the real thing, each in a
 scratch folder it makes and removes:
 
 - `parity/volume.ts`: on a small APFS disk image, what reclaim says a folder of
@@ -368,8 +358,6 @@ scratch folder it makes and removes:
   nobody owns, which is stopped first.
 - `parity/survey.ts`: the reclaim skill's survey and this one on the same
   generated homes, item by item (not run where the skill is not).
-- `scripts/history-live.ts bound`: a lane made by `cp -c` is recorded with its own
-  bytes only, and a process with its CPU and the session its marker names.
 - `parity/trash.ts`: the built program on generated homes and a disk image of its
   own: every item of the owner's own ends whole in the Trash of its volume, each
   tool is run once as named (all are stand-ins), and a program killed at 20
@@ -377,8 +365,6 @@ scratch folder it makes and removes:
 - `parity/cull.ts`, `parity/prune.ts`, `parity/webview.ts`: each cleanup script of
   the skill and this program on two copies of one tree, file by file (not run
   where the skill is not).
-
-`bun scripts/history-live.ts watch|bound|kill|cost|size` records a home it makes itself.
 
 `bun scripts/fixture.ts <reclaim-binary>` runs the same apply on a real btrfs
 volume made in a loop image (it needs passwordless sudo to mount it). The
@@ -410,10 +396,6 @@ into after the survey.
 | `tools/` | the answers of other programs |
 | `links/` | the host's symbolic link resolution |
 | `dry/` | the dry run |
-| `history/` | the record over time: attribution, the walk, a sample, the answers |
-| `historydb/` | the record in SQLite |
-| `probe/` | what a sample reads of the host |
-| `receipts/` | what applies leave for the record |
 | `tend/` | one unattended run and its receipt |
 | `schedule/` | the launchd agent and the systemd timer that run it |
 | `memory/` | a sample host in memory |

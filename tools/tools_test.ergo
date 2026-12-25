@@ -1,0 +1,8 @@
+import exec
+import time
+
+// patient runs exec.Runner's own laws over the programs a Patient gives time
+// to, on a clock nobody turns: it passes each on as it is.
+let patient = context needs TestAmbient {
+	exec.Runner: NewPatient(exec.NewTestHost(), time.NewManual(0), 1m),
+}

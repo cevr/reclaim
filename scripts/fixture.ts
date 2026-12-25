@@ -3,7 +3,8 @@
 // holding a sample home with a reflink clone pair; runs the reclaim binary
 // given as argv[2] against it only (HOME, TMPDIR and the XDG folders all
 // point inside), then unmounts and removes the folder. Nothing outside it
-// is touched. Usage: bun scripts/fixture.ts <reclaim-binary>
+// is touched. Linux only: scripts/gate.ts says why.
+// Usage: bun scripts/fixture.ts <reclaim-binary>
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync, appendFileSync, existsSync, rmSync, mkdtempSync, symlinkSync, utimesSync, readdirSync } from "node:fs";
 import { randomBytes } from "node:crypto";

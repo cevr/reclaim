@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  # Builds the compiler at the pin in ergo-toolchain.json and runs the gate. The
+  # own bytes of a tree are measured on Linux only, on a btrfs volume the
+  # fixture makes; scripts/gate.ts lists what a Mac leaves out and why.
+  gate:
+    name: Gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Compiler path
+        run: echo "ERGO=$RUNNER_TEMP/ergo" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+
+      - name: Read the Ergo pin
+        id: pin
+        run: |
+          echo "commit=$(jq -r .ergo ergo-toolchain.json)" >> "$GITHUB_OUTPUT"
+          echo "repository=$(jq -r .repository ergo-toolchain.json | sed 's#^https://github.com/##')" >> "$GITHUB_OUTPUT"
+          echo "go=$(jq -r .go ergo-toolchain.json | sed 's/^go//')" >> "$GITHUB_OUTPUT"
+
+      # Beside this module, not in it: ./... must not reach the compiler's packages.
+      - name: Check out Ergo at the pin
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.pin.outputs.repository }}
+          ref: ${{ steps.pin.outputs.commit }}
+          path: tmp/ergo-src
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.pin.outputs.go }}
+          cache: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Build the Ergo compiler
+        run: |
+          mv tmp/ergo-src "$RUNNER_TEMP/ergo-src"
+          cd "$RUNNER_TEMP/ergo-src"
+          go build -o "$ERGO" ./cmd/ergo
+
+      - name: mkfs.btrfs for the fixture
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y btrfs-progs
+
+      - name: Gate
+        run: bun scripts/gate.ts --fixture

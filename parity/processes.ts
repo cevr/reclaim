@@ -88,7 +88,7 @@ try {
   check(/works in/.test(at(report, places.cwd)?.busy ?? ""), `a folder a process works in is marked: ${at(report, places.cwd)?.busy.replaceAll(root, "<root>")}`);
   check(/has open/.test(at(report, places.file)?.busy ?? ""), `a file a process has open marks its folder: ${at(report, places.file)?.busy.replaceAll(root, "<root>")}`);
   check(at(report, places.free)?.busy === "", "a folder nobody holds is not marked");
-  check(at(report, owned) === undefined && (at(report, lost)?.busy ?? "").includes(`pid ${orphan}`), "a browser profile is kept while its parent lives, and marked with the pid of the one whose parent is gone");
+  check(at(report, owned) === undefined && at(report, lost)?.busy === "" && JSON.stringify(at(report, lost)).includes(`pid ${orphan}`), "a browser profile is kept while its parent lives; one whose browser lost its parent is listed with that pid");
 
   // No flag removes what is in use.
   const first = at(report, places.cwd)!;
@@ -103,8 +103,11 @@ try {
     const late = a.results.find((x) => x.id.startsWith("derived-data:"));
     check(!a.results.some((x) => x.id === first.id || x.id === at(report, places.file)!.id) && late?.outcome === "stale" && late.detail.includes("in use"), `${flag} takes no item in use, nor one that came into use since the survey`);
   }
-  for (const p of [places.cwd, places.file, places.later, lost, owned]) check(existsSync(join(p, p === lost || p === owned ? "p" : "naïve file")), `${p.slice(root.length + 1)} is still there`);
+  for (const p of [places.cwd, places.file, places.later, owned]) check(existsSync(join(p, p === owned ? "p" : "naïve file")), `${p.slice(root.length + 1)} is still there`);
   check(!existsSync(places.free), "and what nobody held is gone (--force)");
+  const alive = spawnSync("/bin/ps", ["-o", "pid=", "-p", String(orphan)], { encoding: "utf8" }).stdout.trim();
+  check(!existsSync(lost) && alive === "", "the browser nobody owns was stopped, and its profile is gone");
+  if (alive === "") orphan = 0;
 } finally {
   for (const p of mine) p.kill("SIGKILL");
   if (orphan > 1) process.kill(orphan, "SIGKILL");

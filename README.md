@@ -272,7 +272,8 @@ scratch folder it makes and removes:
   clones, written clones, hard links or plain files frees is what the volume
   gains when it is removed.
 - `parity/processes.ts`: processes it starts are listed as `ps` has them, mark
-  what they hold, and nothing they hold is removed.
+  what they hold, and nothing they hold is removed but the profile of a browser
+  nobody owns, which is stopped first.
 - `parity/survey.ts`: the reclaim skill's survey and this one on the same
   generated homes, item by item (not run where the skill is not).
 - `scripts/history-live.ts bound`: a lane made by `cp -c` is recorded with its own

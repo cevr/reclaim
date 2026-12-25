@@ -21,7 +21,7 @@ const ergo = named.includes("/") ? resolve(named) : Bun.which(named);
 if (!ergo || !existsSync(ergo)) stop("no Ergo compiler: set ERGO, or put ergo on PATH (the pin is in ergo-toolchain.json)");
 
 mkdirSync(join(root, "bin"), { recursive: true });
-const built = spawnSync(ergo!, ["build", "./cmd/reclaim", "-o", made], { cwd: root, stdio: ["ignore", 2, 2] });
+const built = spawnSync(ergo!, ["build", "./cmd/reclaim", "-o", made], { cwd: root, stdio: ["ignore", 2, 2], env: { ...process.env, ERGO_FALLBACK: "on" } });
 if (built.error) stop(`cannot run ${ergo}: ${built.error.message}`);
 if (built.status !== 0) stop(`ergo build failed (${built.signal ?? `exit ${built.status}`})`);
 if (!existsSync(made)) stop("ergo build wrote no binary");

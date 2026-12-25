@@ -1,0 +1,44 @@
+// Package holds says which paths the running processes hold: the folder
+// each works in, its program and the files it has open. Nothing here knows
+// reclaim: it is the part of a process table std's host.System leaves out.
+
+import option
+import os/host
+import strings
+
+// Hold is one process and one path it holds; Cwd when that is the folder it
+// works in.
+type Hold { PID int, Comm string, Path string, Cwd bool }
+
+// Holds reads what every process the caller may ask about holds.
+type Holds {
+	Held() []Hold fails host.Unavailable,
+}
+
+// Fixed is the Holds of a known table: the laws' and, empty, a host's
+// whose processes are not asked. Unread is a table that cannot be read.
+type Fixed { All []Hold, Unread bool } implements Holds
+
+// Held is the table.
+func Held(f Fixed) []Hold fails host.Unavailable { if f.Unread { host.Unavailable{Target: "processes", Reason: "unread"} } else { f.All } }
+
+// Of is the first of all that holds path or something inside it; with cwd
+// only a working folder counts.
+func Of(all []Hold, path string, cwd bool) option.Option[Hold] {
+	for h in all {
+		if (h.Cwd || !cwd) && (h.Path == path || strings.HasPrefix(h.Path, path+"/")) {
+			return option.Some[Hold]{Value: h}
+		}
+	}
+	option.None
+}
+
+// HoldsAreInside: a path is held by a process in it or below it, and not by
+// one in a sibling whose name starts the same; with cwd an open file alone
+// does not hold it.
+law HoldsAreInside(name string) {
+	let n = if name == "" || strings.Contains(name, "/") { "x" } else { name }
+	let below = []Hold{Hold{PID: 7, Comm: "vim", Path: "/w/" + n + "/a/b", Cwd: false}}
+	let beside = []Hold{Hold{PID: 7, Comm: "vim", Path: "/w/" + n + "-2/a", Cwd: true}}
+	Of(below, "/w/"+n, false) != option.None && Of(below, "/w/"+n, true) == option.None && Of(beside, "/w/"+n, false) == option.None
+}

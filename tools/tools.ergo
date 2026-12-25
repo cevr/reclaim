@@ -1,0 +1,63 @@
+// Package tools asks other programs what only they know: git what it
+// ignores, simctl which simulators are dead, Docker what it could give
+// back. A program that is not there answers nothing, and says so.
+
+import exec
+import option
+
+// Answer is a program's standard output and its exit status.
+type Answer { Out string, Status int }
+
+// Tools runs a program that only reads and gives its answer: None when it
+// is not installed or could not run.
+type Tools {
+	Ask(argv []string, stdin string) option.Option[Answer],
+}
+
+// Host asks the host's programs through runner.
+type Host { runner exec.Runner } implements Tools
+
+// NewHost is the Tools of the host.
+func NewHost(runner exec.Runner) Host { Host{runner: runner} }
+
+// Ask runs argv. Git is told to take no lock, since `git status` otherwise
+// writes the index it read.
+func Ask(h Host, argv []string, stdin string) option.Option[Answer] {
+	if argv.Len() == 0 {
+		return option.None
+	}
+	let c = exec.New(argv[0], argv[1:]).WithStdin(stdin).WithEnv("GIT_OPTIONAL_LOCKS", "0").WithEnv("LC_ALL", "en_US.UTF-8")
+	let r = h.runner.Run(c) catch {
+	case exec.NotFound, exec.Denied, exec.Failed:
+		return option.None
+	}
+	option.Some[Answer]{Value: Answer{Out: r.Stdout, Status: r.Status}}
+}
+
+// Fixed answers from a table keyed by the command line, for the laws.
+type Fixed { Answers Map[string, Answer] } implements Tools
+
+// None is the Tools of a host with none installed.
+func None() Fixed { Fixed{Answers: Map[string, Answer]{}} }
+
+// Ask is the table's answer.
+func Ask(f Fixed, argv []string, _ string) option.Option[Answer] { f.Answers.Get(LineOf(argv)) }
+
+// LineOf is argv as Fixed's keys spell it.
+func LineOf(argv []string) string {
+	let mut out = ""
+	for i, a in argv {
+		out = if i == 0 { a } else { out + " " + a }
+	}
+	out
+}
+
+// Said is what argv printed when it succeeded, else nothing.
+func Said(argv []string) string needs Tools {
+	match Tools.Ask(argv, "") {
+	case option.Some[Answer] as a:
+		if a.Value.Status == 0 { a.Value.Out } else { "" }
+	case option.None:
+		""
+	}
+}

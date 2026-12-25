@@ -61,10 +61,5 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y btrfs-progs
 
-      # Ergo reads modules from the cache and downloads none. All are public:
-      # the SQLite driver is github.com/cevr/ergo/modules/sqlite.
-      - name: Fetch the Go modules
-        run: go mod download
-
       - name: Gate
         run: bun scripts/gate.ts --fixture

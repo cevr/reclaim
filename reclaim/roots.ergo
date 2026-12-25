@@ -1,0 +1,69 @@
+import fs
+import option
+import os/host
+import strings
+
+// TreeRoot is one place a survey looks: the folder a rule's root leads to,
+// with the rule, and whether each entry in it is a candidate of its own.
+type TreeRoot { Rule string, Path string, Each bool }
+
+// Roots is every root plan surveys, by the survey's own order and guard, and
+// unmeasured: what a record of the same trees over time walks.
+func Roots(plan Plan) []TreeRoot needs Links {
+	let mut problems = Surveyed{made: true, Candidates: []Candidate{}, Refused: []Refusal{}, NotCaches: []NotACache{}, Problems: []string{}}
+	let mut out = []TreeRoot{}
+	let mut seen = Map[string, bool]{}
+	let mut asked = [](string, bool, Path){}
+	for r in plan.Rules {
+		let root = RootOf(r, plan.Home) catch {
+		case BadPath:
+			continue
+		}
+		asked = asked.Append((r.Name, r.Spread == EachChild, root))
+	}
+	for k in plan.Caches {
+		asked = asked.Append((k.Rule, false, k.Path))
+	}
+	for ask in asked {
+		let (name, each, written) = ask
+		match resolveRoot(written, &problems) {
+		case option.Some[Path] as at:
+			let refused = !each && (Forbids(plan.Guard, at.Value) || Forbids(plan.Guard, written))
+			if seen.Get(at.Value.text) != option.None || refused {
+				continue
+			}
+			seen[at.Value.text] = true
+			out = out.Append(TreeRoot{Rule: name, Path: at.Value.text, Each: each})
+		case option.None:
+			// What is not there yet is a root too: a record sees it come.
+			if !each && seen.Get(written.text) == option.None && absent(written) && !Forbids(plan.Guard, written) {
+				seen[written.text] = true
+				out = out.Append(TreeRoot{Rule: name, Path: written.text, Each: false})
+			}
+		}
+	}
+	out
+}
+
+func absent(p Path) bool needs Links {
+	let _ = Links.Resolve(p.text) catch {
+	case fs.NotFound:
+		return true
+	case fs.Denied, fs.Failed:
+		return false
+	}
+	false
+}
+
+// SharesExtents is sharesExtents, for a record that measures as the survey
+// does: whether the own bytes of the files below path are to be read.
+func SharesExtents(path string) bool needs host.Volumes { sharesExtents(path) }
+
+// PathOfID is the path an item's id names: the text after its rule, less a
+// trim's age.
+func PathOfID(id string) string {
+	let at = strings.Index(id, ":")
+	let path = if at < 0 { id } else { strings.Slice(id, at+1, id.Len()) }
+	let trim = strings.LastIndex(path, ":trim-")
+	if trim < 0 { path } else { strings.Slice(path, 0, trim) }
+}

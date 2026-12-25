@@ -1,0 +1,149 @@
+// Package history is the record of a host over time: what a sample holds,
+// how a path is attributed to a project, a lane and a rule and a process to
+// an agent and its session, and what is asked of the record. It names no
+// provider: the store, the trees, the process ties and the machine are
+// operation types a binary binds. docs/history.md is its design.
+
+import github.com/cevr/reclaim/reclaim
+import strings
+
+// Unknown is the name of what a sample could not tell, None of what it
+// looked for and did not find. An answer keeps them apart.
+let Unknown = ""
+
+let Nothing = "none"
+
+// Small is the name of what is summed because each part is too small to
+// follow: entries of a folder, process groups of a sample.
+let Small = "(small)"
+
+// HostKind is how an agent host holds sessions: One per process, Many in
+// one process, or, for a terminal multiplexer, one per Pane.
+type HostKind = One{} | Many{} | Pane{}
+
+// Host says that the process named Comm (any name it begins, when it ends
+// in "*") runs the agent Agent.
+type Host { Comm string, Agent string, Kind HostKind }
+
+// Marker is an environment variable an agent sets in what it starts, whose
+// value is the session's id.
+type Marker { Env string, Agent string }
+
+// Rules is every attribution rule: data, so that a host adds its own.
+type Rules {
+	Projects  []string,
+	Track     []string,
+	TrackEach []string,
+	LaneDirs  []string,
+	Hosts     []Host,
+	Markers   []Marker,
+}
+
+// DefaultRules is the rules of a host with no history file.
+func DefaultRules() Rules {
+	Rules{
+		Projects:  []string{},
+		Track:     []string{},
+		TrackEach: []string{},
+		LaneDirs:  []string{".work", ".rifts"},
+		Hosts:     []Host{
+			Host{Comm: "opencode*", Agent: "opencode", Kind: Many},
+			Host{Comm: "claude*", Agent: "claude", Kind: One},
+			Host{Comm: "codex*", Agent: "codex", Kind: One},
+			Host{Comm: "tmux*", Agent: "tmux", Kind: Pane},
+			Host{Comm: "screen", Agent: "screen", Kind: Pane},
+			Host{Comm: "zellij*", Agent: "zellij", Kind: Pane},
+		},
+		Markers: []Marker{
+			Marker{Env: "OPENCODE_SESSION_ID", Agent: "opencode"},
+			Marker{Env: "CLAUDE_CODE_SESSION_ID", Agent: "claude"},
+			Marker{Env: "CODEX_THREAD_ID", Agent: "codex"},
+		},
+	}
+}
+
+// ParseRules is DefaultRules with the lines of a history file. A line of the
+// file is judged before the built-in ones.
+func ParseRules(text string, home string) Rules fails reclaim.BadConfig {
+	let mut r = DefaultRules()
+	let mut hosts = []Host{}
+	for i, raw in strings.Split(text, "\n") {
+		let f = strings.Fields(strings.Split(raw, "#")[0])
+		if f.Len() == 0 {
+			continue
+		}
+		let bad = func(why string) reclaim.BadConfig { reclaim.BadConfig{Line: i + 1, Text: raw, Reason: why} }
+		if f[0] == "agent" && f.Len() == 4 {
+			let kind = match f[3] {
+			case "one":
+				One
+			case "many":
+				Many
+			case "panes":
+				Pane
+			case _:
+				return bad("an agent has one, many or panes")
+			}
+			hosts = hosts.Append(Host{Comm: f[1], Agent: f[2], Kind: kind})
+			continue
+		}
+		if f[0] == "marker" && f.Len() == 3 {
+			r.Markers = r.Markers.Append(Marker{Env: f[1], Agent: f[2]})
+			continue
+		}
+		if f.Len() != 2 {
+			return bad("an entry is projects, track or track-each and a path, agent COMM NAME one|many|panes, or marker ENV NAME")
+		}
+		let path = if strings.HasPrefix(f[1], "~/") { home + strings.Slice(f[1], 1, f[1].Len()) } else { f[1] }
+		let _ = reclaim.NewPath(path) catch {
+		case reclaim.BadPath as b:
+			return bad(b.Reason)
+		}
+		match f[0] {
+		case "projects":
+			r.Projects = r.Projects.Append(path)
+		case "track":
+			r.Track = r.Track.Append(path)
+		case "track-each":
+			r.TrackEach = r.TrackEach.Append(path)
+		case _:
+			return bad("unknown keyword \(f[0])")
+		}
+	}
+	r.Hosts = hosts.Concat(r.Hosts)
+	r
+}
+
+// hostOf is the host rule comm meets first.
+func hostOf(rules Rules, comm string) Option[Host] {
+	for h in rules.Hosts {
+		let hit = if strings.HasSuffix(h.Comm, "*") { strings.HasPrefix(comm, strings.TrimSuffix(h.Comm, "*")) } else { comm == h.Comm }
+		if hit {
+			return Some{h}
+		}
+	}
+	None
+}
+
+// BadLinesAreRefused: a history file's line that is no entry is refused with
+// its number, and a good one is a rule judged before the built-in ones.
+law BadLinesAreRefused() {
+	let line = func(text string) int {
+		let _ = ParseRules(text, "/home/u") catch {
+		case reclaim.BadConfig as b:
+			return b.Line
+		}
+		0
+	}
+	let r = ParseRules("projects ~/src # mine\n\nagent opencode-x mine one\nmarker MINE mine\n", "/home/u") catch {
+	case reclaim.BadConfig:
+		return false
+	}
+	let first = match hostOf(r, "opencode-x") {
+	case Some as h:
+		h.Value.Agent == "mine"
+	case None:
+		false
+	}
+	first && r.Projects == []string{"/home/u/src"} && line("track rel") == 1 && line("\nagent x y two") == 2 && line("follow /x") == 1 && line("marker X") == 1
+}

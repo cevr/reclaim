@@ -1,0 +1,157 @@
+import filepath
+import fs
+import os/host
+import slices
+import strings
+import sync
+
+// Plot is a disk in memory for the laws, of sizes with no contents: a lane
+// of 2 GiB takes a few bytes. Its folders weigh nothing. It says how many
+// entries were read from it, and it can only be read through Trees.
+type Plot { state sync.Ref[plotted], device int } implements Trees
+
+type plotted { files Map[string, Node], dirs Map[string, Map[string, bool]], next int, read int }
+
+// NewPlot is an empty disk of the device device.
+func NewPlot(device int) Plot {
+	Plot{state: sync.NewRef[plotted](plotted{files: Map[string, Node]{}, dirs: Map[string, Map[string, bool]]{"/": Map[string, bool]{}}, next: 1, read: 0}), device: device}
+}
+
+// Plant puts a file of size bytes at path, with the folders above it.
+func Plant(p Plot, path string, size int) {
+	p.state.Update(func(s plotted) plotted { put(s, path, Node{Kind: fs.FileEntry, Bytes: size, ID: fs.NewFileID(uint64(p.device), uint64(s.next)), Links: 1, Entries: -1}) })
+}
+
+// Link gives the file at from a second name, to.
+func Link(p Plot, from string, to string) {
+	p.state.Update(func(s plotted) plotted {
+		match s.files.Get(from) {
+		case Some as n:
+			let two = Node{..n.Value, Links: n.Value.Links + 1}
+			put(put(s, from, two), to, two)
+		case None:
+			s
+		}
+	})
+}
+
+// Uproot removes the file or the folder at path with all in it.
+func Uproot(p Plot, path string) {
+	p.state.Update(func(s plotted) plotted {
+		let mut out = s
+		for f, _ in s.files {
+			if f == path || strings.HasPrefix(f, path+"/") {
+				out.files = out.files.Delete(f)
+			}
+		}
+		for d, _ in s.dirs {
+			if d == path || strings.HasPrefix(d, path+"/") {
+				out.dirs = out.dirs.Delete(d)
+			}
+		}
+		let up = filepath.Dir(path)
+		match out.dirs.Get(up) {
+		case Some as names:
+			out.dirs[up] = names.Value.Delete(filepath.Base(path))
+		case None:
+		}
+		out
+	})
+}
+
+// ReadCount is how many entries were read from p so far.
+func ReadCount(p Plot) int { p.state.Get().read }
+
+func put(s plotted, path string, n Node) plotted {
+	let mut out = s
+	out.files[path] = n
+	out.next = s.next + 1
+	let mut at = path
+	for at != "/" {
+		let up = filepath.Dir(at)
+		let mut names = match out.dirs.Get(up) {
+		case Some as got:
+			got.Value
+		case None:
+			Map[string, bool]{}
+		}
+		names[filepath.Base(at)] = true
+		out.dirs[up] = names
+		at = up
+	}
+	out
+}
+
+func Shares(_ Plot, _ string) bool { false }
+
+func Look(p Plot, path string) Node fails fs.NotFound {
+	let s = p.state.Get()
+	match nodeAt(p, s, path) {
+	case Some as n:
+		n.Value
+	case None:
+		fs.NotFound{Path: path}
+	}
+}
+
+func nodeAt(p Plot, s plotted, path string) Option[Node] {
+	match s.files.Get(path) {
+	case Some as n:
+		return n
+	case None:
+	}
+	match s.dirs.Get(path) {
+	case Some as names:
+		Some{Node{Kind: fs.DirEntry, Bytes: 0, ID: fs.NewFileID(uint64(p.device), uint64(0)), Links: 1, Entries: names.Value.Len()}}
+	case None:
+		None
+	}
+}
+
+func Page(p Plot, path string, from int, limit int, _ bool) ([]Child, Option[int]) fails fs.NotFound {
+	let s = p.state.Get()
+	let mut names = []string{}
+	match s.dirs.Get(path) {
+	case Some as got:
+		for name, _ in got.Value {
+			names = names.Append(name)
+		}
+	case None:
+		return fs.NotFound{Path: path}
+	}
+	names = slices.Sort(names)
+	let end = if from+limit < names.Len() { from + limit } else { names.Len() }
+	let mut out = []Child{}
+	for name in names[from:end] {
+		match nodeAt(p, s, if path == "/" { "/" + name } else { path + "/" + name }) {
+		case Some as n:
+			out = out.Append(Child{Name: name, Node: n.Value})
+		case None:
+		}
+	}
+	let read = out.Len()
+	p.state.Update(func(q plotted) plotted { plotted{..q, read: q.read + read} })
+	(out, if end < names.Len() { Some{end} } else { None })
+}
+
+// SampleTies is the ties of the processes Of names; any other cannot be read.
+type SampleTies { Of Map[int, Tie] } implements Ties
+
+func TieOf(t SampleTies, pid int, _ []string) Tie {
+	match t.Of.Get(pid) {
+	case Some as got:
+		got.Value
+	case None:
+		Tie{Folder: "", Env: false, Marks: []string{}}
+	}
+}
+
+// SampleSecret is on the command line of every sample process: it may be
+// nowhere else.
+let SampleSecret = "--token=planted-secret"
+
+// SampleProcess is a process of ticks CPU ticks and rss bytes, started at
+// tick 1.
+func SampleProcess(pid int, up int, comm string, ticks int, rss int) host.Process {
+	host.Process{PID: pid, PPID: up, State: "S", Comm: comm, Cmdline: []string{comm, SampleSecret}, UserTicks: int64(ticks), SysTicks: 0, StartTicks: 1, RSSBytes: int64(rss), VSizeBytes: int64(rss), Threads: 1}
+}

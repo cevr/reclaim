@@ -57,6 +57,42 @@ only those entries; no consent flag takes a trim.
 
 Plans live in `$XDG_STATE_HOME/reclaim/plans` (else `~/.local/state`).
 
+## Build and gate
+
+The compiler is the one pinned in `ergo-toolchain.json`; the scripts run on
+[Bun](https://bun.sh) and install nothing.
+
+```
+ERGO=/path/to/ergo bun run build   # bin/reclaim, whole or not at all
+ERGO=/path/to/ergo bun run gate    # format, check, lint, laws, build, smoke, mutants
+bun scripts/gate.ts --fixture      # on Linux: the btrfs fixture too
+```
+
+`ERGO` may be left out when `ergo` is on PATH. The smoke step surveys a
+scratch home under `tmp/` with the built binary, runs `apply --dry-run` on
+the plan, and compares every path, time and byte before and after. CI runs
+the gate on Linux and macOS.
+
+## Platforms
+
+Linux is what the tool was written for. On macOS it builds, holds every law
+and runs, with these limits:
+
+- Own bytes are not measured (APFS has no extent map to read): an item's
+  method is `blocks` and its own bytes are its allocated bytes, so a copy
+  made by `cp -c` counts in full.
+- The process table is read from `/proc`, so no process is listed and the
+  survey says `cannot read the process table`.
+- The config is `~/Library/Application Support/reclaim/config`. A config in
+  `~/.config` or `$XDG_CONFIG_HOME` is **not read**, its `never` lines
+  and `keep.d` included.
+- `/private` is on the never-touch list and holds the user's temp folder, so
+  nothing there is ever offered.
+- The catalog's roots are Linux's: `~/Library/Caches` is not surveyed.
+- The btrfs fixture runs on Linux only (`scripts/gate.ts` says why).
+
+[GAPS.md](GAPS.md) has what Ergo's library lacks for these.
+
 ## Config
 
 No host's paths are built in. A host adds its own in

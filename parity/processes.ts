@@ -9,6 +9,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { programs } from "../scripts/programs.ts";
 
 type Item = { id: string; rule: string; kind: string; paths: string[]; pid: number; comm: string; rss: number; cpuTicks: number; startTicks: number; path: string; busy: string; removable: boolean };
 type Report = { plan: string; items: Item[] };
@@ -22,7 +23,7 @@ if (process.platform !== "darwin") {
 const root = mkdtempSync(join(realpathSync(process.env.PARITY_DIR ?? tmpdir()), "reclaim-processes-"));
 const home = join(root, "home");
 const userTmp = join(root, "T");
-const env = { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: home, TMPDIR: userTmp, XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: join(root, "state") };
+const env = { PATH: programs(root), HOME: home, TMPDIR: userTmp, XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: join(root, "state") };
 const reclaim = (...args: string[]) => {
   const r = spawnSync(bin, args, { cwd: root, encoding: "utf8", env, timeout: 60_000, maxBuffer: 1 << 28 });
   return { status: r.status, out: r.stdout, err: r.stderr };

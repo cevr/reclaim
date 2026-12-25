@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { programs } from "./programs.ts";
 
 type Item = { id: string; kind: string; method: string; own: number; allocated: number };
 type Result = { id: string; outcome: string };
@@ -19,7 +20,7 @@ const root = realpathSync(mkdtempSync(join(under, "smoke-")));
 const home = join(root, "home");
 const env = {
   // The system's own programs only: another would be asked for its store, which is not here.
-  PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+  PATH: programs(root),
   HOME: home,
   TMPDIR: join(home, "tmp"),
   XDG_CONFIG_HOME: join(home, ".config"),

@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
+import { programs } from "../scripts/programs.ts";
 
 export const MiB = 1 << 20;
 export const DAY = 86_400_000;
@@ -21,15 +22,21 @@ export const random = (seed: number) => () => {
 
 export type Seen = { kind: string; mode: number; mtime: number; mtimeNs: bigint; hash: string; blocks: number; ino: bigint };
 
+/** What p itself is. */
+export const seenAt = (p: string): Seen => {
+  const s = lstatSync(p, { bigint: true });
+  const kind = s.isDirectory() ? "folder" : s.isSymbolicLink() ? "link" : "file";
+  const hash = kind === "file" ? createHash("sha256").update(readFileSync(p)).digest("hex") : kind === "link" ? readlinkSync(p) : "";
+  return { kind, mode: Number(s.mode & 0o7777n), mtime: Math.round(Number(s.mtimeNs / 1000n) / 1000), mtimeNs: s.mtimeNs, hash, blocks: kind === "folder" ? 0 : Number(s.blocks) * 512, ino: s.ino };
+};
+
 /** Every path below dir, named from it, with what it is, its mode, its time and its bytes. */
 export const snapshot = (dir: string, from = dir, out = new Map<string, Seen>()) => {
   for (const name of readdirSync(dir)) {
     const p = join(dir, name);
-    const s = lstatSync(p, { bigint: true });
-    const kind = s.isDirectory() ? "folder" : s.isSymbolicLink() ? "link" : "file";
-    const hash = kind === "file" ? createHash("sha256").update(readFileSync(p)).digest("hex") : kind === "link" ? readlinkSync(p) : "";
-    out.set(relative(from, p), { kind, mode: Number(s.mode & 0o7777n), mtime: Math.round(Number(s.mtimeNs / 1000n) / 1000), mtimeNs: s.mtimeNs, hash, blocks: kind === "folder" ? 0 : Number(s.blocks) * 512, ino: s.ino });
-    if (kind === "folder") snapshot(p, from, out);
+    const it = seenAt(p);
+    out.set(relative(from, p), it);
+    if (it.kind === "folder") snapshot(p, from, out);
   }
   return out;
 };
@@ -102,7 +109,7 @@ export type Applied = { results: Result[]; volumes: { volume: string; before: nu
 
 /** reclaim in home, as an agent calls it: the JSON it prints. */
 export const reclaim = <T>(root: string, home: string, argv: string[], extra: Record<string, string> = {}): T => {
-  const r = inside(root, home, [bin, ...argv, "--json"], extra);
+  const r = inside(root, home, [bin, ...argv, "--json"], { PATH: programs(root), ...extra });
   if (r.status !== 0) throw new Error(`reclaim ${argv.join(" ")}: exit ${r.status}: ${r.err}`);
   return JSON.parse(r.out) as T;
 };

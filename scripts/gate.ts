@@ -23,10 +23,9 @@ const linuxOnly = [
 ];
 
 /** What only a Mac can run; each says so itself elsewhere. Items of the skill are compared where the skill is. */
-const macOnly: [string, string, string?][] = [
+const macOnly: [string, string][] = [
   ["own bytes", "parity/volume.ts"],
   ["processes", "parity/processes.ts"],
-  ["the record", "scripts/history-live.ts", "bound"],
   ["the skill", "parity/survey.ts"],
   ["the Trash and the tools", "parity/trash.ts"],
   ["the image cull", "parity/cull.ts"],
@@ -85,8 +84,8 @@ const run = async (name: string, argv: string[]) => {
 };
 
 for (const [name, argv] of steps) await run(name, argv);
-for (const [name, file, arg = "bin/reclaim"] of macOnly) {
-  if (process.platform === "darwin") await run(name, ["bun", file, arg]);
+for (const [name, file] of macOnly) {
+  if (process.platform === "darwin") await run(name, ["bun", file, "bin/reclaim"]);
   else console.log(`gate: ${file} not run, macOS only`);
 }
 for (const s of linuxOnly) {

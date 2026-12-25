@@ -240,3 +240,13 @@ func installed(ask tendAsk, h hostOf, setup reclaim.Setup, dir string) fails os.
 		}
 	}
 }
+
+// stateDir is the tool's own folder of state.
+func stateDir() string needs os.Ambient {
+	let h = os.NewHost()
+	let home = h.HomeDir() catch {
+	case os.NoDir:
+		"/"
+	}
+	envOr(h, "XDG_STATE_HOME", home+"/.local/state") + "/reclaim"
+}

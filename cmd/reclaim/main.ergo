@@ -11,9 +11,6 @@
 //	reclaim tend [--dry-run [--free GIB]] [--receipt FILE] [--json]
 //	reclaim tend --install | --uninstall | --status [--json]
 //	    what the config lets it take unasked, when space runs low (tend.ergo)
-//	reclaim sample [--json]
-//	reclaim history [QUERY] [--since 24h] [--by WHAT] [--json]
-//	    record this host and answer from the record (docs/history.md)
 //	reclaim mcp
 //	    serve survey and apply as MCP tools on standard input and output
 //
@@ -57,7 +54,7 @@ import strings
 import time
 
 // Usage is the text of a usage failure.
-let Usage = "usage: reclaim survey [--json] [--processes N] [--roots DIR,DIR...] [--idle-days N] [--build-days N] [--transcript-days N] [--keep-since YYYY-MM-DD] [--jobs N] | reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json] | reclaim tend | reclaim sample | reclaim history | reclaim mcp"
+let Usage = "usage: reclaim survey [--json] [--processes N] [--roots DIR,DIR...] [--idle-days N] [--build-days N] [--transcript-days N] [--keep-since YYYY-MM-DD] [--jobs N] | reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json] | reclaim tend | reclaim mcp"
 
 // Command is what the arguments ask for.
 type Command = SurveyCmd{JSON bool, Ask reclaim.SurveyAsk} | ApplyCmd{JSON bool, Ask reclaim.ApplyAsk} | McpCmd{}
@@ -422,7 +419,7 @@ func serviceOf(h hostOf, setup reclaim.Setup, plans string) service.Service need
 
 func main() fails os.Exit needs os.Ambient | go.Foreign {
 	let args = os.NewHost().Args()
-	if try recorded(args) || try tended(args) {
+	if try tended(args) {
 		return
 	}
 	let asked = try Parse(args)
@@ -431,6 +428,6 @@ func main() fails os.Exit needs os.Ambient | go.Foreign {
 		try setupOf(h.mac, true)
 	}
 	with context { io.Stdout: io.NewHost() } {
-		try run(asked, leaving(serviceOf(h, setup, plans)))
+		try run(asked, serviceOf(h, setup, plans))
 	}
 }

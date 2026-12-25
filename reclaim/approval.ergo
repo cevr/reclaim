@@ -46,10 +46,10 @@ func Approve(s Surveyed, ids []string, g Guard, policy Policy) Approved fails Un
 		match c.How {
 		case Held as h:
 			return NotRemovable{ID: id, Reason: h.Reason}
-		case ByCommand, ByPath, Contents, Trim:
+		case ByCommand, ByPath, Contents, Trim, ToTrash, Cull, Prune, Unowned:
 		}
 		for p in PathsOf(c) {
-			match Protects(g, p) {
+			match Blocking(g, c.How, p) {
 			case option.Some[Refusal] as hit:
 				return Refused{ID: id, Refusal: hit.Value}
 			case option.None:
@@ -89,7 +89,7 @@ func Chosen(s Surveyed, consent Consent, g Guard, policy Policy) []string {
 		match c.How {
 		case Trim:
 			continue
-		case ByCommand, ByPath, Contents, Held:
+		case ByCommand, ByPath, Contents, ToTrash, Cull, Prune, Unowned, Held:
 		}
 		let takes = match c.Tier {
 		case Regenerable:
@@ -106,7 +106,7 @@ func Chosen(s Surveyed, consent Consent, g Guard, policy Policy) []string {
 			continue
 		}
 		let paths = PathsOf(c)
-		if paths.Len() > 0 && c.Note.Busy == "" && !slices.Any(paths, func(p Path) bool { Forbids(g, p) }) {
+		if paths.Len() > 0 && c.Note.Busy == "" && !slices.Any(paths, func(p Path) bool { Blocking(g, c.How, p) != option.None }) {
 			ids = ids.Append(c.ID)
 		}
 	}

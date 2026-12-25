@@ -1,0 +1,489 @@
+// Package trash is the reclaim.Remover that moves the owner's own files to the
+// Trash of the volume they are on, from where the owner can put them back. It
+// unlinks nothing and copies nothing: each path moves in one step, whole, so a
+// kill leaves it where it was or in the Trash. An item whose volume has no
+// Trash is refused (NoTrash), and nothing of it moves.
+
+import filepath
+import fs
+import github.com/cevr/reclaim/clones
+import github.com/cevr/reclaim/holds
+import github.com/cevr/reclaim/memory
+import github.com/cevr/reclaim/moves
+import github.com/cevr/reclaim/reclaim
+import option
+import os/host
+import strings
+
+// Bin is whose Trash it is: the user's home and number, and what is put after
+// a name the Trash holds already (Finder puts the time of day). A host that
+// keeps no trash (Linux) has an empty Home.
+type Bin { Home string, User int, Suffix string }
+
+// NoBin is the Bin of a host that keeps no trash.
+func NoBin() Bin { Bin{Home: "", User: 0, Suffix: ""} }
+
+// Remover moves ToTrash trees, under guard, unless held says a process holds
+// one.
+type Remover {
+	pages fs.Pages,
+	owns  clones.Clones,
+	held  holds.Holds,
+	moves moves.Moves,
+	guard reclaim.Guard,
+	bin   Bin,
+} implements reclaim.Remover
+
+// NewRemover is the remover over the given capabilities, into bin.
+func NewRemover(pages fs.Pages, owns clones.Clones, held holds.Holds, mover moves.Moves, guard reclaim.Guard, bin Bin) Remover {
+	Remover{pages: pages, owns: owns, held: held, moves: mover, guard: guard, bin: bin}
+}
+
+// Remove moves each of c's paths to the Trash of its volume, when each is
+// still what the survey saw, no process holds it and the guard allows it.
+// Every path's Trash is found before the first one moves.
+func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
+	match c.How {
+	case reclaim.ToTrash:
+	case reclaim.ByCommand, reclaim.ByPath, reclaim.Contents, reclaim.Trim, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Held:
+		return reclaim.Skipped{Why: "this remover only moves to the Trash"}
+	}
+	let set = match c.Target {
+	case reclaim.Trees as t:
+		t
+	case reclaim.Tree, reclaim.Proc:
+		return reclaim.Skipped{Why: "it names no set of paths"}
+	}
+	if r.bin.Home == "" {
+		return reclaim.NoTrash{Path: "this host", Why: "it keeps no trash, and the owner's own files are never unlinked"}
+	}
+	match with context { fs.Pages: r.pages } { unready(r, c, set) } {
+	case option.Some[reclaim.Outcome] as o:
+		return o.Value
+	case option.None:
+	}
+	let m = with context { fs.Pages: r.pages, clones.Clones: r.owns } {
+		reclaim.MeasureFor(r.guard, c.How, c.Tier, set.Paths, false) catch {
+		case fs.NotFound:
+			return reclaim.Stale{Why: "gone since the survey"}
+		case fs.Denied, fs.Failed:
+			return reclaim.Broke{Reason: "cannot read \(reclaim.Text(set.Paths[0]))"}
+		}
+	}
+	match m.Refusal {
+	case option.Some[reclaim.Refusal] as hit:
+		return reclaim.Blocked{Refusal: hit.Value}
+	case option.None:
+	}
+	if m.Size.Allocated != set.Size.Allocated || m.Size.Files != set.Size.Files {
+		return reclaim.Stale{Why: "its size changed since the survey (\(set.Size.Allocated) -> \(m.Size.Allocated) bytes, \(set.Size.Files) -> \(m.Size.Files) files)"}
+	}
+	let mut bins = []string{}
+	for p in set.Paths {
+		match TrashOf(r, reclaim.Text(p)) {
+		case option.Some[string] as t:
+			bins = bins.Append(t.Value)
+		case option.None:
+			return reclaim.NoTrash{Path: reclaim.Text(p), Why: "its volume has no Trash, and the owner's own files are never copied or unlinked"}
+		}
+	}
+	let mut to = []string{}
+	for i, p in set.Paths {
+		let at = moved(r, reclaim.Text(p), bins[i]) catch {
+		case fs.CrossDevice:
+			return partly(to, set, reclaim.Text(p), "it is on another volume than its Trash")
+		case fs.NotFound:
+			return partly(to, set, reclaim.Text(p), "it is gone")
+		case fs.Exists:
+			return partly(to, set, reclaim.Text(p), "the Trash holds every name tried for it")
+		case fs.Denied:
+			return partly(to, set, reclaim.Text(p), "the system denied the move")
+		case fs.Failed as f:
+			return partly(to, set, reclaim.Text(p), f.Reason)
+		}
+		to = to.Append(at)
+	}
+	reclaim.Trashed{To: to, Allocated: m.Size.Allocated, Files: m.Size.Files}
+}
+
+// unready is why set does not move, if it does not: a path is not what the
+// survey saw, the guard refuses one, or a process holds one.
+func unready(r Remover, c reclaim.Candidate, set reclaim.Trees) option.Option[reclaim.Outcome] needs fs.Pages {
+	if set.Paths.Len() == 0 {
+		return option.Some[reclaim.Outcome]{Value: reclaim.Skipped{Why: "it names no path"}}
+	}
+	if reclaim.StampOf(set.Paths) != set.Stamp {
+		return option.Some[reclaim.Outcome]{Value: reclaim.Stale{Why: "one of its paths was replaced or changed since the survey"}}
+	}
+	let held = r.held.Held() catch {
+	case host.Unavailable as u:
+		return option.Some[reclaim.Outcome]{Value: reclaim.Broke{Reason: "cannot read what processes hold: \(u.Reason)"}}
+	}
+	for p in set.Paths {
+		match reclaim.RefusalFor(r.guard, c.How, p) {
+		case option.Some[reclaim.Refusal] as hit:
+			return option.Some[reclaim.Outcome]{Value: reclaim.Blocked{Refusal: hit.Value}}
+		case option.None:
+		}
+		let by = reclaim.HeldBy(held, p)
+		if by != "" {
+			return option.Some[reclaim.Outcome]{Value: reclaim.Stale{Why: "in use since the survey: \(by)"}}
+		}
+	}
+	option.None
+}
+
+// partly is a set that stopped at path for why: what moved before it says
+// where it is.
+func partly(to []string, set reclaim.Trees, path string, why string) reclaim.Outcome {
+	let mut done = []string{}
+	for i, t in to {
+		done = done.Append("\(reclaim.Text(set.Paths[i])) is at \(t)")
+	}
+	reclaim.Broke{Reason: "cannot move \(path) to the Trash: \(why)\(if done.Len() == 0 { "; nothing moved" } else { "; moved before it: " + strings.Join(done, ", ") })"}
+}
+
+// tries is how many names of one item the Trash is asked for.
+let tries = 100
+
+// moved is where in the Trash bin the file or folder at path is now. A name
+// the Trash holds gets a suffix before its extension, as Finder gives it, and
+// the move itself refuses a name taken a moment ago.
+func moved(r Remover, path string, bin string) string fails fs.Exists | fs.CrossDevice | fs.NotFound | fs.Denied | fs.Failed {
+	let name = filepath.Base(path)
+	for i in 0..tries {
+		let at = bin + "/" + NameFor(name, r.bin.Suffix, i)
+		try r.moves.MoveNew(path, at) catch {
+		case fs.Exists:
+			continue
+		}
+		return at
+	}
+	fs.Exists{Path: bin + "/" + name}
+}
+
+// NameFor is name as the Trash is asked for it the i-th time: itself, then
+// with suffix, then with suffix and a count.
+func NameFor(name string, suffix string, i int) string {
+	if i == 0 {
+		return name
+	}
+	let more = if i == 1 { " \(suffix)" } else { " \(suffix) \(i)" }
+	let dot = strings.LastIndex(name, ".")
+	if dot <= 0 { name + more } else { strings.Slice(name, 0, dot) + more + strings.Slice(name, dot, name.Len()) }
+}
+
+// TrashOf is the Trash of the volume that holds path, or None when it has
+// none: the user's own ~/.Trash on the volume of the home, and the user's
+// folder in .Trashes at the top of any other volume. It makes neither. A
+// folder is on path's volume when its device number says so.
+func TrashOf(r Remover, path string) option.Option[string] {
+	let dev = deviceOf(r, path)
+	if dev == option.None {
+		return option.None
+	}
+	let own = r.bin.Home + "/.Trash"
+	if deviceOf(r, r.bin.Home) == dev {
+		return if usable(r, own, dev) { option.Some[string]{Value: own} } else { option.None }
+	}
+	let mut top = path
+	for top != "/" && deviceOf(r, filepath.Dir(top)) == dev {
+		top = filepath.Dir(top)
+	}
+	let there = "\(if top == "/" { "" } else { top })/.Trashes/\(r.bin.User)"
+	if usable(r, there, dev) { option.Some[string]{Value: there} } else { option.None }
+}
+
+// usable reports whether the folder at bin, and not a link there, is on the
+// volume dev.
+func usable(r Remover, bin string, dev option.Option[uint64]) bool {
+	let e = r.pages.ReadEntry(bin) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return false
+	}
+	e.Kind == fs.DirEntry && option.Some[uint64]{Value: fs.Dev(e.ID)} == dev
+}
+
+func deviceOf(r Remover, path string) option.Option[uint64] {
+	let e = r.pages.ReadEntry(path) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return option.None
+	}
+	option.Some[uint64]{Value: fs.Dev(e.ID)}
+}
+
+// ── Laws ──
+
+let lawHome = "/Users/u"
+
+// lawOf is a sample Mac home, its survey a year on, the plan of it and the
+// remover over it into the Trash of lawHome.
+func lawOf(text string) (memory.Home, reclaim.Plan, reclaim.Surveyed) fails memory.Broken {
+	let h = try memory.NewMacHome(lawHome, "/private/tmp", text)
+	let plan = reclaim.SampleMac(lawHome, "/private/tmp", 365)
+	(h, plan, reclaim.SurveyHome(h, plan))
+}
+
+let lawBin = Bin{Home: lawHome, User: 501, Suffix: "3.04.05 PM"}
+
+func over(h memory.Home, plan reclaim.Plan, mover moves.Moves, bin Bin) Remover {
+	NewRemover(h.Disk, clones.NewExtents(h.Disk), h.Held, mover, plan.Guard, bin)
+}
+
+// textsBelow is every file at or below path, named from it, and its text.
+func textsBelow(h memory.Home, path string) []string {
+	let files = with context { fs.Files: h.Disk } {
+		fs.Walk(path) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			[]string{}
+		}
+	}
+	let mut out = []string{}
+	for f in files {
+		let text = h.Disk.ReadFile(f) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			continue
+		}
+		out = out.Append("\(strings.TrimPrefix(f, path)) \(text)")
+	}
+	out
+}
+
+// OwnersFilesMoveWhole: every item of a Mac's survey that is the owner's own
+// and moved by the tool ends in the Trash with each file and its text as it
+// was, under its own name or, when the Trash holds that, a name beside it;
+// what the Trash held stays; the receipt says where each went. The same item
+// handed to any other way of unlinking is not one that may be unlinked, and a
+// second apply is Stale.
+law OwnersFilesMoveWhole(text string, taken bool) {
+	let (h, plan, s) = lawOf(text) catch {
+	case memory.Broken:
+		return false
+	}
+	let r = over(h, plan, moves.Memory{Disk: h.Disk}, lawBin)
+	if taken {
+		for n in []string{"loose/old", "left"} {
+			memory.Write(h.Disk, "\(lawHome)/.Trash/\(n)", "older") catch {
+			case memory.Broken:
+				return false
+			}
+		}
+	}
+	let mut rules = []string{}
+	let mut ok = true
+	for c in s.Candidates {
+		if c.Tier == reclaim.UserData {
+			ok = ok && !reclaim.MayUnlink(plan.Guard, c) && c.How != reclaim.ByPath && c.How != reclaim.Contents
+		}
+		if c.How != reclaim.ToTrash {
+			continue
+		}
+		rules = rules.Append(c.Rule)
+		let paths = reclaim.PathsOf(c)
+		let mut was = [][]string{}
+		for p in paths {
+			was = was.Append(textsBelow(h, reclaim.Text(p)))
+		}
+		match r.Remove(c) {
+		case reclaim.Trashed as t:
+			ok = ok && t.To.Len() == paths.Len()
+			for i, to in t.To {
+				let name = filepath.Base(reclaim.Text(paths[i]))
+				ok = ok && was[i].Len() > 0 && textsBelow(h, to) == was[i] && !memory.Has(h.Disk, reclaim.Text(paths[i])) && to == "\(lawHome)/.Trash/\(name)\(if taken && name != "claude" { " 3.04.05 PM" } else { "" })"
+			}
+		case reclaim.Removed, reclaim.WouldRemove, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool:
+			ok = false
+		}
+		match r.Remove(c) {
+		case reclaim.Stale:
+		case reclaim.Removed, reclaim.WouldRemove, reclaim.Trashed, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool:
+			ok = false
+		}
+	}
+	ok && rules.Len() == 2 && memory.Has(h.Disk, lawHome+"/.Trash/d") && (!taken || textsBelow(h, lawHome+"/.Trash/left") == []string{" older"})
+}
+
+// setAt is a ToTrash item of paths as a survey sees them now.
+func setAt(h memory.Home, g reclaim.Guard, texts []string) reclaim.Candidate fails memory.Broken {
+	let mut paths = []reclaim.Path{}
+	for t in texts {
+		paths = paths.Append(reclaim.NewPath(t) catch {
+		case reclaim.BadPath:
+			return memory.Broken{Reason: t}
+		})
+	}
+	with context { fs.Pages: h.Disk, clones.Clones: clones.NewExtents(h.Disk) } {
+		let m = reclaim.MeasureFor(g, reclaim.ToTrash, reclaim.UserData, paths, false) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			return memory.Broken{Reason: "measure"}
+		}
+		reclaim.Candidate{ID: "own", Rule: "own", Target: reclaim.Trees{Paths: paths, Size: m.Size, Stamp: reclaim.StampOf(paths)}, Tier: reclaim.UserData, How: reclaim.ToTrash, Why: "", Note: reclaim.NoNote()}
+	}
+}
+
+func refusedNoTrash(o reclaim.Outcome) bool {
+	match o {
+	case reclaim.NoTrash:
+		true
+	case reclaim.Removed, reclaim.WouldRemove, reclaim.Trashed, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Ran, reclaim.NoTool:
+		false
+	}
+}
+
+func wentTo(o reclaim.Outcome) []string {
+	match o {
+	case reclaim.Trashed as t:
+		t.To
+	case reclaim.Removed, reclaim.WouldRemove, reclaim.NoTrash, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Ran, reclaim.NoTool:
+		[]string{}
+	}
+}
+
+// EachVolumeItsOwnTrash: a file on another volume goes to the user's folder in
+// that volume's .Trashes and to no other user's; with none there, or with no
+// ~/.Trash for a file of the home, or on a host that keeps no trash, the item
+// is refused and none of its paths moved, not even one whose Trash is there.
+law EachVolumeItsOwnTrash(text string) {
+	let g = reclaim.SampleMac(lawHome, "/private/tmp", 365).Guard
+	// A guard of another home stands for a volume line: /Volumes is guarded.
+	let (h, plan, _) = lawOf(text) catch {
+	case memory.Broken:
+		return false
+	}
+	let far = "/Volumes/D/a/b.dmg"
+	let near = lawHome + "/Developer/loose"
+	memory.Write(h.Disk, far, text+"far") catch {
+	case memory.Broken:
+		return false
+	}
+	memory.Write(h.Disk, "/Volumes/D/.Trashes/777/x", "") catch {
+	case memory.Broken:
+		return false
+	}
+	let r = over(h, plan, moves.Memory{Disk: h.Disk}, lawBin)
+	let none = TrashOf(r, far) == option.None && TrashOf(r, near) == option.Some[string]{Value: lawHome + "/.Trash"} && TrashOf(r, lawHome+"/none") == option.None
+	memory.Write(h.Disk, "/Volumes/D/.Trashes/501/x", "") catch {
+	case memory.Broken:
+		return false
+	}
+	let own = TrashOf(r, far) == option.Some[string]{Value: "/Volumes/D/.Trashes/501"}
+	let c = setAt(h, g, []string{near}) catch {
+	case memory.Broken:
+		return false
+	}
+	let linux = over(h, plan, moves.Memory{Disk: h.Disk}, NoBin()).Remove(c) == reclaim.NoTrash{Path: "this host", Why: "it keeps no trash, and the owner's own files are never unlinked"}
+	let elsewhere = refusedNoTrash(over(h, plan, moves.Memory{Disk: h.Disk}, Bin{..lawBin, Home: lawHome + "/Developer"}).Remove(c))
+	let still = memory.Has(h.Disk, near+"/n.txt")
+	none && own && linux && elsewhere && still && wentTo(r.Remove(c)) == []string{lawHome + "/.Trash/loose"}
+}
+
+// dying is a Moves whose process is killed after Left moves: every later one
+// fails, as nothing after a kill runs.
+type dying { inner moves.Memory, left int } implements moves.Moves
+
+func MoveNew(d dying, from string, to string) fails fs.Exists | fs.CrossDevice | fs.NotFound | fs.Denied | fs.Failed {
+	let done = d.inner.Disk.ReadDirEntries(lawHome + "/.Trash") catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		[]fs.DirChild{}
+	}
+	if done.Len() > d.left {
+		return fs.Failed{Path: from, Reason: "killed"}
+	}
+	try d.inner.MoveNew(from, to)
+}
+
+func SetTimes(d dying, path string, e fs.Entry) fails fs.NotFound | fs.Denied | fs.Failed { try d.inner.SetTimes(path, e) }
+
+// StoppedAnywhereEachIsWhole: an apply cut after any number of its moves
+// leaves each path of the item whole, in its place or in the Trash and never
+// in both, and what it says names each that moved.
+law StoppedAnywhereEachIsWhole(text string, cut uint8) {
+	let (h, plan, _) = lawOf(text) catch {
+	case memory.Broken:
+		return false
+	}
+	let mut paths = []string{}
+	for i in 0..20 {
+		let p = "\(lawHome)/Developer/f\(i)"
+		memory.Write(h.Disk, p+"/a", "\(text)\(i)") catch {
+		case memory.Broken:
+			return false
+		}
+		paths = paths.Append(p)
+	}
+	let c = setAt(h, plan.Guard, paths) catch {
+	case memory.Broken:
+		return false
+	}
+	let k = int(cut) % 20
+	let o = over(h, plan, dying{inner: moves.Memory{Disk: h.Disk}, left: k}, lawBin).Remove(c)
+	let said = match o {
+	case reclaim.Broke as b:
+		b.Reason
+	case reclaim.Trashed, reclaim.Removed, reclaim.WouldRemove, reclaim.NoTrash, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Ran, reclaim.NoTool:
+		""
+	}
+	let mut there = 0
+	let mut ok = said != ""
+	for i, p in paths {
+		let bin = "\(lawHome)/.Trash/f\(i)"
+		let whole = []string{"/a \(text)\(i)"}
+		let stays = textsBelow(h, p) == whole
+		let went = textsBelow(h, bin) == whole
+		ok = ok && stays != went && went == strings.Contains(said, "\(p) is at \(bin)")
+		there = there + (if went { 1 } else { 0 })
+	}
+	ok && there == k
+}
+
+// OnlyTheSurveyedMove: an item that changed, that a process holds or that the
+// owner keeps since the survey stays where it is.
+law OnlyTheSurveyedMove(text string, kind uint8) {
+	let (h, plan, _) = lawOf(text) catch {
+	case memory.Broken:
+		return false
+	}
+	let p = lawHome + "/Developer/loose"
+	let c = setAt(h, plan.Guard, []string{p}) catch {
+	case memory.Broken:
+		return false
+	}
+	let mut guard = plan.Guard
+	let mut held = h.Held
+	match int(kind) % 3 {
+	case 0:
+		memory.Write(h.Disk, p+"/n.txt", "\(text) and more, past the block it had\(strings.Repeat(".", 600))") catch {
+		case memory.Broken:
+			return false
+		}
+	case 1:
+		held = holds.Fixed{All: []holds.Hold{holds.Hold{PID: 9, Comm: "vi", Path: p + "/n.txt", Cwd: false}}, Unread: false}
+	case _:
+		let kept = reclaim.NewPath(p + "/n.txt") catch {
+		case reclaim.BadPath:
+			return false
+		}
+		guard = reclaim.MacGuard(reclaim.NewPath(lawHome) catch {
+		case reclaim.BadPath:
+			return false
+		}, reclaim.EmptyConfig(), []reclaim.Path{kept})
+	}
+	let o = NewRemover(h.Disk, clones.NewExtents(h.Disk), held, moves.Memory{Disk: h.Disk}, guard, lawBin).Remove(c)
+	let stayed = match o {
+	case reclaim.Stale:
+		int(kind)%3 < 2
+	case reclaim.Blocked:
+		int(kind)%3 == 2
+	case reclaim.Trashed, reclaim.Removed, reclaim.WouldRemove, reclaim.NoTrash, reclaim.Broke, reclaim.Skipped, reclaim.Ran, reclaim.NoTool:
+		false
+	}
+	stayed && memory.Has(h.Disk, p+"/left.md") && !memory.Has(h.Disk, lawHome+"/.Trash/loose")
+}
+
+// ClashNamesAsFinder: a name the Trash holds gets the suffix before its
+// extension, a hidden file's whole name counts as its name, and no two tries
+// ask for one name.
+law ClashNamesAsFinder(i uint8) {
+	let k = int(i)
+	NameFor("a b.tar.gz", "3.04.05 PM", 1) == "a b.tar 3.04.05 PM.gz" && NameFor(".env", "S", 1) == ".env S" && NameFor("dir", "S", 2) == "dir S 2" && NameFor("dir", "S", 0) == "dir" && NameFor("x.y", "S", k) != NameFor("x.y", "S", k+1)
+}

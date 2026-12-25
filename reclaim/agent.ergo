@@ -33,8 +33,11 @@ type ApplyAsk { Plan string, Yes bool, Force bool, DryRun bool, Items []string }
 // Done is one item of an apply: its outcome's name (removed, would,
 // stale, blocked, skipped, failed), why, the bytes the survey expected,
 // and, when removed, the exclusive and allocated bytes and the files the
-// item held, measured from the item itself at its removal.
-type Done { ID string, Rule string, Outcome string, Detail string, Expected int, Own int, Allocated int, Files int }
+// item held, measured from the item itself at its removal. An item in the
+// Trash (trashed) has its bytes in Trashed, for they are not free, and where
+// each of its paths went in To, in the order of the item's paths. The other
+// outcomes are ran (the owning tool's command), no-trash and no-tool.
+type Done { ID string, Rule string, Outcome string, Detail string, Expected int, Own int, Allocated int, Files int, Trashed int, To []string }
 
 // RuleShare is one rule's share of an apply: its items removed (or, in a
 // dry run, that would be), the bytes the survey expected of them, and the
@@ -240,11 +243,19 @@ func AppliedOf(plan string, dryRun bool, receipt Receipt) Applied {
 		let (own, allocated, files) = match r.Outcome {
 		case Removed as x:
 			(x.Own, x.Allocated, x.Files)
-		case WouldRemove, Stale, Blocked, Skipped, Broke:
+		case Trashed as x:
+			(0, 0, x.Files)
+		case WouldRemove, Stale, Blocked, Skipped, Broke, Ran, NoTrash, NoTool:
 			(0, 0, 0)
 		}
-		done = done.Append(Done{ID: r.ID, Rule: r.Rule, Outcome: name, Detail: detail, Expected: r.Expected, Own: own, Allocated: allocated, Files: files})
-		if name != "removed" && name != "would" {
+		let (trashed, to) = match r.Outcome {
+		case Trashed as x:
+			(x.Allocated, x.To)
+		case Removed, WouldRemove, Stale, Blocked, Skipped, Broke, Ran, NoTrash, NoTool:
+			(0, []string{})
+		}
+		done = done.Append(Done{ID: r.ID, Rule: r.Rule, Outcome: name, Detail: detail, Expected: r.Expected, Own: own, Allocated: allocated, Files: files, Trashed: trashed, To: to})
+		if name != "removed" && name != "would" && name != "trashed" && name != "ran" {
 			continue
 		}
 		if !slices.Contains(rules, r.Rule) {
@@ -275,6 +286,14 @@ func outcomeOf(o Outcome) (string, string) {
 	match o {
 	case Removed:
 		("removed", "")
+	case Trashed as t:
+		("trashed", "in the Trash, from where it can be put back; its bytes are free once the Trash is emptied (\(t.To.Len()) \(if t.To.Len() == 1 { "path" } else { "paths" }))")
+	case Ran as x:
+		("ran", if x.Said == "" { x.Command } else { "\(x.Command): \(x.Said)" })
+	case NoTrash as t:
+		("no-trash", "\(t.Path): \(t.Why)")
+	case NoTool as t:
+		("no-tool", "\(t.Tool) is not installed, and only it removes this item")
 	case WouldRemove as w:
 		("would", w.Action)
 	case Stale as s:

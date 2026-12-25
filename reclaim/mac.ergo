@@ -4,6 +4,7 @@ import github.com/cevr/reclaim/clones
 import github.com/cevr/reclaim/holds
 import github.com/cevr/reclaim/memory
 import github.com/cevr/reclaim/tools
+import github.com/cevr/reclaim/transcripts
 import json
 import option
 import os/host
@@ -47,22 +48,22 @@ func MacCatalog() []MacCache {
 	let cache = MacCache{Rule: "", Category: "package caches", What: "", Roots: []string{}, Tier: Regenerable, How: ByPath, Running: NotAsked, Comes: "its tool fills it again"}
 	let costly = MacCache{..cache, Tier: Costly}
 	[]MacCache{
-		MacCache{..cache, Rule: "bun-cache", What: "Bun install cache", Roots: []string{"~/.bun/install/cache", "~/Library/Caches/bun"}, How: ByCommand{Argv: []string{"bun", "pm", "cache", "rm"}}, Running: Says{Word: "bun", Then: []string{"install", "add", "i"}}, Comes: "bun install downloads it again; removing it with the node_modules cloned from it frees more"},
-		MacCache{..cache, Rule: "npm-cache", What: "npm cache", Roots: []string{"~/.npm/_cacache"}, How: ByCommand{Argv: []string{"npm", "cache", "clean", "--force"}}, Running: Says{Word: "npm", Then: []string{"install", "ci", "i"}}},
-		MacCache{..cache, Rule: "pnpm-store", What: "pnpm store", Roots: []string{"~/Library/pnpm/store"}, How: ByCommand{Argv: []string{"pnpm", "store", "prune"}}, Running: Says{Word: "pnpm", Then: []string{"install", "add", "i"}}, Comes: "pnpm install downloads it again; keep PNPM_HOME, which holds global binaries"},
-		MacCache{..cache, Rule: "yarn-cache", What: "Yarn cache", Roots: []string{"~/Library/Caches/Yarn", "~/.cache/yarn"}, How: ByCommand{Argv: []string{"yarn", "cache", "clean"}}},
-		MacCache{..cache, Rule: "uv-cache", What: "uv cache", Roots: []string{"~/.cache/uv"}, How: ByCommand{Argv: []string{"uv", "cache", "prune"}}, Running: Says{Word: "uv", Then: []string{}}, Comes: "uv downloads it again; uvx tools live here, restart them after a clean"},
-		MacCache{..cache, Rule: "pip-cache", What: "pip cache", Roots: []string{"~/Library/Caches/pip", "~/.cache/pip"}, How: ByCommand{Argv: []string{"pip3", "cache", "purge"}}},
-		MacCache{..cache, Rule: "homebrew", What: "Homebrew downloads", Roots: []string{"~/Library/Caches/Homebrew"}, How: ByCommand{Argv: []string{"brew", "cleanup", "--prune=all"}}, Running: Says{Word: "brew", Then: []string{}}},
+		MacCache{..cache, Rule: "bun-cache", What: "Bun install cache", Roots: []string{"~/.bun/install/cache", "~/Library/Caches/bun"}, How: ByCommand{Argv: []string{"bun", "pm", "cache", "rm"}, Dir: ""}, Running: Says{Word: "bun", Then: []string{"install", "add", "i"}}, Comes: "bun install downloads it again; removing it with the node_modules cloned from it frees more"},
+		MacCache{..cache, Rule: "npm-cache", What: "npm cache", Roots: []string{"~/.npm/_cacache"}, How: ByCommand{Argv: []string{"npm", "cache", "clean", "--force"}, Dir: ""}, Running: Says{Word: "npm", Then: []string{"install", "ci", "i"}}},
+		MacCache{..cache, Rule: "pnpm-store", What: "pnpm store", Roots: []string{"~/Library/pnpm/store"}, How: ByCommand{Argv: []string{"pnpm", "store", "prune"}, Dir: ""}, Running: Says{Word: "pnpm", Then: []string{"install", "add", "i"}}, Comes: "pnpm install downloads it again; keep PNPM_HOME, which holds global binaries"},
+		MacCache{..cache, Rule: "yarn-cache", What: "Yarn cache", Roots: []string{"~/Library/Caches/Yarn", "~/.cache/yarn"}, How: ByCommand{Argv: []string{"yarn", "cache", "clean"}, Dir: ""}},
+		MacCache{..cache, Rule: "uv-cache", What: "uv cache", Roots: []string{"~/.cache/uv"}, How: ByCommand{Argv: []string{"uv", "cache", "prune"}, Dir: ""}, Running: Says{Word: "uv", Then: []string{}}, Comes: "uv downloads it again; uvx tools live here, restart them after a clean"},
+		MacCache{..cache, Rule: "pip-cache", What: "pip cache", Roots: []string{"~/Library/Caches/pip", "~/.cache/pip"}, How: ByCommand{Argv: []string{"pip3", "cache", "purge"}, Dir: ""}},
+		MacCache{..cache, Rule: "homebrew", What: "Homebrew downloads", Roots: []string{"~/Library/Caches/Homebrew"}, How: ByCommand{Argv: []string{"brew", "cleanup", "--prune=all"}, Dir: ""}, Running: Says{Word: "brew", Then: []string{}}},
 		MacCache{..cache, Rule: "gradle", What: "Gradle caches", Roots: []string{"~/.gradle/caches"}, Running: Mentions{Text: "gradledaemon"}},
-		MacCache{..cache, Rule: "cocoapods", What: "CocoaPods cache", Roots: []string{"~/Library/Caches/CocoaPods"}, How: ByCommand{Argv: []string{"pod", "cache", "clean", "--all"}}},
-		MacCache{..cache, Rule: "go-cache", What: "Go build cache", Roots: []string{"~/Library/Caches/go-build", "~/.cache/go-build"}, How: ByCommand{Argv: []string{"go", "clean", "-cache"}}},
+		MacCache{..cache, Rule: "cocoapods", What: "CocoaPods cache", Roots: []string{"~/Library/Caches/CocoaPods"}, How: ByCommand{Argv: []string{"pod", "cache", "clean", "--all"}, Dir: ""}},
+		MacCache{..cache, Rule: "go-cache", What: "Go build cache", Roots: []string{"~/Library/Caches/go-build", "~/.cache/go-build"}, How: ByCommand{Argv: []string{"go", "clean", "-cache"}, Dir: ""}},
 		MacCache{..cache, Rule: "turbo-cache", What: "Turborepo local cache", Roots: []string{"~/.cache/turbo"}, Running: Says{Word: "turbo", Then: []string{}}, Comes: "the next gate of each repo misses the cache once"},
-		MacCache{..cache, Rule: "playwright", What: "Playwright browsers", Roots: []string{"~/Library/Caches/ms-playwright", "~/.cache/ms-playwright"}, How: ByCommand{Argv: []string{"npx", "playwright", "uninstall", "--all"}}, Running: Mentions{Text: "playwright"}, Comes: "npx playwright install"},
+		MacCache{..cache, Rule: "playwright", What: "Playwright browsers", Roots: []string{"~/Library/Caches/ms-playwright", "~/.cache/ms-playwright"}, How: ByCommand{Argv: []string{"npx", "playwright", "uninstall", "--all"}, Dir: ""}, Running: Mentions{Text: "playwright"}, Comes: "npx playwright install"},
 		MacCache{..cache, Rule: "puppeteer", What: "Puppeteer browsers", Roots: []string{"~/.cache/puppeteer"}},
 		MacCache{..cache, Rule: "node-gyp", What: "node-gyp and electron-builder caches", Roots: []string{"~/Library/Caches/node-gyp", "~/Library/Caches/electron-builder"}},
 		MacCache{..cache, Rule: "derived-data", What: "Xcode DerivedData", Roots: []string{"~/Library/Developer/Xcode/DerivedData"}, Running: Mentions{Text: "xcode.app/contents/macos/xcode"}, Comes: "Xcode builds it again"},
-		MacCache{..costly, Rule: "trash", Category: "trash", What: "The Trash", Roots: []string{"~/.local/share/Trash", "~/.Trash"}, Tier: UserData, How: Contents, Comes: "it does not; macOS shows an empty Trash to a program without Full Disk Access"},
+		MacCache{..costly, Rule: "trash", Category: "trash", What: "The Trash", Roots: []string{"~/.local/share/Trash", "~/.Trash"}, Tier: UserData, How: Held{Reason: "empty it in Finder: what is in the Trash can still be put back"}, Comes: "it does not; macOS shows an empty Trash to a program without Full Disk Access"},
 		MacCache{..costly, Rule: "android-sdk", Category: "android", What: "Android SDK", Roots: []string{"~/Library/Android/sdk"}, How: Held{Reason: "Android Studio > SDK Manager"}, Comes: "system images download again"},
 		MacCache{..costly, Rule: "android-avd", Category: "android", What: "Android emulators (AVDs)", Roots: []string{"~/.android/avd"}, How: Held{Reason: "avdmanager delete avd -n <name>"}, Comes: "an emulator's data does not"},
 		MacCache{..costly, Rule: "ai-models", Category: "ai models", What: "Local AI models", Roots: []string{"~/.ollama/models", "~/.cache/huggingface", "~/.cache/lm-studio"}, How: Held{Reason: "ollama rm <model> / hf cache rm <id>"}, Comes: "downloaded again; check which model an app uses first"},
@@ -151,7 +152,6 @@ func number(text string) int {
 // names passes the owner's own never lines.
 func surveyFound(plan Plan, f found, held []holds.Hold, unread bool) Surveyed needs fs.Pages | clones.Clones | host.Volumes | Links {
 	let mut out = EmptySurvey()
-	let acts = Acts(f.cache.How)
 	let mut paths = []Path{}
 	for p in f.paths {
 		let at = if f.linked {
@@ -166,10 +166,8 @@ func surveyFound(plan Plan, f found, held []holds.Hold, unread bool) Surveyed ne
 		}
 		let refusal = if at.text != p.text {
 			linkRefusal(plan.Guard, p, at)
-		} else if acts {
-			RefusalOf(plan.Guard, at)
 		} else {
-			Reserved(plan.Guard, at)
+			RefusalFor(plan.Guard, f.cache.How, at)
 		}
 		match refusal {
 		case option.Some[Refusal] as hit:
@@ -223,7 +221,7 @@ func surveyFound(plan Plan, f found, held []holds.Hold, unread bool) Surveyed ne
 		return out
 	}
 	let mut busy = f.busy
-	for p in paths {
+	for p in if ByFile(f.cache.How) { []Path{} } else { paths } {
 		if busy != "" {
 			break
 		}
@@ -244,8 +242,15 @@ func surveyFound(plan Plan, f found, held []holds.Hold, unread bool) Surveyed ne
 // measureFound is the size of paths, which stops at a protected name when
 // the tool itself would remove them.
 func measureFound(g Guard, paths []Path, exclusive bool, c MacCache) Measured fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | clones.Clones {
-	if Acts(c.How) {
-		return try MeasureAll(g, paths, exclusive, IsCache(c.Tier))
+	try MeasureFor(g, c.How, c.Tier, paths, exclusive)
+}
+
+// MeasureFor is the size of paths that h would reclaim, as the survey and the
+// remover both take it: it stops at a protected name when h unlinks the paths,
+// or moves them from outside the owner's home.
+func MeasureFor(g Guard, h How, t Tier, paths []Path, exclusive bool) Measured fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | clones.Clones {
+	if Acts(h) || (h == ToTrash && !slices.All(paths, func(p Path) bool { inHome(g, p) })) {
+		return try MeasureAll(g, paths, exclusive, IsCache(t))
 	}
 	try MeasureNamed(paths, exclusive)
 }
@@ -260,12 +265,12 @@ func HeldBy(held []holds.Hold, p Path) string {
 	}
 }
 
-// Acts reports whether the tool itself removes what is reclaimed by h.
+// Acts reports whether the tool itself unlinks what is reclaimed by h.
 func Acts(h How) bool {
 	match h {
-	case ByPath, Contents, Trim:
+	case ByPath, Contents, Trim, Unowned:
 		true
-	case ByCommand, Held:
+	case ByCommand, ToTrash, Cull, Prune, Held:
 		false
 	}
 }
@@ -288,6 +293,29 @@ func RefusalOf(g Guard, p Path) option.Option[Refusal] needs fs.Pages {
 	}
 	option.None
 }
+
+// ByFile reports whether h takes single files below its paths and passes over
+// each one in use, so that a live session does not hold the old files of all.
+func ByFile(h How) bool {
+	match h {
+	case Cull, Prune:
+		true
+	case ByCommand, ByPath, Contents, Trim, ToTrash, Unowned, Held:
+		false
+	}
+}
+
+// RefusalFor is why p may not be reclaimed by h, as the survey and the
+// removers ask it of the disk: RefusalOf for what h unlinks and for what it
+// moves to the Trash from outside the owner's home, else Blocking.
+func RefusalFor(g Guard, h How, p Path) option.Option[Refusal] needs fs.Pages {
+	if Acts(h) || (h == ToTrash && !inHome(g, p)) { RefusalOf(g, p) } else { Blocking(g, h, p) }
+}
+
+// MayUnlink reports whether g lets c's own paths be unlinked at all. The
+// owner's own files never are: a Mac moves them to its Trash. What a Linux
+// host's trash holds is removed for good, one approved item at a time.
+func MayUnlink(g Guard, c Candidate) bool { c.Tier != UserData || (g.mac == "" && c.Rule == "trash") }
 
 // StampOf digests the identity and time of each path itself: a set whose
 // stamp changed is not the set the survey saw. A path that is gone or
@@ -314,6 +342,9 @@ func exists(p string) bool needs fs.Pages {
 	}
 	true
 }
+
+// IsGone reports whether nothing can be read at p.
+func IsGone(p string) bool needs fs.Pages { !exists(p) }
 
 func kids(dir string) []fs.DirChild needs fs.Pages {
 	fs.Pages.ReadDirEntries(dir) catch {
@@ -399,6 +430,12 @@ func touchedWithin(path string, days int, now int) bool needs fs.Pages {
 		return false
 	}
 	touched(path, top, now-days*daySeconds)
+}
+
+// wroteSince reports whether anything below the folder at path that is no
+// folder, a link too, was written at since (Unix seconds) or later.
+func wroteSince(path string, since int) bool needs fs.Pages {
+	slices.Any(kids(path), func(c fs.DirChild) bool { if isDir(c.Entry) { wroteSince(under(path, c.Name), since) } else { int(c.Entry.ModTime.UnixSeconds()) >= since } })
 }
 
 func touched(path string, e fs.Entry, since int) bool needs fs.Pages {
@@ -541,7 +578,7 @@ func staleParts(plan Plan, m MacPlan, held []holds.Hold, procs []host.Process, a
 		}
 	}
 	all.items = all.items.Append(item(MacCache{..stale, Rule: "temp-caches", What: "Tool caches in \(m.Shared.text) (\(tool.Len()))", Comes: "node, playwright and bunx make them again"}, pathsOf(tool)))
-	all.items = all.items.Append(item(MacCache{..stale, Rule: "stale-temp", What: "\(m.Shared.text) entries untouched \(m.TranscriptDays)+ days (\(rest.Len()))", Tier: UserData, Comes: "it does not: agents keep work data in temp, ask whoever made it"}, pathsOf(rest)))
+	all.items = all.items.Append(item(MacCache{..stale, Rule: "stale-temp", How: ToTrash, What: "\(m.Shared.text) entries untouched \(m.TranscriptDays)+ days (\(rest.Len()))", Tier: UserData, Comes: "it does not: agents keep work data in temp, ask whoever made it"}, pathsOf(rest)))
 }
 
 type aged { path string, at int }
@@ -620,22 +657,21 @@ func claudeUser(name string) bool { strings.HasPrefix(name, "claude-") && digits
 // webviews lists the headless Chrome profiles Bun's WebView left in the
 // user's temp folder: those no process holds and nothing changed for an
 // hour, and those held only by a headless Chrome whose parent is gone,
-// which make the item busy until that Chrome is stopped.
+// which is stopped before its profile is removed (Unowned).
 func webviews(m MacPlan, now int, procs []host.Process, stale MacCache, all mut pile[found]) needs fs.Pages {
 	let mut paths = []string{}
-	let mut orphans = []string{}
+	let mut orphans = []Lost{}
 	for c in kids(m.Temp.text) {
 		if !isDir(c.Entry) || !webviewName(c.Name) {
 			continue
 		}
 		let dir = under(m.Temp.text, c.Name)
 		let mut owned = false
-		let mut lost = []string{}
+		let mut lost = []Lost{}
 		for p in procs {
-			let line = strings.Join(p.Cmdline, " ")
-			if strings.Contains(line+" ", "--user-data-dir="+dir+" ") || strings.Contains(line+" ", "--user-data-dir="+strings.TrimPrefix(dir, "/private")+" ") {
-				if p.PPID == 1 && strings.Contains(line, "--headless") {
-					lost = lost.Append(strconv.Itoa(p.PID))
+			if RunsProfile(p, dir) {
+				if Unclaimed(p) {
+					lost = lost.Append(Lost{Pid: p.PID, StartTicks: int(p.StartTicks)})
 				} else {
 					owned = true
 				}
@@ -652,8 +688,17 @@ func webviews(m MacPlan, now int, procs []host.Process, stale MacCache, all mut 
 		paths = paths.Append(dir)
 		orphans = orphans.Concat(lost)
 	}
-	all.items = all.items.Append(found{..item(MacCache{..stale, Rule: "bun-webview", What: "Bun WebView profiles in \(m.Temp.text) (\(paths.Len()))", Comes: "each run makes its own"}, pathsOf(paths)), busy: if orphans.Len() == 0 { "" } else { "headless Chrome nobody owns, pid \(strings.Join(orphans, ", "))" }})
+	all.items = all.items.Append(item(MacCache{..stale, Rule: "bun-webview", What: "Bun WebView profiles in \(m.Temp.text) (\(paths.Len()))", How: if orphans.Len() == 0 { ByPath } else { Unowned{Lost: orphans} }, Comes: "each run makes its own"}, pathsOf(paths)))
 }
+
+// RunsProfile reports whether p was started on the Chrome profile at dir.
+func RunsProfile(p host.Process, dir string) bool {
+	let line = strings.Join(p.Cmdline, " ") + " "
+	strings.Contains(line, "--user-data-dir="+dir+" ") || strings.Contains(line, "--user-data-dir="+strings.TrimPrefix(dir, "/private")+" ")
+}
+
+// Unclaimed reports whether p is a headless browser whose parent is gone.
+func Unclaimed(p host.Process) bool { p.PPID == 1 && strings.Contains(strings.Join(p.Cmdline, " "), "--headless") }
 
 // webviewName reports whether name is `.HEX-HEX.bun-chrome`.
 func webviewName(name string) bool {
@@ -680,12 +725,14 @@ func agentParts(plan Plan, m MacPlan, all mut pile[found]) needs fs.Pages {
 	let aged = plan.Now - m.TranscriptDays*daySeconds
 	let cutoff = if m.KeepSince > 0 && m.KeepSince < aged { m.KeepSince } else { aged }
 	let projects = plan.Home.text + "/.claude/projects"
-	let byHand = Held{Reason: "the reclaim skill's prune-agent-files, for files last written before \(cutoff) (Unix seconds)"}
 	for kind in []string{"subagents", "tool-results"} {
-		let mut c = count{n: 0, bytes: 0}
-		oldAgentFiles(projects, "/"+kind+"/", cutoff, &c)
-		if c.n > 0 {
-			all.items = all.items.Append(found{..item(MacCache{..left, Rule: kind, What: if kind == "subagents" { "Claude subagent transcripts (\(c.n))" } else { "Claude tool-result spills (\(c.n))" }, How: byHand}, pathsOf([]string{projects})), given: option.Some[int]{Value: c.bytes}})
+		let old = OldAgentFiles(plan.Guard, projects, kind, cutoff)
+		let mut bytes = 0
+		for f in old {
+			bytes = bytes + f.Entry.AllocatedBytes
+		}
+		if old.Len() > 0 {
+			all.items = all.items.Append(found{..item(MacCache{..left, Rule: kind, What: if kind == "subagents" { "Claude subagent transcripts (\(old.Len()))" } else { "Claude tool-result spills (\(old.Len()))" }, How: Prune{Part: kind, Cutoff: cutoff}}, pathsOf([]string{projects})), given: option.Some[int]{Value: bytes}})
 		}
 	}
 	let mut stale = []string{}
@@ -697,7 +744,7 @@ func agentParts(plan Plan, m MacPlan, all mut pile[found]) needs fs.Pages {
 		for project in folders(mine) {
 			for session in folders(under(mine, project)) {
 				let p = under(under(mine, project), session)
-				if !touchedWithin(p, m.TranscriptDays, plan.Now) {
+				if !wroteSince(p, cutoff) {
 					stale = stale.Append(p)
 				}
 			}
@@ -705,93 +752,61 @@ func agentParts(plan Plan, m MacPlan, all mut pile[found]) needs fs.Pages {
 	}
 	all.items = all.items.Append(item(MacCache{..left, Rule: "scratchpads", What: "Claude scratchpads idle \(m.TranscriptDays)+ days (\(stale.Len()))"}, pathsOf(stale)))
 	let mut culled = count{n: 0, bytes: 0}
+	let idle = plan.Now - CullIdle
 	let roots = []string{projects, plan.Home.text + "/.codex/sessions"}
 	for r in roots {
-		inlinedImages(r, plan.Now-3600, &culled)
-	}
-	let there = slices.Filter(roots, func(r string) bool { exists(r) })
-	if there.Len() > 0 {
-		all.items = all.items.Append(found{..item(MacCache{..left, Rule: "inlined-images", What: "Images and binaries inlined in \(culled.n) transcripts", How: Held{Reason: "the reclaim skill's cull-transcript-images, which rewrites the transcripts"}, Comes: "the images do not; the text of each transcript stays"}, pathsOf(there)), given: option.Some[int]{Value: culled.bytes}, min: 55000000})
-	}
-}
-
-// oldAgentFiles counts the files below dir whose path holds part and that
-// were last written before cutoff, and their allocated bytes.
-func oldAgentFiles(dir string, part string, cutoff int, into mut count) needs fs.Pages {
-	for c in kids(dir) {
-		let p = under(dir, c.Name)
-		if isDir(c.Entry) {
-			oldAgentFiles(p, part, cutoff, into)
-		} else if strings.Contains(p, part) && int(c.Entry.ModTime.UnixSeconds()) < cutoff {
-			into.n = into.n + 1
-			into.bytes = into.bytes + c.Entry.AllocatedBytes
-		}
-	}
-}
-
-// inlinedImages counts the transcripts below dir, last written before
-// before, that hold base64 images, and the bytes of those.
-func inlinedImages(dir string, before int, into mut count) needs fs.Pages {
-	for c in kids(dir) {
-		let p = under(dir, c.Name)
-		if isDir(c.Entry) {
-			inlinedImages(p, before, into)
-		} else if strings.HasSuffix(c.Name, ".jsonl") && int(c.Entry.ModTime.UnixSeconds()) <= before {
-			let text = fs.Pages.ReadFile(p) catch {
+		for t in Transcripts(plan.Guard, r, idle) {
+			let text = fs.Pages.ReadFile(t.Path) catch {
 			case fs.NotFound, fs.Denied, fs.Failed:
 				continue
 			}
-			if !hasImage(text) {
-				continue
-			}
-			let mut held = 0
-			for line in strings.Split(text, "\n") {
-				if hasImage(line) {
-					held = held + InlinedBytes(json.Literal(line))
-				}
-			}
-			if held > 0 {
-				into.n = into.n + 1
-				into.bytes = into.bytes + held
+			let (_, n) = transcripts.Cull(text)
+			if n > 0 {
+				culled = count{n: culled.n + 1, bytes: culled.bytes + n}
 			}
 		}
 	}
+	let there = slices.Filter(roots, func(r string) bool { exists(r) })
+	if there.Len() > 0 {
+		all.items = all.items.Append(found{..item(MacCache{..left, Rule: "inlined-images", What: "Images and binaries inlined in \(culled.n) transcripts", How: Cull{Cutoff: idle}, Comes: "the images do not; the text of each transcript stays"}, pathsOf(there)), given: option.Some[int]{Value: culled.bytes}, min: 55000000})
+	}
 }
 
-func hasImage(text string) bool { strings.Contains(text, "\"base64\"") || strings.Contains(text, ";base64,") }
+// Old is a file of an agent as a walk saw it.
+type Old { Path string, Entry fs.Entry }
 
-// InlinedBytes is the base64 text v holds as images or documents: Claude's
-// image and document sources, its Read tool's file copies, and Codex's
-// data: image addresses.
-func InlinedBytes(v json.Value) int {
-	match v {
-	case json.Null, json.Boolean, json.Num, json.Str:
-		0
-	case json.Array as a:
-		let mut sum = 0
-		for x in a.Items {
-			sum = sum + InlinedBytes(x)
+// CullIdle is how long nobody wrote a transcript that may be rewritten, in
+// seconds: one written later belongs to a live session.
+let CullIdle = 3600
+
+// OldAgentFiles is every file below dir in a folder named part, last written
+// before cutoff (Unix seconds), that no line of the owner's keeps. A link is
+// itself, never what it leads to.
+func OldAgentFiles(g Guard, dir string, part string, cutoff int) []Old needs fs.Pages {
+	let mut out = pile[Old]{items: []Old{}}
+	agentFiles(g, dir, func(p string, e fs.Entry) bool { strings.Contains(p, "/\(part)/") && int(e.ModTime.UnixSeconds()) < cutoff }, &out)
+	out.items
+}
+
+// Transcripts is every transcript below dir nobody wrote since cutoff (Unix
+// seconds) and no line of the owner's keeps.
+func Transcripts(g Guard, dir string, cutoff int) []Old needs fs.Pages {
+	let mut out = pile[Old]{items: []Old{}}
+	agentFiles(g, dir, func(p string, e fs.Entry) bool { isFile(e) && strings.HasSuffix(p, ".jsonl") && int(e.ModTime.UnixSeconds()) <= cutoff }, &out)
+	out.items
+}
+
+func agentFiles(g Guard, dir string, takes func(p string, e fs.Entry) bool, out mut pile[Old]) needs fs.Pages {
+	for c in kids(dir) {
+		let p = under(dir, c.Name)
+		if KeptBelow(g, Path{text: p}) != option.None {
+			continue
 		}
-		sum
-	case json.Object as o:
-		let kind = textAt(v, "type")
-		let source = memberOf(v, "source")
-		if (kind == "image" || kind == "document") && textAt(source, "type") == "base64" && isText(memberOf(source, "data")) {
-			return textAt(source, "data").Len()
+		if isDir(c.Entry) {
+			agentFiles(g, p, takes, out)
+		} else if takes(p, c.Entry) {
+			out.items = out.items.Append(Old{Path: p, Entry: c.Entry})
 		}
-		let copy = textAt(memberOf(v, "file"), "base64")
-		if kind == "image" && copy != "" {
-			return copy.Len()
-		}
-		let address = textAt(v, "image_url")
-		if kind == "input_image" && strings.HasPrefix(address, "data:") {
-			return address.Len()
-		}
-		let mut sum = 0
-		for m in o.Members {
-			sum = sum + InlinedBytes(m.Value)
-		}
-		sum
 	}
 }
 
@@ -833,6 +848,9 @@ func textAt(v json.Value, key string) string {
 // work workspace or a checkout in a hidden folder, whose Base is what it
 // was cloned from.
 type checkout { path string, copy bool, rift bool, base string }
+
+// afterMerge is what a removed workspace costs, and where its bytes go.
+let afterMerge = "it does not: name it only once its work is merged; it moves to the tool's own trash, whose space frees at "
 
 let riftTrash = ".trash"
 let workTrash = ".work-trash"
@@ -1001,11 +1019,11 @@ func codeParts(plan Plan, m MacPlan, held []holds.Hold, all mut pile[found]) nee
 			if repo.copy {
 				let what = "\(name) (\(gitSays(repo.path)))"
 				let c = if repo.base != "" {
-					MacCache{..owners, Rule: "work-workspace", Category: "rifts", What: what, How: Held{Reason: "work rm \(filepath.Base(repo.path)) (from \(tilde(repo.base))), after its work is merged; the space frees at work gc"}}
+					MacCache{..owners, Rule: "work-workspace", Category: "rifts", What: what, How: ByCommand{Argv: []string{"work", "rm", filepath.Base(repo.path)}, Dir: repo.base}, Comes: afterMerge + "work gc"}
 				} else if repo.rift {
-					MacCache{..owners, Rule: "rift", Category: "rifts", What: what, How: Held{Reason: "rift remove, after its work is merged; the space frees at rift gc"}}
+					MacCache{..owners, Rule: "rift", Category: "rifts", What: what, How: ByCommand{Argv: []string{"rift", "remove"}, Dir: repo.path}, Comes: afterMerge + "rift gc"}
 				} else {
-					MacCache{..owners, Rule: "worktree", Category: "worktrees", What: what, How: Held{Reason: "git worktree remove, after its work is merged"}}
+					MacCache{..owners, Rule: "worktree", Category: "worktrees", What: what, How: ByCommand{Argv: []string{"git", "-C", repo.path, "worktree", "remove", repo.path}, Dir: ""}, Comes: "it does not: name it only once its work is merged; git keeps one with changes"}
 				}
 				all.items = all.items.Append(found{..item(c, pathsOf([]string{repo.path})), idle: idle})
 				continue
@@ -1014,7 +1032,7 @@ func codeParts(plan Plan, m MacPlan, held []holds.Hold, all mut pile[found]) nee
 				all.items = all.items.Append(found{..item(MacCache{..build, Rule: "build-output", Category: "build output", What: "\(name): build output idle \(m.BuildDays)+ days", Comes: "the next build makes it again"}, pathsOf(buildFolders(repo.path, m.BuildDays, plan.Now))), idle: idle})
 			}
 			for dir in ignoredData(repo.path) {
-				all.items = all.items.Append(found{..item(MacCache{..owners, Rule: "ignored-data", Category: "ignored data", What: "\(tilde(dir)): ignored by git", How: Held{Reason: "move to the Trash, item by item: ask what it is"}}, pathsOf([]string{dir})), idle: daysSince(newest(dir, 2), plan.Now), min: m.LeastLoose})
+				all.items = all.items.Append(found{..item(MacCache{..owners, Rule: "ignored-data", Category: "ignored data", What: "\(tilde(dir)): ignored by git", How: ToTrash, Comes: "the owner puts it back from the Trash: ask what it is first"}, pathsOf([]string{dir})), idle: daysSince(newest(dir, 2), plan.Now), min: m.LeastLoose})
 			}
 			if idle >= m.IdleDays && !busy {
 				let mut dirs = pile[string]{items: []string{}}
@@ -1027,9 +1045,9 @@ func codeParts(plan Plan, m MacPlan, held []holds.Hold, all mut pile[found]) nee
 		for t in bins.items {
 			let n = folders(t.path).Len()
 			let c = if t.work {
-				MacCache{..owners, Rule: "work-trash", Category: "work trash", What: "\(tilde(t.path)): \(n) removed workspaces", How: Held{Reason: "work gc -older 24h (from \(tilde(filepath.Dir(filepath.Dir(filepath.Dir(t.path)))))/\(filepath.Base(filepath.Dir(t.path)))); removed workspaces can hold unpushed work: ask"}}
+				MacCache{..owners, Rule: "work-trash", Category: "work trash", What: "\(tilde(t.path)): \(n) removed workspaces", How: ByCommand{Argv: []string{"work", "gc", "-older", "24h"}, Dir: filepath.Dir(filepath.Dir(filepath.Dir(t.path))) + "/" + filepath.Base(filepath.Dir(t.path))}, Comes: "it does not: removed workspaces can hold unpushed work, ask; those of the last day stay"}
 			} else {
-				MacCache{..owners, Rule: "rift-trash", Category: "rift trash", What: "\(tilde(t.path)): \(n) removed Rifts", How: Held{Reason: "rift gc (empties the trash of every repo); removed Rifts can hold unpushed work: ask"}}
+				MacCache{..owners, Rule: "rift-trash", Category: "rift trash", What: "\(tilde(t.path)): \(n) removed Rifts", How: ByCommand{Argv: []string{"rift", "gc"}, Dir: ""}, Comes: "it does not: rift gc empties the trash of every repo, and removed Rifts can hold unpushed work, ask"}
 			}
 			all.items = all.items.Append(found{..item(c, pathsOf([]string{t.path})), idle: daysSince(modOf(t.path), plan.Now)})
 		}
@@ -1057,7 +1075,7 @@ func looseFolders(m MacPlan, repos []string, owners MacCache, tilde func(p strin
 				if isStore(p) || holdsRepo || p == root.text {
 					continue
 				}
-				all.items = all.items.Append(found{..item(MacCache{..owners, Rule: "loose-folder", Category: "loose folders", What: "\(tilde(p)): not a checkout", How: Held{Reason: "move to the Trash, item by item"}}, pathsOf([]string{p})), idle: daysSince(newest(p, 2), now), min: m.LeastLoose})
+				all.items = all.items.Append(found{..item(MacCache{..owners, Rule: "loose-folder", Category: "loose folders", What: "\(tilde(p)): not a checkout", How: ToTrash, Comes: "the owner puts it back from the Trash"}, pathsOf([]string{p})), idle: daysSince(newest(p, 2), now), min: m.LeastLoose})
 			}
 		}
 	}
@@ -1085,7 +1103,7 @@ func toolParts(plan Plan, all mut pile[found]) needs fs.Pages | tools.Tools {
 	case json.Null, json.Boolean, json.Num, json.Str, json.Array:
 	}
 	let there = slices.Filter(dead, func(p string) bool { exists(p) })
-	all.items = all.items.Append(item(MacCache{..xcode, Rule: "dead-simulators", What: "Unavailable simulators (\(dead.Len()))", How: ByCommand{Argv: []string{"xcrun", "simctl", "delete", "unavailable"}}, Comes: "they do not, with their apps and data"}, pathsOf(there)))
+	all.items = all.items.Append(item(MacCache{..xcode, Rule: "dead-simulators", What: "Unavailable simulators (\(dead.Len()))", How: ByCommand{Argv: []string{"xcrun", "simctl", "delete", "unavailable"}, Dir: ""}, Comes: "they do not, with their apps and data"}, pathsOf(there)))
 	let mut names = []string{}
 	let mut bytes = 0
 	for l in strings.Split(tools.Said([]string{"xcrun", "simctl", "runtime", "list"}), "\n") {
@@ -1105,11 +1123,11 @@ func toolParts(plan Plan, all mut pile[found]) needs fs.Pages | tools.Tools {
 	let docker = MacCache{..xcode, Category: "docker", Tier: Costly}
 	for l in strings.Split(tools.Said([]string{"docker", "system", "df"}), "\n") {
 		let c = if strings.HasPrefix(l, "Images") {
-			MacCache{..docker, Rule: "docker-images", What: "Docker images no container uses", How: ByCommand{Argv: []string{"docker", "image", "prune", "-a"}}, Comes: "pulled or built again on the next run"}
+			MacCache{..docker, Rule: "docker-images", What: "Docker images no container uses", How: ByCommand{Argv: []string{"docker", "image", "prune", "-f", "-a"}, Dir: ""}, Comes: "pulled or built again on the next run"}
 		} else if strings.HasPrefix(l, "Build Cache") {
-			MacCache{..docker, Rule: "docker-build-cache", What: "Docker build cache", How: ByCommand{Argv: []string{"docker", "builder", "prune", "-a"}}, Comes: "the next image build runs cold"}
+			MacCache{..docker, Rule: "docker-build-cache", What: "Docker build cache", How: ByCommand{Argv: []string{"docker", "builder", "prune", "-f", "-a"}, Dir: ""}, Comes: "the next image build runs cold"}
 		} else if strings.HasPrefix(l, "Local Volumes") {
-			MacCache{..docker, Rule: "docker-volumes", What: "Docker volumes no container uses", Tier: UserData, How: ByCommand{Argv: []string{"docker", "volume", "prune"}}, Comes: "it does not: a volume can hold a database, ask per volume"}
+			MacCache{..docker, Rule: "docker-volumes", What: "Docker volumes no container uses", Tier: UserData, How: ByCommand{Argv: []string{"docker", "volume", "prune", "-f"}, Dir: ""}, Comes: "it does not: a volume can hold a database, ask per volume"}
 		} else {
 			continue
 		}
@@ -1164,7 +1182,7 @@ func personalParts(plan Plan, all mut pile[found]) needs fs.Pages {
 		let mut files = pile[string]{items: []string{}}
 		bigFiles(plan.Home.text+"/"+name, 500*mebibyte, &files)
 		for f in files.items {
-			let c = MacCache{Rule: "big-file", Category: "big files", What: "~" + strings.TrimPrefix(f, plan.Home.text), Roots: []string{}, Tier: UserData, How: Held{Reason: "move to the Trash, item by item"}, Running: NotAsked, Comes: if installer(f) { "an installer: check its app is installed" } else { "it does not" }}
+			let c = MacCache{Rule: "big-file", Category: "big files", What: "~" + strings.TrimPrefix(f, plan.Home.text), Roots: []string{}, Tier: UserData, How: ToTrash, Running: NotAsked, Comes: if installer(f) { "an installer: check its app is installed" } else { "it does not" }}
 			all.items = all.items.Append(found{..item(c, pathsOf([]string{f})), idle: daysSince(modOf(f), plan.Now)})
 		}
 	}
@@ -1187,6 +1205,9 @@ func sampleMac(home string, tmp string, c Config, days int) Plan {
 	let m = MacPlan{Roots: []Path{Path{text: home + "/Developer"}}, IdleDays: 30, BuildDays: 2, TranscriptDays: 7, KeepSince: 0, Shared: Path{text: tmp}, Temp: Path{text: home + "/T"}, Jobs: 1, Least: 1, LeastLoose: 1}
 	NewMacPlan(Path{text: home}, Path{text: home + "/T"}, c, []Path{}, 40, 5, 2000+days*daySeconds, m)
 }
+
+// SampleMac is sampleMac with no config, for the laws of the removers.
+func SampleMac(home string, tmp string, days int) Plan { sampleMac(home, tmp, EmptyConfig(), days) }
 
 // ruleOf is the candidate of s with rule and, when path is not empty, that
 // path in it.
@@ -1226,7 +1247,7 @@ law MacRulesWaitTheirDays(days int, under bool, text string) {
 	let plan = sampleMac(home, tmp, EmptyConfig(), d)
 	let since = match plan.Mac {
 	case option.Some[MacPlan] as m:
-		!lists(SurveyHome(h, Plan{..plan, Mac: option.Some[MacPlan]{Value: MacPlan{..m.Value, KeepSince: 1}}}), "subagents", "")
+		!lists(SurveyHome(h, Plan{..plan, Mac: option.Some[MacPlan]{Value: MacPlan{..m.Value, KeepSince: 1}}}), "subagents", "") && !lists(SurveyHome(h, Plan{..plan, Mac: option.Some[MacPlan]{Value: MacPlan{..m.Value, KeepSince: 1}}}), "scratchpads", "")
 	case option.None:
 		false
 	}
@@ -1248,11 +1269,12 @@ func tiersHold(s Surveyed) bool {
 	true
 }
 
-// waysHold reports whether only the tool's own ways act: a workspace and a
-// model are named with how their owner frees them, npm's cache with npm's
-// command, and gradle's cache is removed.
+// waysHold reports whether each item goes the way the skill takes it: a
+// workspace, npm's cache and Docker's images by their tool's own command, a
+// loose folder to the Trash, gradle's cache by its path, and a model and what
+// is in the Trash not at all.
 func waysHold(s Surveyed) bool {
-	for want in [](string, string){("npm-cache", "npm cache clean"), ("gradle", "remove: "), ("trash", "empty: "), ("work-workspace", "keep: work rm w"), ("ai-models", "keep: ollama rm"), ("docker-images", "run: docker image prune")} {
+	for want in [](string, string){("npm-cache", "npm cache clean"), ("gradle", "remove: "), ("trash", "keep: empty it in Finder"), ("loose-folder", "move to the Trash: "), ("work-workspace", "run: work rm w (in "), ("ai-models", "keep: ollama rm"), ("docker-images", "run: docker image prune")} {
 		let (rule, says) = want
 		match ruleOf(s, rule, "") {
 		case option.Some[Candidate] as c:
@@ -1361,9 +1383,35 @@ law ToolsWordsRead(n int) {
 	let docker = DockerBytes("Images   12  3  21.4GB    \(k).5GB (70%)") == k*1000000000+500000000 && DockerBytes("Build Cache 80 0 3GB \(k)kB") == k*1000 && DockerBytes("Images") == 0
 	let runtime = gigabytesIn("iOS 18.1 (22B83) - 3333 (Ready) (\(k).0G)") == k*1073741824 && gigabytesIn("iOS 18.1 (22B83)") == 0
 	let data = strings.Repeat("A", k)
-	let images = InlinedBytes(json.Literal("{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"data\":\"\(data)\"}},{\"type\":\"input_image\",\"image_url\":\"data:\(data)\"},{\"type\":\"image\",\"file\":{\"base64\":\"\(data)\"}},{\"type\":\"text\",\"text\":\"\(data)\"}]}")) == 3*k+5
+	let images = imageBytes(("{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"data\":\"\(data)\"}},{\"type\":\"input_image\",\"image_url\":\"data:\(data)\"},{\"type\":\"image\",\"file\":{\"base64\":\"\(data)\"}},{\"type\":\"text\",\"text\":\"\(data)\"}]}")) == 3*k+5
 	let bun = Says{Word: "bun", Then: []string{"install", "add", "i"}}
 	let running = Runs(bun, []string{"node x", "/opt/bin/bun install"}) != "" && Runs(bun, []string{"bun run installer", "ebun install", "bun installed"}) == "" && Runs(Says{Word: "uv", Then: []string{}}, []string{"uvx tool"}) != "" && Runs(Mentions{Text: "gradledaemon"}, []string{"java GradleDaemon 8"}) != "" && Runs(NotAsked, []string{"x"}) == ""
 	let names = TempCache("bunx-501-cowsay@latest") && TempCache("v8-compile-cache-501") && TempCache("jiti") && !TempCache("bunx-x-y") && !TempCache("jiti2") && webviewName(".18f-3a.bun-chrome") && !webviewName(".fresh-1.bun-chrome") && !webviewName("18f-3a.bun-chrome")
 	docker && runtime && images && running && names
+}
+
+func imageBytes(line string) int {
+	let (_, n) = transcripts.CullLine(line)
+	n
+}
+
+// EveryWayIsSaved: the plan of a Mac holds each item's way as the survey named
+// it, whatever way that is, with all it needs: an apply reads its plan back.
+law EveryWayIsSaved(cutoff int, pid int, text string) {
+	let h = memory.NewMacHome("/Users/u", "/private/tmp", text) catch {
+	case memory.Broken:
+		return false
+	}
+	let s = SurveyHome(h, sampleMac("/Users/u", "/private/tmp", EmptyConfig(), 365))
+	let ways = []How{ByCommand{Argv: []string{"a", text}, Dir: "/d"}, ByPath, Contents, Trim{Cutoff: cutoff}, ToTrash, Cull{Cutoff: cutoff}, Prune{Part: "subagents", Cutoff: cutoff}, Unowned{Lost: []Lost{Lost{Pid: pid, StartTicks: cutoff}}}, Held{Reason: text}}
+	let mut all = []Candidate{}
+	for i, c in s.Candidates {
+		all = all.Append(if i < ways.Len() { Candidate{..c, How: ways[i]} } else { c })
+	}
+	let changed = Surveyed{..s, Candidates: all}
+	let back = Restore(Saved{Report: ReportOf(changed), Config: "c", MadeUnix: 1}) catch {
+	case BadPlan:
+		return false
+	}
+	all.Len() > ways.Len() && slices.All(all, func(c Candidate) bool { slices.Any(back.Candidates, func(d Candidate) bool { d.ID == c.ID && d.How == c.How && d.Target == c.Target && d.Tier == c.Tier }) })
 }

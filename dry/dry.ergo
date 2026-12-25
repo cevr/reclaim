@@ -13,16 +13,8 @@ type Remover {} implements reclaim.Remover, reclaim.Stopper, reclaim.Gauge
 // NewRemover is the dry run.
 func NewRemover() Remover { Remover }
 
-// Remove is what c's way would do, as a dry run reports it: a command is
-// not this tool's to run, so an apply would skip it.
-func Remove(_ Remover, c reclaim.Candidate) reclaim.Outcome {
-	match c.How {
-	case reclaim.ByCommand:
-		reclaim.Skipped{Why: reclaim.ByHand(c)}
-	case reclaim.ByPath, reclaim.Contents, reclaim.Trim, reclaim.Held:
-		reclaim.WouldRemove{Action: reclaim.ActionOf(c)}
-	}
-}
+// Remove is what c's way would do, as a dry run reports it.
+func Remove(_ Remover, c reclaim.Candidate) reclaim.Outcome { reclaim.WouldRemove{Action: reclaim.ActionOf(c)} }
 
 // Stop is what stopping c would do, as a dry run reports it.
 func Stop(_ Remover, c reclaim.Candidate) reclaim.Outcome { reclaim.WouldRemove{Action: reclaim.ActionOf(c)} }
@@ -58,7 +50,7 @@ law DryChangesNothing(n int, text string) {
 	for r in receipt.Results {
 		match r.Outcome {
 		case reclaim.WouldRemove:
-		case reclaim.Removed, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke:
+		case reclaim.Removed, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool:
 			dry = false
 		}
 	}

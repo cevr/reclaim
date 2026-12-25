@@ -1,0 +1,61 @@
+// Package ways is the reclaim.Remover of a whole host: it gives each approved
+// item to the one remover its way names, and no item to two.
+
+import github.com/cevr/reclaim/reclaim
+
+// Remover holds a remover for each way: Disk unlinks, Trash moves the owner's
+// own files, Command runs the owning tool, Agents rewrites and prunes agent
+// files, Unowned stops what nobody owns first.
+type Remover {
+	Disk    reclaim.Remover,
+	Trash   reclaim.Remover,
+	Command reclaim.Remover,
+	Agents  reclaim.Remover,
+	Unowned reclaim.Remover,
+} implements reclaim.Remover
+
+// Remove is c's outcome by the remover of its way.
+func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
+	match c.How {
+	case reclaim.ByPath, reclaim.Contents, reclaim.Trim:
+		r.Disk.Remove(c)
+	case reclaim.ToTrash:
+		r.Trash.Remove(c)
+	case reclaim.ByCommand:
+		r.Command.Remove(c)
+	case reclaim.Cull, reclaim.Prune:
+		r.Agents.Remove(c)
+	case reclaim.Unowned:
+		r.Unowned.Remove(c)
+	case reclaim.Held as h:
+		reclaim.Skipped{Why: h.Reason}
+	}
+}
+
+// named is a remover that answers with its own name.
+type named { name string } implements reclaim.Remover
+
+func Remove(n named, _ reclaim.Candidate) reclaim.Outcome { reclaim.Skipped{Why: n.name} }
+
+// EachWayHasOneRemover: an item goes to the remover of its way and to no other,
+// so what is the owner's own never meets the one that unlinks.
+law EachWayHasOneRemover(cutoff int, reason string) {
+	let r = Remover{Disk: named{name: "disk"}, Trash: named{name: "trash"}, Command: named{name: "command"}, Agents: named{name: "agents"}, Unowned: named{name: "unowned"}}
+	let pairs = [](reclaim.How, string){
+		(reclaim.ByPath, "disk"),
+		(reclaim.Contents, "disk"),
+		(reclaim.Trim{Cutoff: cutoff}, "disk"),
+		(reclaim.ToTrash, "trash"),
+		(reclaim.ByCommand{Argv: []string{reason}, Dir: ""}, "command"),
+		(reclaim.Cull{Cutoff: cutoff}, "agents"),
+		(reclaim.Prune{Part: "subagents", Cutoff: cutoff}, "agents"),
+		(reclaim.Unowned{Lost: []reclaim.Lost{}}, "unowned"),
+		(reclaim.Held{Reason: reason}, reason),
+	}
+	let mut ok = true
+	for (how, want) in pairs {
+		let c = reclaim.Candidate{ID: "x", Rule: "x", Target: reclaim.Trees{Paths: []reclaim.Path{}, Size: reclaim.Size{Allocated: 0, Own: 0, Method: reclaim.Blocks, Files: 0}, Stamp: ""}, Tier: reclaim.UserData, How: how, Why: "", Note: reclaim.NoNote()}
+		ok = ok && r.Remove(c) == reclaim.Skipped{Why: want}
+	}
+	ok
+}

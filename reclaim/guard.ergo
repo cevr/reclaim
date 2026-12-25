@@ -180,6 +180,79 @@ func Reserved(g Guard, p Path) option.Option[Refusal] {
 	option.None
 }
 
+// agentPlaces are the folders of a home whose transcripts Cull rewrites and
+// whose old files Prune removes: nothing else of an agent's folder is open,
+// and to nothing but those two ways.
+let agentPlaces = []string{".claude/projects", ".codex/sessions"}
+
+// Blocking is why g keeps p from what h would do to it. What h unlinks passes
+// the whole guard (Protects); what a tool's own command removes, or nobody
+// does, passes the owner's own lines (Reserved); what moves to the Trash
+// whole, and can be put back, may lie in the owner's source folders but in no
+// other protected place; Cull and Prune take only the agents' own places.
+func Blocking(g Guard, h How, p Path) option.Option[Refusal] {
+	match h {
+	case ByPath, Contents, Trim, Unowned:
+		Protects(g, p)
+	case ByCommand, Held:
+		Reserved(g, p)
+	case ToTrash:
+		if inHome(g, p) { unmovable(g, p) } else { Protects(g, p) }
+	case Cull, Prune:
+		notAgents(g, p)
+	}
+}
+
+// inHome reports whether p lies strictly inside the home of a Mac's guard.
+func inHome(g Guard, p Path) bool { g.mac != "" && p.text != g.mac && Within(p.text, g.mac) }
+
+// unmovable is why p, in the owner's home, may not go to the Trash.
+func unmovable(g Guard, p Path) option.Option[Refusal] {
+	let q = p.text
+	for e in g.trees {
+		if Within(e, q) || (Within(q, e) && !slices.Contains(g.code, e)) {
+			return option.Some[Refusal]{Value: Refusal{Path: q, Entry: e, Why: "never-touch \(e)"}}
+		}
+	}
+	if strings.Contains(q+"/", ".photoslibrary/") {
+		return option.Some[Refusal]{Value: Refusal{Path: q, Entry: "a Photos library", Why: "never-touch a Photos library"}}
+	}
+	match named(g, q) {
+	case option.Some[Refusal] as hit:
+		hit
+	case option.None:
+		Reserved(g, p)
+	}
+}
+
+// notAgents is why p is no place of the agents that Cull and Prune take. A
+// line on something below p keeps that and not the rest (KeptBelow).
+func notAgents(g Guard, p Path) option.Option[Refusal] {
+	let q = p.text
+	if g.mac == "" || !slices.Any(agentPlaces, func(a string) bool { q == g.mac+"/"+a }) {
+		return option.Some[Refusal]{Value: Refusal{Path: q, Entry: q, Why: "not a folder agents keep transcripts in"}}
+	}
+	KeptBelow(g, p)
+}
+
+// KeptBelow is why the owner keeps q itself or a folder above it: a never
+// line, or a path a session keeps. Unlike Reserved it says nothing of what
+// lies below q, for a way that looks at every file on its own.
+func KeptBelow(g Guard, p Path) option.Option[Refusal] {
+	let q = p.text
+	for e in g.nevers {
+		if Within(q, e) {
+			return option.Some[Refusal]{Value: Refusal{Path: q, Entry: e, Why: "never-touch \(e)"}}
+		}
+	}
+	for e in g.kept {
+		if Within(q, e) {
+			return option.Some[Refusal]{Value: Refusal{Path: q, Entry: e, Why: "kept by a session (keep.d)"}}
+		}
+	}
+	option.None
+}
+
 // opened reports whether q is a config cache line's folder or inside it.
 func opened(g Guard, q string) bool {
 	for k in g.caches {
@@ -242,6 +315,11 @@ func Protects(g Guard, p Path) option.Option[Refusal] {
 			return option.Some[Refusal]{Value: Refusal{Path: q, Entry: e, Why: "kept by a session (keep.d)"}}
 		}
 	}
+	named(g, q)
+}
+
+// named is g's refusal of a path with a protected name in it.
+func named(g Guard, q string) option.Option[Refusal] {
 	for seg in strings.Split(q, "/") {
 		for n in g.names {
 			if seg == n || (n == ".env" && strings.HasPrefix(seg, ".env.")) {
@@ -325,3 +403,38 @@ func refusedText(g Guard, text string) bool {
 	}
 	Forbids(g, p)
 }
+
+// EachWayHasItsPlaces: a move to the Trash may take a folder of the owner's
+// source and nothing else the guard protects, not a folder that holds one, a
+// Photos library or a key; a cull and a prune take the two folders agents write
+// their transcripts in, and no other; the paths a tool's command removes pass
+// the owner's own lines; and one of those lines stops every way, a line below
+// an agents' folder keeping its own part alone.
+law EachWayHasItsPlaces(name string, k uint8) {
+	let home = Path{text: "/Users/u"}
+	let clean = "n" + strings.ReplaceAll(strings.ToValidUTF8(name, ""), "/", "")
+	let loose = "/Users/u/Developer/\(clean)"
+	let g = MacGuard(home, EmptyConfig(), []Path{})
+	let agent = "/Users/u/" + agentPlaces[int(k)%agentPlaces.Len()]
+	let below = agent + "/" + clean
+	let mut ok = !stops(g, ToTrash, "/Users/u/Developer/loose") && !stops(g, ToTrash, "/private/tmp/left") && stops(g, ByPath, "/Users/u/Developer/loose") && !stops(g, ByCommand{Argv: []string{"x"}, Dir: ""}, "/Users/u/Developer/loose")
+	for p in []string{"/", "/Users", "/Users/u", "/Users/u/Developer", "/Users/u/Library", "/Users/u/.ssh", "/Users/u/.ssh/x", "/Users/u/.claude", "/Users/v/x", "/usr/lib/x", "/Users/u/Pictures/P.photoslibrary/o", "/Users/u/Developer/app/.env"} {
+		ok = ok && stops(g, ToTrash, p)
+	}
+	for h in []How{Cull{Cutoff: 1}, Prune{Part: "subagents", Cutoff: 1}} {
+		ok = ok && !stops(g, h, agent) && !stops(keeping(home, []Path{Path{text: below}}), h, agent) && KeptBelow(keeping(home, []Path{Path{text: below}}), Path{text: below}) != option.None && stops(keeping(home, []Path{Path{text: agent}}), h, agent)
+		for p in []string{"/Users/u/.claude", below, loose, "/Users/u/.codex", "/Users/u"} {
+			ok = ok && stops(g, h, p)
+		}
+		ok = ok && stops(NewGuard(home, EmptyConfig(), []Path{}), h, agent)
+	}
+	let kept = keeping(home, []Path{Path{text: loose + "/in"}})
+	for h in []How{ToTrash, ByPath, Contents, ByCommand{Argv: []string{"x"}, Dir: ""}, Unowned{Lost: []Lost{}}} {
+		ok = ok && stops(kept, h, loose)
+	}
+	ok
+}
+
+func keeping(home Path, kept []Path) Guard { MacGuard(home, EmptyConfig(), kept) }
+
+func stops(g Guard, h How, p string) bool { Blocking(g, h, Path{text: p}) != option.None }

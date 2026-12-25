@@ -1,14 +1,20 @@
 import filepath
 import option
 import slices
+import strings
 
 // Outcome is what applying one approved candidate did: removed it (a
 // tree, with the bytes and files it held as measured from the tree itself
 // at its removal; a process stopped holds none), would have (a dry run,
 // with the action it names), found it changed since the survey (Stale,
 // untouched, with why), refused it (the guard), skipped it (a way this
-// remover does not take), or failed with the host's reason.
-type Outcome = Removed{Own int, Allocated int, Files int} | WouldRemove{Action string} | Stale{Why string} | Blocked{Refusal Refusal} | Skipped{Why string} | Broke{Reason string}
+// remover does not take), or failed with the host's reason. Trashed says
+// where in the Trash each of the item's paths is now, in their order: its
+// bytes are not free until the owner empties the Trash. Ran says the owning
+// tool's command did it: what that freed only the volume says. NoTrash and
+// NoTool are the refusals of an item whose volume has no Trash and of one
+// whose tool is not installed; nothing was touched.
+type Outcome = Removed{Own int, Allocated int, Files int} | Trashed{To []string, Allocated int, Files int} | Ran{Command string, Said string} | NoTrash{Path string, Why string} | NoTool{Tool string} | WouldRemove{Action string} | Stale{Why string} | Blocked{Refusal Refusal} | Skipped{Why string} | Broke{Reason string}
 
 // Result is one candidate's outcome and the bytes the survey expected
 // removing it frees (its exclusive bytes, by FS-OWN).
@@ -27,8 +33,9 @@ type Mark = Accounted{} | Moved{By int}
 
 // VolumeGain is one volume's gain over the whole apply, read once before
 // the first removal and once after the last, with the bytes the apply
-// removed from it and the mark that compares the two.
-type VolumeGain { Volume string, Gained int, Removed int, Allocated int, Mark Mark }
+// removed from it and the mark that compares the two. Before and After are
+// its free bytes.
+type VolumeGain { Volume string, Before int, After int, Gained int, Removed int, Allocated int, Mark Mark }
 
 // Receipt is what Apply did: one Result per approved candidate, and each
 // volume's gain over the apply when the Gauge reads it.
@@ -67,20 +74,18 @@ func Apply(a Approved, g Guard, measure bool) Receipt needs Remover | Stopper | 
 	let mut at = Map[string, string]{}
 	if measure {
 		for c in a.picks {
-			for i, p in PathsOf(c) {
-				if i > 0 {
-					break
+			let dir = placeOf(g, c)
+			if dir == "" || at.Get(dir) != option.None {
+				continue
+			}
+			match Gauge.FreeBytes(dir) {
+			case option.Some[Free] as f:
+				at[dir] = f.Value.Volume
+				if !slices.Contains(volumes, f.Value.Volume) {
+					volumes = volumes.Append(f.Value.Volume)
+					before[f.Value.Volume] = f.Value.Bytes
 				}
-				let dir = filepath.Dir(p.text)
-				match Gauge.FreeBytes(dir) {
-				case option.Some[Free] as f:
-					at[dir] = f.Value.Volume
-					if !slices.Contains(volumes, f.Value.Volume) {
-						volumes = volumes.Append(f.Value.Volume)
-						before[f.Value.Volume] = f.Value.Bytes
-					}
-				case option.None:
-				}
+			case option.None:
 			}
 		}
 	}
@@ -92,7 +97,7 @@ func Apply(a Approved, g Guard, measure bool) Receipt needs Remover | Stopper | 
 		let paths = PathsOf(c)
 		let mut blocked = false
 		for p in paths {
-			match Protects(g, p) {
+			match Blocking(g, c.How, p) {
 			case option.Some[Refusal] as hit:
 				if !blocked {
 					results = results.Append(Result{..r, Outcome: Blocked{Refusal: hit.Value}})
@@ -107,19 +112,25 @@ func Apply(a Approved, g Guard, measure bool) Receipt needs Remover | Stopper | 
 		match c.Target {
 		case Tree, Trees:
 			let outcome = Remover.Remove(c)
+			let place = placeOf(g, c)
 			match outcome {
+			case Trashed, Ran:
+				match at.Get(place) {
+				case option.Some[string] as v:
+					after[v.Value] = place
+				case option.None:
+				}
 			case Removed as x:
-				let dir = if paths.Len() == 0 { "" } else { filepath.Dir(paths[0].text) }
-				match at.Get(dir) {
+				match at.Get(place) {
 				case option.Some[string] as v:
 					removed[v.Value] = maps0(removed, v.Value) + x.Own
 					allocated[v.Value] = maps0(allocated, v.Value) + x.Allocated
-					after[v.Value] = dir
+					after[v.Value] = place
 				case option.None:
 				}
-			case WouldRemove, Stale, Blocked, Skipped, Broke:
+			case WouldRemove, Stale, Blocked, Skipped, Broke, NoTrash, NoTool:
 			}
-			results = results.Append(Result{..r, Outcome: outcome, Expected: ownOf(c)})
+			results = results.Append(Result{..r, Outcome: outcome, Expected: if c.How == ToTrash { 0 } else { ownOf(c) }})
 		case Proc:
 			results = results.Append(Result{..r, Outcome: Stopper.Stop(c)})
 		}
@@ -134,19 +145,28 @@ func Apply(a Approved, g Guard, measure bool) Receipt needs Remover | Stopper | 
 		}
 		match Gauge.FreeBytes(dir) {
 		case option.Some[Free] as f:
-			gains = gains.Append(GainOf(v, f.Value.Bytes-maps0(before, v), maps0(removed, v), maps0(allocated, v)))
+			gains = gains.Append(GainOf(v, maps0(before, v), f.Value.Bytes, maps0(removed, v), maps0(allocated, v)))
 		case option.None:
 		}
 	}
 	Receipt{Results: results, Volumes: gains}
 }
 
-// GainOf is a volume's gain gained against the removed exclusive and
+// GainOf is a volume's gain from before to after free bytes against the removed exclusive and
 // allocated bytes of the apply: Accounted when removed <= gained <=
 // allocated, else Moved by how far it lies past the nearer bound.
-func GainOf(volume string, gained int, removed int, allocated int) VolumeGain {
+func GainOf(volume string, before int, after int, removed int, allocated int) VolumeGain {
+	let gained = after - before
 	let mark = if gained < removed { Moved{By: gained - removed} } else if gained > allocated { Moved{By: gained - allocated} } else { Accounted }
-	VolumeGain{Volume: volume, Gained: gained, Removed: removed, Allocated: allocated, Mark: mark}
+	VolumeGain{Volume: volume, Before: before, After: after, Gained: gained, Removed: removed, Allocated: allocated, Mark: mark}
+}
+
+// placeOf is the folder whose volume c's removal is measured on: that of its
+// first path, and the owner's home for what a tool removes without naming a
+// path ("" on a host that has none in its guard).
+func placeOf(g Guard, c Candidate) string {
+	let paths = PathsOf(c)
+	if paths.Len() == 0 { g.mac } else { filepath.Dir(paths[0].text) }
 }
 
 func maps0(m Map[string, int], k string) int {
@@ -162,7 +182,15 @@ func maps0(m Map[string, int], k string) int {
 func ActionOf(c Candidate) string {
 	match c.How {
 	case ByCommand as b:
-		"run: \(joinArgs(b.Argv))"
+		"run: \(strings.Join(b.Argv, " "))\(if b.Dir == "" { "" } else { " (in \(b.Dir))" })"
+	case ToTrash:
+		"move to the Trash: \(listed(PathsOf(c)))"
+	case Cull as x:
+		"cull: the inline images of the transcripts last written before \(x.Cutoff) in \(listed(PathsOf(c))), whose text stays"
+	case Prune as x:
+		"remove: the files in \(x.Part) folders last written before \(x.Cutoff) in \(listed(PathsOf(c)))"
+	case Unowned as x:
+		"stop: \(pidsOf(x.Lost)), a headless Chrome nobody owns, then remove: \(listed(PathsOf(c)))"
 	case ByPath:
 		match c.Target {
 		case Tree as t:
@@ -195,17 +223,13 @@ func ActionOf(c Candidate) string {
 	}
 }
 
-func joinArgs(argv []string) string {
-	let mut s = ""
-	for i, a in argv {
-		s = if i == 0 { a } else { s + " " + a }
+func pidsOf(lost []Lost) string {
+	let mut out = []string{}
+	for l in lost {
+		out = out.Append("pid \(l.Pid)")
 	}
-	s
+	strings.Join(out, ", ")
 }
-
-// ByHand says who runs c's command: this tool runs no other program that
-// removes, so the agent does.
-func ByHand(c Candidate) string { "not removed: \(ActionOf(c))" }
 
 // listed is the first of paths and how many more there are.
 func listed(paths []Path) string {

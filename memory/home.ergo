@@ -114,7 +114,7 @@ func NewHome(n int, text string) Home fails Broken {
 // file holds body.
 func NewMacHome(home string, tmp string, text string) Home fails Broken {
 	let base = try NewHome(0, text)
-	let m = fstest.NewMemory()
+	let m = fstest.NewVolumes([]string{"/Volumes/D"})
 	let body = if text == "" { "x" } else { text }
 	let app = home + "/Developer/app"
 	for f in []string{
@@ -123,17 +123,22 @@ func NewMacHome(home string, tmp string, text string) Home fails Broken {
 		app + "/.git/HEAD", app + "/main.ts", app + "/dist/out.js", app + "/node_modules/x/index.js",
 		home + "/Developer/kept/.git/HEAD", home + "/Developer/kept/dist/source.js",
 		home + "/Developer/.work/app/w/.git/HEAD", home + "/Developer/.work/app/w/main.ts", home + "/Developer/.work/app/.registry",
-		home + "/.claude/projects/p/s/subagents/a.jsonl", tmp + "/jiti/g", tmp + "/left/h", tmp + "/claude-501/p/s/i",
+		home + "/.claude/projects/p/s/subagents/a.jsonl", home + "/.claude/projects/p/s/tool-results/r.txt", home + "/.claude/projects/p/s/memory.md", home + "/Developer/loose/n.txt", home + "/Developer/loose/left.md", tmp + "/jiti/g", tmp + "/left/h", tmp + "/claude-501/p/s/i",
 		home + "/.local/share/claude/versions/2.1.9", home + "/.local/share/claude/versions/2.1.10", home + "/.local/share/claude/versions/2.1.11", home + "/.local/share/claude/versions/latest",
 	} {
 		try write(m, f, body)
 	}
+	try write(m, home+"/.claude/projects/p/s.jsonl", Transcript(body))
 	let mut answers = Map[string, tools.Answer]{}
 	answers["git -C \(app) check-ignore -z --stdin"] = tools.Answer{Out: app + "/dist\x00", Status: 0}
 	answers["docker system df"] = tools.Answer{Out: "TYPE RECLAIMABLE\nImages 1 1 2GB 1.5GB (70%)\nLocal Volumes 1 1 9MB 9MB (100%)\n", Status: 0}
 	let links = Map[string, string]{}
 	Home{..base, Disk: m, Links: links, Tools: tools.Fixed{Answers: answers}}.WithLink(home+"/.local/bin/claude", home+"/.local/share/claude/versions/2.1.11").WithLink(home+"/.cache/turbo", home+"/.cache/puppeteer")
 }
+
+// Transcript is a transcript of two lines: one of text alone, one with an
+// inline image of ten characters.
+func Transcript(text string) string { "{ \"note\" : \"\(text.Len())\" }\n{\"message\":{\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"data\":\"AAAAAAAAAA\"}}]}}\n" }
 
 // MakeGoCache makes root look as Go makes its build cache: its README
 // and the entry folders 00 to ff.

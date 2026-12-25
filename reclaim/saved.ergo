@@ -14,6 +14,9 @@ type Item {
 	Tier       string,
 	How        string,
 	Argv       []string,
+	Dir        string,
+	Part       string,
+	Lost       []Lost,
 	Action     string,
 	Removable  bool,
 	Why        string,
@@ -55,16 +58,24 @@ type BadPlan { Plan string, Why string }
 
 // ItemOf is c as an Item.
 func ItemOf(c Candidate) Item {
-	let base = Item{ID: c.ID, Rule: c.Rule, Kind: "", Path: "", Tier: TierName(c.Tier), How: "", Argv: []string{}, Action: ActionOf(c), Removable: Removable(c) && c.Note.Busy == "", Why: c.Why, Allocated: 0, Own: 0, Method: "", Files: 0, Dev: 0, Ino: 0, ModUnix: 0, Pid: 0, StartTicks: 0, Comm: "", RSS: 0, CPUTicks: 0, Cutoff: 0, Paths: []string{}, Stamp: "", Category: c.Note.Category, What: c.Note.What, Busy: c.Note.Busy, IdleDays: c.Note.IdleDays, Comes: c.Note.Comes}
+	let base = Item{ID: c.ID, Rule: c.Rule, Kind: "", Path: "", Tier: TierName(c.Tier), How: "", Argv: []string{}, Dir: "", Part: "", Lost: []Lost{}, Action: ActionOf(c), Removable: Removable(c) && c.Note.Busy == "", Why: c.Why, Allocated: 0, Own: 0, Method: "", Files: 0, Dev: 0, Ino: 0, ModUnix: 0, Pid: 0, StartTicks: 0, Comm: "", RSS: 0, CPUTicks: 0, Cutoff: 0, Paths: []string{}, Stamp: "", Category: c.Note.Category, What: c.Note.What, Busy: c.Note.Busy, IdleDays: c.Note.IdleDays, Comes: c.Note.Comes}
 	let how = match c.How {
 	case ByCommand as b:
-		Item{..base, How: "command", Argv: b.Argv}
+		Item{..base, How: "command", Argv: b.Argv, Dir: b.Dir}
 	case ByPath:
 		Item{..base, How: "path"}
 	case Contents:
 		Item{..base, How: "contents"}
 	case Trim as t:
 		Item{..base, How: "trim", Cutoff: t.Cutoff}
+	case ToTrash:
+		Item{..base, How: "trash"}
+	case Cull as c2:
+		Item{..base, How: "cull", Cutoff: c2.Cutoff}
+	case Prune as p:
+		Item{..base, How: "prune", Part: p.Part, Cutoff: p.Cutoff}
+	case Unowned as u:
+		Item{..base, How: "unowned", Lost: u.Lost}
 	case Held as h:
 		Item{..base, How: "held", Action: h.Reason}
 	}
@@ -133,13 +144,21 @@ func candidateOf(id string, it Item) Candidate fails BadPlan {
 	}
 	let how = match it.How {
 	case "command":
-		ByCommand{Argv: it.Argv}
+		ByCommand{Argv: it.Argv, Dir: it.Dir}
 	case "path":
 		ByPath
 	case "contents":
 		Contents
 	case "trim":
 		Trim{Cutoff: it.Cutoff}
+	case "trash":
+		ToTrash
+	case "cull":
+		Cull{Cutoff: it.Cutoff}
+	case "prune":
+		Prune{Part: it.Part, Cutoff: it.Cutoff}
+	case "unowned":
+		Unowned{Lost: it.Lost}
 	case "held":
 		Held{Reason: it.Action}
 	case _:

@@ -115,7 +115,7 @@ law AnApplyLeavesOneReceipt(own uint16, dry bool) {
 	let m = fstest.NewMemory()
 	let f = NewFolder(m, m, "/state/receipts")
 	let clock = fixed{At: 1700000000}
-	let done = func(id string, outcome string) reclaim.Done { reclaim.Done{ID: id, Rule: "r", Outcome: outcome, Detail: "", Expected: 1, Own: int(own), Allocated: 1, Files: 1} }
+	let done = func(id string, outcome string) reclaim.Done { reclaim.Done{ID: id, Rule: "r", Outcome: outcome, Detail: "", Expected: 1, Own: int(own), Allocated: 1, Files: 1, Trashed: 0, To: []string{}} }
 	let applied = reclaim.Applied{Plan: "p1", DryRun: dry, Results: []reclaim.Done{done("cache:/home/u/a:b", "removed"), done("go-build:/home/u/g:trim-5d", "removed"), done("cache:/home/u/c", "skipped"), done("process:41", "removed")}, ByRule: []reclaim.RuleShare{}, Expected: 1, Removed: 1, Volumes: []reclaim.VolumeGain{}}
 	let r = NewRecording(answering{Applied: applied}, f, clock)
 	let got = r.Apply(reclaim.ApplyAsk{Plan: "p1", Yes: true, Force: false, DryRun: dry, Items: []string{}}) catch {

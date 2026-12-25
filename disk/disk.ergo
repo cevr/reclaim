@@ -41,6 +41,9 @@ func NewRemover(files fs.Files, pages fs.Pages, owns clones.Clones, held holds.H
 // cache whose root is the folder the survey saw (Trim). The outcome
 // carries the bytes and files measured from the tree as it was removed.
 func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
+	if !reclaim.MayUnlink(r.guard, c) {
+		return reclaim.Skipped{Why: "the owner's own files are never unlinked: they move to the Trash"}
+	}
 	let tree = match c.Target {
 	case reclaim.Tree as t:
 		t
@@ -54,8 +57,8 @@ func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 		false
 	case reclaim.Contents, reclaim.Trim:
 		true
-	case reclaim.ByCommand:
-		return reclaim.Skipped{Why: reclaim.ByHand(c)}
+	case reclaim.ByCommand, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned:
+		return reclaim.Skipped{Why: "this remover only unlinks"}
 	case reclaim.Held as h:
 		return reclaim.Skipped{Why: h.Reason}
 	}
@@ -72,7 +75,7 @@ func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 			return reclaim.Stale{Why: "replaced since the survey"}
 		}
 		return trimmed(r, path, t.Cutoff)
-	case reclaim.ByPath, reclaim.Contents, reclaim.ByCommand, reclaim.Held:
+	case reclaim.ByPath, reclaim.Contents, reclaim.ByCommand, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Held:
 	}
 	if now.ID != tree.Identity.ID || now.ModTime.UnixSeconds() != tree.Identity.ModUnix {
 		return reclaim.Stale{Why: "replaced or changed since the survey"}
@@ -90,8 +93,8 @@ func removedSet(r Remover, c reclaim.Candidate, set reclaim.Trees) reclaim.Outco
 		true
 	case reclaim.Trim:
 		return reclaim.Skipped{Why: "a set of trees is not a Go cache"}
-	case reclaim.ByCommand:
-		return reclaim.Skipped{Why: reclaim.ByHand(c)}
+	case reclaim.ByCommand, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned:
+		return reclaim.Skipped{Why: "this remover only unlinks"}
 	case reclaim.Held as h:
 		return reclaim.Skipped{Why: h.Reason}
 	}
@@ -291,7 +294,7 @@ law ApplyRemovesOnlyApproved(n int, text string, pick int) {
 	let gone = match removed {
 	case reclaim.Removed:
 		!memory.Has(h.Disk, path)
-	case reclaim.WouldRemove, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke:
+	case reclaim.WouldRemove, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool:
 		false
 	}
 	let other = trees[(k+1)%trees.Len()]
@@ -327,7 +330,7 @@ law ApplyRemovesOnlyApproved(n int, text string, pick int) {
 	let stale = match applyOne(h, plan, s, other) {
 	case reclaim.Stale:
 		memory.Has(h.Disk, otherPath)
-	case reclaim.Removed, reclaim.WouldRemove, reclaim.Blocked, reclaim.Skipped, reclaim.Broke:
+	case reclaim.Removed, reclaim.WouldRemove, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool:
 		false
 	}
 	gone && kept == after && stale && blocksNewGit(n, text)
@@ -352,7 +355,7 @@ func blocksNewGit(n int, text string) bool {
 			return match applyOne(h, plan, s, c) {
 			case reclaim.Blocked:
 				memory.Has(h.Disk, dir+"/.git")
-			case reclaim.Removed, reclaim.WouldRemove, reclaim.Stale, reclaim.Skipped, reclaim.Broke:
+			case reclaim.Removed, reclaim.WouldRemove, reclaim.Stale, reclaim.Skipped, reclaim.Broke, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool:
 				false
 			}
 		}
@@ -507,7 +510,7 @@ law SetRemovedOnlyUnchanged(turn int, text string) {
 			change == "checkout" && left == 2
 		case reclaim.Broke:
 			change == "unread" && left == 2
-		case reclaim.WouldRemove, reclaim.Skipped:
+		case reclaim.WouldRemove, reclaim.Skipped, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool:
 			false
 		}
 		if !ok {
@@ -641,7 +644,7 @@ func itemOf(r reclaim.Report, id string) reclaim.Item {
 			return it
 		}
 	}
-	reclaim.Item{ID: id, Rule: "", Kind: "", Path: "", Tier: "", How: "", Argv: []string{}, Action: "", Removable: false, Why: "", Allocated: -1, Own: 0, Method: "", Files: 0, Dev: 0, Ino: 0, ModUnix: 0, Pid: 0, StartTicks: 0, Comm: "", RSS: 0, CPUTicks: 0, Cutoff: 0, Paths: []string{}, Stamp: "", Category: "", What: "", Busy: "", IdleDays: -1, Comes: ""}
+	reclaim.Item{ID: id, Rule: "", Kind: "", Path: "", Tier: "", How: "", Argv: []string{}, Dir: "", Part: "", Lost: []reclaim.Lost{}, Action: "", Removable: false, Why: "", Allocated: -1, Own: 0, Method: "", Files: 0, Dev: 0, Ino: 0, ModUnix: 0, Pid: 0, StartTicks: 0, Comm: "", RSS: 0, CPUTicks: 0, Cutoff: 0, Paths: []string{}, Stamp: "", Category: "", What: "", Busy: "", IdleDays: -1, Comes: ""}
 }
 
 func sampleSetup(extra string) reclaim.Setup { reclaim.SampleSetup(extra) }
@@ -735,7 +738,7 @@ func byPathTrees(s reclaim.Surveyed) []reclaim.Candidate {
 				trees = trees.Append(c)
 			case reclaim.Trees, reclaim.Proc:
 			}
-		case reclaim.ByCommand, reclaim.Contents, reclaim.Trim, reclaim.Held:
+		case reclaim.ByCommand, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Held:
 		}
 	}
 	trees

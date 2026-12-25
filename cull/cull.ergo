@@ -1,0 +1,303 @@
+// Package cull is the reclaim.Remover of what agents leave in their own
+// folders: it rewrites a transcript without its inline images and keeps its
+// text, its mode and its times (Cull), and removes old subagent transcripts
+// and tool-result spills file by file (Prune). It looks at each file again as
+// it acts, so one written since the survey, or held by a process, stays.
+
+import filepath
+import fs
+import github.com/cevr/reclaim/clones
+import github.com/cevr/reclaim/holds
+import github.com/cevr/reclaim/memory
+import github.com/cevr/reclaim/moves
+import github.com/cevr/reclaim/reclaim
+import github.com/cevr/reclaim/transcripts
+import option
+import os/host
+import time
+
+// Remover rewrites and removes agent files below the folders guard opens.
+type Remover {
+	files  fs.Files,
+	pages  fs.Pages,
+	owns   clones.Clones,
+	held   holds.Holds,
+	writes fs.Writes,
+	moves  moves.Moves,
+	guard  reclaim.Guard,
+	clock  time.Clock,
+} implements reclaim.Remover
+
+// NewRemover is the remover over the given capabilities.
+func NewRemover(files fs.Files, pages fs.Pages, owns clones.Clones, held holds.Holds, writes fs.Writes, mover moves.Moves, guard reclaim.Guard, clock time.Clock) Remover {
+	Remover{files: files, pages: pages, owns: owns, held: held, writes: writes, moves: mover, guard: guard, clock: clock}
+}
+
+// Remove culls or prunes below each of c's folders.
+func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
+	let paths = reclaim.PathsOf(c)
+	for p in paths {
+		match with context { fs.Pages: r.pages } { reclaim.RefusalFor(r.guard, c.How, p) } {
+		case option.Some[reclaim.Refusal] as hit:
+			return reclaim.Blocked{Refusal: hit.Value}
+		case option.None:
+		}
+	}
+	let held = r.held.Held() catch {
+	case host.Unavailable as u:
+		return reclaim.Broke{Reason: "cannot read what processes hold: \(u.Reason)"}
+	}
+	match c.How {
+	case reclaim.Cull as x:
+		culled(r, paths, x.Cutoff, held)
+	case reclaim.Prune as x:
+		pruned(r, paths, x, held)
+	case reclaim.ByCommand, reclaim.ByPath, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Unowned, reclaim.Held:
+		reclaim.Skipped{Why: "this remover only takes agent files"}
+	}
+}
+
+// scratchName is what a transcript is written as before it takes its place: no
+// transcript's name ends so, and the next cull writes over one a kill left.
+let scratchName = ".cull-tmp"
+
+// culled rewrites every transcript below paths nobody wrote for an hour, by
+// the survey's clock and by this one, that no process holds. Own is the base64
+// characters taken out, as the survey counted them.
+func culled(r Remover, paths []reclaim.Path, cutoff int, held []holds.Hold) reclaim.Outcome {
+	let hour = int(r.clock.Now().UnixSeconds()) - reclaim.CullIdle
+	let before = if hour < cutoff { hour } else { cutoff }
+	let mut own = 0
+	let mut allocated = 0
+	let mut files = 0
+	let mut failed = []string{}
+	for root in paths {
+		let all = with context { fs.Pages: r.pages } { reclaim.Transcripts(r.guard, reclaim.Text(root), before) }
+		for t in all {
+			if inUse(held, t.Path) {
+				continue
+			}
+			let (n, less) = rewritten(r, t) catch {
+			case fs.NotFound:
+				continue
+			case fs.Denied, fs.Failed, fs.CrossDevice:
+				failed = failed.Append(t.Path)
+				continue
+			}
+			if n > 0 {
+				own = own + n
+				allocated = allocated + less
+				files = files + 1
+			}
+		}
+	}
+	outcome(own, allocated, files, failed)
+}
+
+// rewritten is how many characters of images t lost, and how many bytes its
+// volume gave back: 0 when it holds none or somebody wrote it meanwhile. The
+// new text is whole, with t's mode and times, before it takes t's name.
+func rewritten(r Remover, t reclaim.Old) (int, int) fails fs.NotFound | fs.Denied | fs.Failed | fs.CrossDevice {
+	let (text, n) = transcripts.Cull(try r.pages.ReadFile(t.Path))
+	if n == 0 {
+		return (0, 0)
+	}
+	let was = try r.files.Stat(t.Path)
+	let made = t.Path + scratchName
+	try r.writes.WriteFileMode(made, text, modeOf(was.Perm))
+	try r.moves.SetTimes(made, t.Entry)
+	let less = try r.pages.ReadEntry(made)
+	let now = try r.pages.ReadEntry(t.Path)
+	if now.ID != t.Entry.ID || now.ModTime != t.Entry.ModTime || now.Size != t.Entry.Size {
+		try r.writes.Remove(made)
+		return (0, 0)
+	}
+	try r.writes.Rename(made, t.Path)
+	(n, t.Entry.AllocatedBytes - less.AllocatedBytes)
+}
+
+// modeOf is the mode whose permission bits are perm. A write or an execute
+// without a read, which std names no access for, gets the read as well.
+func modeOf(perm int) fs.Mode { fs.Mode{Owner: access(perm / 64 % 8), Group: access(perm / 8 % 8), Other: access(perm % 8)} }
+
+func access(bits int) fs.Access {
+	match bits {
+	case 0:
+		fs.NoAccess
+	case 1:
+		fs.Execute
+	case 4:
+		fs.ReadOnly
+	case 5:
+		fs.ReadExecute
+	case 7, 3:
+		fs.ReadWriteExecute
+	case _:
+		fs.ReadWrite
+	}
+}
+
+// pruned removes the files x names below paths and keeps every folder.
+func pruned(r Remover, paths []reclaim.Path, x reclaim.Prune, held []holds.Hold) reclaim.Outcome {
+	let mut own = 0
+	let mut allocated = 0
+	let mut files = 0
+	let mut failed = []string{}
+	for root in paths {
+		let old = with context { fs.Pages: r.pages } { reclaim.OldAgentFiles(r.guard, reclaim.Text(root), x.Part, x.Cutoff) }
+		for f in old {
+			if inUse(held, f.Path) {
+				continue
+			}
+			let mine = r.owns.ReadOwned(f.Path) catch {
+			case fs.NotFound:
+				continue
+			case fs.Denied, fs.Failed:
+				clones.Owned{Allocated: f.Entry.AllocatedBytes, Shared: 0, Method: fs.Unmeasured, Family: uint64(0), Refs: 1}
+			}
+			r.writes.Remove(f.Path) catch {
+			case fs.NotFound:
+				continue
+			case fs.Denied, fs.Failed:
+				failed = failed.Append(f.Path)
+				continue
+			}
+			own = own + (match mine.Method {
+			case fs.Extents:
+				mine.Allocated - mine.Shared
+			case fs.Unmeasured:
+				f.Entry.AllocatedBytes
+			})
+			allocated = allocated + f.Entry.AllocatedBytes
+			files = files + 1
+		}
+	}
+	outcome(own, allocated, files, failed)
+}
+
+func inUse(held []holds.Hold, path string) bool { holds.Of(held, path, false) != option.None }
+
+func outcome(own int, allocated int, files int, failed []string) reclaim.Outcome {
+	if failed.Len() > 0 { reclaim.Broke{Reason: "cannot take \(failed.Len()) files, the first \(failed[0]) (\(files) taken, \(own) bytes)"} } else { reclaim.Removed{Own: own, Allocated: allocated, Files: files} }
+}
+
+// ── Laws ──
+
+let lawHome = "/Users/u"
+
+let lawFile = "/Users/u/.claude/projects/p/s.jsonl"
+
+// at is a clock that stands still.
+type at { Sec int } implements time.Clock
+
+func Now(c at) time.Time { time.Unix(int64(c.Sec), 0) }
+
+func Elapsed(c at, t time.Time) duration { c.Now().Sub(t) }
+
+func over(h memory.Home, held holds.Holds, g reclaim.Guard, now int) Remover {
+	NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk), held, h.Disk, moves.Memory{Disk: h.Disk}, g, at{Sec: now})
+}
+
+func readOf(h memory.Home, path string) string {
+	h.Disk.ReadFile(path) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		""
+	}
+}
+
+func modOf(h memory.Home, path string) int {
+	let e = h.Disk.ReadEntry(path) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return -1
+	}
+	int(e.ModTime.UnixSeconds())
+}
+
+func item(h reclaim.How, path string) reclaim.Candidate fails reclaim.BadPath {
+	reclaim.Candidate{ID: "x", Rule: "x", Target: reclaim.Trees{Paths: []reclaim.Path{try reclaim.NewPath(path)}, Size: reclaim.Size{Allocated: 0, Own: 0, Method: reclaim.Blocks, Files: 0}, Stamp: ""}, Tier: reclaim.Regenerable, How: h, Why: "", Note: reclaim.NoNote()}
+}
+
+func took(o reclaim.Outcome) (int, int) {
+	match o {
+	case reclaim.Removed as r:
+		(r.Own, r.Files)
+	case reclaim.WouldRemove, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke:
+		(-1, -1)
+	}
+}
+
+// ALiveTranscriptIsLeft: a transcript loses its image, keeps its text and its
+// times and leaves nothing beside it; the same transcript written within the
+// hour of the apply, or since the survey, or held open by a process, or kept by
+// the owner's own line, stays as it is, and its session's other files always
+// do.
+law ALiveTranscriptIsLeft(text string, kind uint8) {
+	let h = memory.NewMacHome(lawHome, "/private/tmp", text) catch {
+	case memory.Broken:
+		return false
+	}
+	let was = modOf(h, lawFile)
+	let k = int(kind) % 5
+	let mut held = h.Held
+	let mut kept = []reclaim.Path{}
+	let c = item(reclaim.Cull{Cutoff: if k == 1 { was - 1 } else { was }}, lawHome+"/.claude/projects") catch {
+	case reclaim.BadPath:
+		return false
+	}
+	if k == 3 {
+		held = holds.Fixed{All: []holds.Hold{holds.Hold{PID: 9, Comm: "claude", Path: lawFile, Cwd: false}}, Unread: false}
+	}
+	if k == 4 {
+		kept = []reclaim.Path{reclaim.NewPath(lawFile) catch {
+		case reclaim.BadPath:
+			return false
+		}}
+	}
+	let g = reclaim.MacGuard(reclaim.NewPath(lawHome) catch {
+	case reclaim.BadPath:
+		return false
+	}, reclaim.EmptyConfig(), kept)
+	let whole = readOf(h, lawFile)
+	let o = over(h, held, g, was+(if k == 2 { 3599 } else { 3600 })).Remove(c)
+	let others = memory.Has(h.Disk, lawHome+"/.claude/projects/p/s/memory.md") && memory.Has(h.Disk, lawHome+"/.claude/projects/p/s/subagents/a.jsonl") && !memory.Has(h.Disk, lawFile+scratchName)
+	let (want, n) = transcripts.Cull(whole)
+	if k == 0 {
+		return others && n == 10 && took(o) == (10, 1) && readOf(h, lawFile) == want && want != whole && readOf(h, moves.TimesOf(lawFile+scratchName)) == "\(was)"
+	}
+	others && took(o) == (0, 0) && readOf(h, lawFile) == whole
+}
+
+// OnlyOldAgentFilesGo: a prune removes the files of the one kind it names,
+// written before its day, keeps every folder, the session's transcript and its
+// memory, and one a process holds; and neither a cull nor a prune takes a
+// folder that is not the agents'.
+law OnlyOldAgentFilesGo(text string, old bool, spills bool, open bool) {
+	let h = memory.NewMacHome(lawHome, "/private/tmp", text) catch {
+	case memory.Broken:
+		return false
+	}
+	let dir = lawHome + "/.claude/projects/p/s"
+	let mine = if spills { dir + "/tool-results/r.txt" } else { dir + "/subagents/a.jsonl" }
+	let other = if spills { dir + "/subagents/a.jsonl" } else { dir + "/tool-results/r.txt" }
+	let g = reclaim.SampleMac(lawHome, "/private/tmp", 0).Guard
+	let how = reclaim.Prune{Part: if spills { "tool-results" } else { "subagents" }, Cutoff: modOf(h, mine) + (if old { 1 } else { 0 })}
+	let held = if open { holds.Fixed{All: []holds.Hold{holds.Hold{PID: 9, Comm: "claude", Path: mine, Cwd: false}}, Unread: false} } else { h.Held }
+	let r = over(h, held, g, 0)
+	let mut blocked = true
+	for path in []string{lawHome + "/.claude", dir, lawHome + "/.ssh", lawHome + "/Developer"} {
+		for way in []reclaim.How{how, reclaim.Cull{Cutoff: 1 << 40}} {
+			let o = r.Remove(item(way, path) catch {
+			case reclaim.BadPath:
+				return false
+			})
+			blocked = blocked && took(o) == (-1, -1)
+		}
+	}
+	let o = r.Remove(item(how, lawHome+"/.claude/projects") catch {
+	case reclaim.BadPath:
+		return false
+	})
+	let goes = old && !open
+	let (_, files) = took(o)
+	blocked && files == (if goes { 1 } else { 0 }) && memory.Has(h.Disk, mine) != goes && memory.Has(h.Disk, filepath.Dir(mine)) && memory.Has(h.Disk, other) && memory.Has(h.Disk, dir+"/memory.md") && memory.Has(h.Disk, lawFile)
+}

@@ -8,6 +8,9 @@ import exec
 import github.com/cevr/reclaim/reclaim
 import option
 import os/host
+import slices
+import strconv
+import strings
 
 // Gauge reads volumes through table and mounts, syncing through runner.
 type Gauge { table host.System, mounts host.Volumes, runner exec.Runner } implements reclaim.Gauge
@@ -39,4 +42,58 @@ func FreeBytes(g Gauge, path string) option.Option[reclaim.Free] {
 	}
 	let name = if m.Info.Source == "" { m.Info.DeviceID } else { m.Info.Source }
 	option.Some[reclaim.Free]{Value: reclaim.Free{Volume: name, Bytes: int(st.Volumes[0].FreeBytes)}}
+}
+
+// Df is the gauge of a Mac, whose sync takes no path and whose mount table std
+// does not read: one sync of every volume, then what df says of path's.
+type Df { runner exec.Runner } implements reclaim.Gauge
+
+// NewDf is the gauge that runs sync and df through runner.
+func NewDf(runner exec.Runner) Df { Df{runner: runner} }
+
+// FreeBytes is the free bytes of path's volume after a sync, named by its
+// device, or None when either program fails.
+func FreeBytes(g Df, path string) option.Option[reclaim.Free] {
+	for c in []exec.Command{exec.New("sync", []string{}), exec.New("df", []string{"-Pk", path})} {
+		let done = g.runner.Run(c) catch {
+		case exec.NotFound, exec.Denied, exec.Failed:
+			return option.None
+		}
+		if done.Status != 0 {
+			return option.None
+		}
+		if c.Name == "df" {
+			return DfFree(done.Stdout)
+		}
+	}
+	option.None
+}
+
+// DfFree is the volume and its free bytes in what `df -Pk` prints of one path.
+// A device or a mount point can hold spaces, so the numbers are found from the
+// one field that is a percentage: free KiB stands before it.
+func DfFree(text string) option.Option[reclaim.Free] {
+	let lines = strings.Split(strings.TrimSpace(text), "\n")
+	if lines.Len() != 2 {
+		return option.None
+	}
+	let words = strings.Fields(lines[1])
+	let at = slices.IndexFunc(words, func(w string) bool { strings.HasSuffix(w, "%") })
+	if at < 4 {
+		return option.None
+	}
+	let kib = strconv.Atoi(words[at-1]) catch {
+	case strconv.Malformed, strconv.OutOfRange:
+		return option.None
+	}
+	option.Some[reclaim.Free]{Value: reclaim.Free{Volume: strings.Join(words[0:at-3], " "), Bytes: kib * 1024}}
+}
+
+// DfReadsAnyMount: the free bytes and the device are read whatever spaces the
+// device and the mount point hold, and a text that is no answer is None.
+law DfReadsAnyMount(free uint32, spaces bool) {
+	let k = int(free)
+	let (dev, mount) = if spaces { ("map auto home", "/Volumes/My 9% Disk") } else { ("/dev/disk3s5", "/") }
+	let head = "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+	DfFree("\(head)\(dev)  900 300  \(k)  33%   \(mount)\n") == option.Some[reclaim.Free]{Value: reclaim.Free{Volume: dev, Bytes: k * 1024}} && DfFree(head) == option.None && DfFree("\(head)a b c\n") == option.None && DfFree("\(head)\(dev) 900 300 none 33% /\n") == option.None
 }

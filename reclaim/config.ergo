@@ -393,5 +393,5 @@ func configFails(text string) bool {
 // PolicyOf is the policy config sets: no trash on Linux, the unattended
 // rules it names, and stopping processes only when it says so.
 func PolicyOf(c Config) Policy {
-	Policy{UserData: Permanently, Unattended: c.Unattended, Processes: if c.Stop { StopApproved } else { ListOnly }}
+	Policy{Unattended: c.Unattended, Processes: if c.Stop { StopApproved } else { ListOnly }}
 }

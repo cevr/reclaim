@@ -22,10 +22,13 @@
 import exec
 import fs
 import github.com/cevr/reclaim/clones
+import github.com/cevr/reclaim/command
+import github.com/cevr/reclaim/cull
 import github.com/cevr/reclaim/darwin
 import github.com/cevr/reclaim/disk
 import github.com/cevr/reclaim/holds
 import github.com/cevr/reclaim/links
+import github.com/cevr/reclaim/moves
 import github.com/cevr/reclaim/planfile
 import github.com/cevr/reclaim/reclaim
 import github.com/cevr/reclaim/reclaim/reclaimmcp
@@ -33,6 +36,9 @@ import github.com/cevr/reclaim/service
 import github.com/cevr/reclaim/statfs
 import github.com/cevr/reclaim/stop
 import github.com/cevr/reclaim/tools
+import github.com/cevr/reclaim/trash
+import github.com/cevr/reclaim/unowned
+import github.com/cevr/reclaim/ways
 import io
 import json
 import mcp
@@ -188,7 +194,11 @@ func printApplied(a reclaim.Applied) needs io.Stdout {
 	}
 	for d in a.Results {
 		let removed = if d.Outcome == "removed" { "\tremoved \(human(d.Own)) (\(human(d.Allocated)) allocated, \(d.Files) files)" } else { "" }
-		io.Stdout.Println("  \(d.Outcome)\t\(d.ID)\t\(d.Detail)\(removed)")
+		let moved = if d.Outcome == "trashed" { "\t\(human(d.Trashed)), \(d.Files) files" } else { "" }
+		io.Stdout.Println("  \(d.Outcome)\t\(d.ID)\t\(d.Detail)\(removed)\(moved)")
+		for to in d.To {
+			io.Stdout.Println("    now at \(to)")
+		}
 	}
 	for r in a.ByRule {
 		io.Stdout.Println("  rule \(r.Rule): \(r.Items) items, expected \(human(r.Expected)), removed \(human(r.Removed))")
@@ -200,7 +210,7 @@ func printApplied(a reclaim.Applied) needs io.Stdout {
 		case reclaim.Moved as m:
 			"the volume changed under the apply by \(human(m.By))"
 		}
-		io.Stdout.Println("  volume \(v.Volume): gained \(human(v.Gained)), \(mark)")
+		io.Stdout.Println("  volume \(v.Volume): \(human(v.Before)) free before, \(human(v.After)) after: gained \(human(v.Gained)), \(mark)")
 	}
 }
 
@@ -310,8 +320,8 @@ func failed(asJSON bool, code os.Code, tag string, message string) os.Exit needs
 	os.Exit{Code: code, Message: "reclaim: " + message}
 }
 
-func run(command Command, r reclaim.Reclaimer) fails os.Exit needs io.Stdout | os.Ambient {
-	match command {
+func run(asked Command, r reclaim.Reclaimer) fails os.Exit needs io.Stdout | os.Ambient {
+	match asked {
 	case SurveyCmd as c:
 		let report = r.Survey(c.Ask) catch {
 		case reclaim.PlanFailed as p:
@@ -355,7 +365,7 @@ func main() fails os.Exit needs os.Ambient | go.Foreign {
 	if try recorded(os.NewHost().Args()) {
 		return
 	}
-	let command = try Parse(os.NewHost().Args())
+	let asked = try Parse(os.NewHost().Args())
 	let files = fs.NewHost()
 	let mac = os.Current().OS == "darwin"
 	let linux = host.NewHost()
@@ -369,6 +379,19 @@ func main() fails os.Exit needs os.Ambient | go.Foreign {
 		try setupOf(mac)
 	}
 	let guard = reclaim.PlanOf(setup, reclaim.Usual(), 0).Guard
+	// A tool that removes what it owns runs as the owner runs it, with the whole
+	// environment; every other program gets PATH alone.
+	let whole = exec.NewHost().InheritEnv(os.NewHost().Environ())
+	let unlinks = disk.NewRemover(files, files, owns, held, files, guard)
+	let bin = if mac { trash.Bin{Home: reclaim.Text(setup.Home), User: moves.User(), Suffix: moves.LocalClock(int(time.NewHost().Now().UnixSeconds()))} } else { trash.NoBin() }
+	let remover = ways.Remover{
+		Disk:    unlinks,
+		Trash:   trash.NewRemover(files, owns, held, moves.NewHost(), guard, bin),
+		Command: command.NewRemover(whole, files, owns, held, guard),
+		Agents:  cull.NewRemover(files, files, owns, held, files, moves.NewHost(), guard, time.NewHost()),
+		Unowned: unowned.NewRemover(table, runner, files, owns, guard, unlinks),
+	}
+	let gauge reclaim.Gauge = if mac { statfs.NewDf(runner) } else { statfs.NewGauge(linux, linux, runner) }
 	let s = service.New(setup, service.Providers{
 		Pages:   files,
 		Owns:    owns,
@@ -378,12 +401,12 @@ func main() fails os.Exit needs os.Ambient | go.Foreign {
 		Volumes: linux,
 		Links:   real,
 		Plans:   planfile.NewStore(files, files, plans),
-		Remover: disk.NewRemover(files, files, owns, held, files, guard),
+		Remover: remover,
 		Stopper: stop.NewSignal(table, runner),
-		Gauge:   statfs.NewGauge(linux, linux, runner),
+		Gauge:   gauge,
 		Clock:   time.NewHost(),
 	})
 	with context { io.Stdout: io.NewHost() } {
-		try run(command, leaving(s))
+		try run(asked, leaving(s))
 	}
 }

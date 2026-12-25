@@ -1,0 +1,202 @@
+// Package command is the reclaim.Remover that has an item removed by the tool
+// that owns it: it runs the command the catalog names and never touches the
+// item itself. A tool that is not installed is refused by name (NoTool), and
+// one that fails is reported with what it said.
+
+import exec
+import fs
+import fstest
+import github.com/cevr/reclaim/clones
+import github.com/cevr/reclaim/holds
+import github.com/cevr/reclaim/memory
+import github.com/cevr/reclaim/reclaim
+import option
+import os/host
+import slices
+import strings
+
+// Remover runs ByCommand items through runner, whose environment is the
+// user's own, so a tool finds its home, its config and its caches.
+type Remover {
+	runner exec.Runner,
+	pages  fs.Pages,
+	owns   clones.Clones,
+	held   holds.Holds,
+	guard  reclaim.Guard,
+} implements reclaim.Remover
+
+// NewRemover is the remover over the given capabilities.
+func NewRemover(runner exec.Runner, pages fs.Pages, owns clones.Clones, held holds.Holds, guard reclaim.Guard) Remover {
+	Remover{runner: runner, pages: pages, owns: owns, held: held, guard: guard}
+}
+
+// Remove runs c's command when its paths are what the survey saw (of the
+// owner's own files, to the byte), the owner keeps none of them and no process
+// holds one.
+func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
+	let (argv, dir) = match c.How {
+	case reclaim.ByCommand as b:
+		(b.Argv, b.Dir)
+	case reclaim.ByPath, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Held:
+		return reclaim.Skipped{Why: "this remover only runs a tool's own command"}
+	}
+	let set = match c.Target {
+	case reclaim.Trees as t:
+		t
+	case reclaim.Tree, reclaim.Proc:
+		return reclaim.Skipped{Why: "it names no set of paths"}
+	}
+	if argv.Len() == 0 {
+		return reclaim.Skipped{Why: "it names no command"}
+	}
+	match with context { fs.Pages: r.pages, clones.Clones: r.owns } { unready(r, c, set, dir) } {
+	case option.Some[reclaim.Outcome] as o:
+		return o.Value
+	case option.None:
+	}
+	let line = strings.Join(argv, " ")
+	let done = r.runner.Run(exec.New(argv[0], argv[1:]).WithDir(dir)) catch {
+	case exec.NotFound:
+		return reclaim.NoTool{Tool: argv[0]}
+	case exec.Denied:
+		return reclaim.Broke{Reason: "\(line): the system denied running it"}
+	case exec.Failed as f:
+		return reclaim.Broke{Reason: "\(line): \(f.Reason)"}
+	}
+	let said = tail(strings.ToValidUTF8("\(strings.TrimSpace(done.Stdout))\n\(strings.TrimSpace(done.Stderr))", ""))
+	if done.Status != 0 { reclaim.Broke{Reason: "\(line) exited \(done.Status): \(said)"} } else { reclaim.Ran{Command: line, Said: said} }
+}
+
+// sayMost is how much of what a tool printed a receipt repeats: its end, where
+// tools put their failure and their total.
+let sayMost = 2000
+
+func tail(text string) string {
+	let t = strings.TrimSpace(text)
+	if t.Len() <= sayMost { t } else { strings.ToValidUTF8(strings.Slice(t, t.Len()-sayMost, t.Len()), "") }
+}
+
+func unready(r Remover, c reclaim.Candidate, set reclaim.Trees, dir string) option.Option[reclaim.Outcome] needs fs.Pages | clones.Clones {
+	if set.Paths.Len() == 0 {
+		return option.None
+	}
+	if reclaim.StampOf(set.Paths) != set.Stamp || (dir != "" && reclaim.IsGone(dir)) {
+		return option.Some[reclaim.Outcome]{Value: reclaim.Stale{Why: "one of its folders was replaced or changed since the survey"}}
+	}
+	let held = r.held.Held() catch {
+	case host.Unavailable as u:
+		return option.Some[reclaim.Outcome]{Value: reclaim.Broke{Reason: "cannot read what processes hold: \(u.Reason)"}}
+	}
+	for p in set.Paths {
+		match reclaim.RefusalFor(r.guard, c.How, p) {
+		case option.Some[reclaim.Refusal] as hit:
+			return option.Some[reclaim.Outcome]{Value: reclaim.Blocked{Refusal: hit.Value}}
+		case option.None:
+		}
+		let by = reclaim.HeldBy(held, p)
+		if by != "" {
+			return option.Some[reclaim.Outcome]{Value: reclaim.Stale{Why: "in use since the survey: \(by)"}}
+		}
+	}
+	if c.Tier != reclaim.UserData {
+		return option.None
+	}
+	let m = reclaim.MeasureNamed(set.Paths, false) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return option.Some[reclaim.Outcome]{Value: reclaim.Stale{Why: "it cannot be read as the survey read it"}}
+	}
+	if m.Size.Allocated != set.Size.Allocated || m.Size.Files != set.Size.Files {
+		return option.Some[reclaim.Outcome]{Value: reclaim.Stale{Why: "its size changed since the survey (\(set.Size.Files) -> \(m.Size.Files) files)"}}
+	}
+	option.None
+}
+
+// ── Laws ──
+
+// fakeTool is a host with one program, Name, which removes nothing and writes
+// down each run (its arguments and its folder) in the file /ran of a disk.
+type fakeTool { disk fstest.Memory, name string, status int } implements exec.Runner
+
+func Run(f fakeTool, c exec.Command) exec.Result fails exec.NotFound | exec.Denied | exec.Failed {
+	if c.Name != f.name {
+		return exec.NotFound{Name: c.Name}
+	}
+	f.disk.AppendFile("/ran", "\(c.Name) \(strings.Join(c.Args, "|")) in \(c.Dir)\n") catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return exec.Failed{Name: c.Name, Reason: "log"}
+	}
+	exec.Result{Status: f.status, Stdout: "some output\n", Stderr: "its reason\n"}
+}
+
+func Env(_ fakeTool) Map[string, string] { Map[string, string]{} }
+
+func Start(_ fakeTool, c exec.Command, _ exec.Streams) exec.Running fails exec.NotFound | exec.Denied | exec.Failed { exec.NotFound{Name: c.Name} }
+
+func ranOn(disk fstest.Memory) string {
+	disk.ReadFile("/ran") catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		""
+	}
+}
+
+// AToolRemovesWhatItOwns: each item a tool owns is reclaimed by the one run of
+// the tool's own command, in its folder, with the arguments the catalog gives,
+// and this program removes nothing of it. The tool not installed is refused by
+// its name; a tool that fails is reported with what it said; an owner's item
+// that changed since the survey runs nothing.
+law AToolRemovesWhatItOwns(text string) {
+	let wants = Map[string, string]{
+		"npm-cache":      "npm cache|clean|--force in \n",
+		"work-workspace": "work rm|w in /Users/u/Developer/app\n",
+		"docker-images":  "docker image|prune|-f|-a in \n",
+		"docker-volumes": "docker volume|prune|-f in \n",
+	}
+	let mut seen = 0
+	for rule, want in wants {
+		for kind in []string{"runs", "fails", "missing", "changed"} {
+			let h = memory.NewMacHome("/Users/u", "/private/tmp", text) catch {
+			case memory.Broken:
+				return false
+			}
+			h.Disk.WriteFile("/ran", "") catch {
+			case fs.NotFound, fs.Denied, fs.Failed:
+				return false
+			}
+			let plan = reclaim.SampleMac("/Users/u", "/private/tmp", 365)
+			let s = reclaim.SurveyHome(h, plan)
+			let used = fstest.UsedBytes(h.Disk)
+			for c in s.Candidates {
+				if c.Rule != rule {
+					continue
+				}
+				seen = seen + 1
+				let change = kind == "changed" && rule == "work-workspace"
+				if change {
+					memory.Write(h.Disk, "/Users/u/Developer/.work/app/w/src/new.ts", "work since") catch {
+					case memory.Broken:
+						return false
+					}
+				}
+				let name = if kind == "missing" { "other" } else { strings.Split(want, " ")[0] }
+				let r = NewRemover(fakeTool{disk: h.Disk, name: name, status: if kind == "fails" { 3 } else { 0 }}, h.Disk, clones.NewExtents(h.Disk), h.Held, plan.Guard)
+				let ok = match r.Remove(c) {
+				case reclaim.Ran as x:
+					(kind == "runs" || (kind == "changed" && !change)) && ranOn(h.Disk) == want && strings.Contains(x.Said, "its reason")
+				case reclaim.Broke as b:
+					kind == "fails" && ranOn(h.Disk) == want && strings.Contains(b.Reason, "exited 3: some output\nits reason")
+				case reclaim.NoTool as n:
+					kind == "missing" && ranOn(h.Disk) == "" && n.Tool == strings.Split(want, " ")[0]
+				case reclaim.Stale:
+					change && ranOn(h.Disk) == ""
+				case reclaim.Removed, reclaim.WouldRemove, reclaim.Trashed, reclaim.NoTrash, reclaim.Blocked, reclaim.Skipped:
+					false
+				}
+				let kept = slices.All(reclaim.PathsOf(c), func(p reclaim.Path) bool { memory.Has(h.Disk, reclaim.Text(p)) }) && fstest.UsedBytes(h.Disk) >= used
+				if !ok || !kept {
+					return false
+				}
+			}
+		}
+	}
+	seen == 16
+}

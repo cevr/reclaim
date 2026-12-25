@@ -231,7 +231,16 @@ func PlanID(s Surveyed) string {
 // stateOf is every field of an item: what PlanID digests, so a plan file
 // whose item was edited is not its plan.
 func stateOf(it Item) string {
-	"\(it.ID)|\(it.Rule)|\(it.Kind)|\(it.Path)|\(it.Tier)|\(it.How)|\(strings.Join(it.Argv, " "))|\(it.Action)|\(it.Why)|\(it.Allocated)|\(it.Own)|\(it.Method)|\(it.Files)|\(it.Dev)|\(it.Ino)|\(it.ModUnix)|\(it.Pid)|\(it.StartTicks)|\(it.Comm)|\(it.RSS)|\(it.CPUTicks)|\(it.Cutoff)|\(strings.Join(it.Paths, "\x00"))|\(it.Stamp)|\(it.Category)|\(it.What)|\(it.Busy)|\(it.IdleDays)|\(it.Comes)"
+	"\(it.ID)|\(it.Rule)|\(it.Kind)|\(it.Path)|\(it.Tier)|\(it.How)|\(strings.Join(it.Argv, "\x00"))|\(it.Dir)|\(it.Part)|\(lostText(it.Lost))|\(it.Action)|\(it.Why)|\(it.Allocated)|\(it.Own)|\(it.Method)|\(it.Files)|\(it.Dev)|\(it.Ino)|\(it.ModUnix)|\(it.Pid)|\(it.StartTicks)|\(it.Comm)|\(it.RSS)|\(it.CPUTicks)|\(it.Cutoff)|\(strings.Join(it.Paths, "\x00"))|\(it.Stamp)|\(it.Category)|\(it.What)|\(it.Busy)|\(it.IdleDays)|\(it.Comes)"
+}
+
+// lostText is the processes of an item as PlanID digests them.
+func lostText(lost []Lost) string {
+	let mut out = ""
+	for l in lost {
+		out = "\(out)\(l.Pid) \(l.StartTicks),"
+	}
+	out
 }
 
 func fnv(h uint64, s string) uint64 {
@@ -481,7 +490,7 @@ func surveyTree(plan Plan, r Rule, p Path, out mut Surveyed) needs fs.Pages | cl
 	let size = match r.How {
 	case Contents:
 		Size{..m.Size, Allocated: m.Size.Allocated - root.AllocatedBytes, Own: m.Size.Own - root.AllocatedBytes}
-	case ByCommand, ByPath, Trim, Held:
+	case ByCommand, ByPath, Trim, ToTrash, Cull, Prune, Unowned, Held:
 		m.Size
 	}
 	let why = if m.Unreadable > 0 { "\(r.Why) (\(m.Unreadable) folders unreadable: size is a lower bound)" } else { r.Why }

@@ -130,3 +130,40 @@ A row with `"decl":"Put","from":"a.n + 1"` answers `INVALID ... has 2
 declarations named Put`. The same row with no `decl` is matched over the whole
 file and is killed. Five rows for `disk/disk.ergo` leave `decl` out for this
 reason; `decl` could take a receiver (`A.Put`).
+
+## Own bytes of a folder in one call on macOS
+
+`darwin.Files` asks `getattrlist` for each file, about 15 microseconds each: a
+sample of 200,000 files is 3.4 s of CPU, against 0.45 s without it.
+`getattrlistbulk` answers for a folder's entries at once, with the same
+attributes. In std it would be the body of a page read that also gives own bytes.
+
+## A page of a macOS folder reads the whole folder
+
+`fs.Pages.ReadDirPage` lists the whole folder for each page there, so reading a
+folder of N entries by pages of P costs N * N / P. The record reads a folder
+whole in one page instead, and leaves one of more than 200,000 entries unread
+(`history.DefaultLimits`). `getattrlistbulk` keeps a place in the folder.
+
+## What ties a process to who started it
+
+`host.Process` has no working folder, program path, owner or environment.
+`probe/native` reads them on both systems for the record: `/proc/PID/cwd`, `exe`
+and `environ` on Linux; `proc_pidinfo`, `proc_pidpath` and `KERN_PROCARGS2` on
+macOS. It gives the values of the names asked for and drops the rest inside the
+reader, which is the shape std should keep: no caller ever holds the environment
+of another process. macOS hides that of its own programs.
+
+## Load, swap and memory
+
+`host.System.Status` answers on Linux only. `probe/native.ReadMachine` has a
+macOS body (`vm.loadavg`, `vm.swapusage`, `hw.memsize`,
+`kern.memorystatus_level`).
+
+## Modules are not fetched
+
+`ergo check` and `ergo build` read the Go module cache and download nothing, so on
+a clean machine they stop with S104 at the first import from a module.
+`go mod download` before them is enough; CI has it as a step. The SQLite driver,
+`github.com/cevr/ergo/modules/sqlite`, is public and comes from
+proxy.golang.org with no credentials.

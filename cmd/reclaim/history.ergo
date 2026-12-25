@@ -4,7 +4,6 @@ import github.com/cevr/reclaim/darwin
 import github.com/cevr/reclaim/history
 import github.com/cevr/reclaim/historydb
 import github.com/cevr/reclaim/probe
-import go github.com/cevr/reclaim/probe/native
 import github.com/cevr/reclaim/receipts
 import github.com/cevr/reclaim/reclaim
 import io
@@ -152,9 +151,14 @@ func byOf(name string) Option[history.By] {
 }
 
 // opened is the store in dir, made private to its owner.
-func opened(dir string) (historydb.Store, sqlite.DB) fails history.Broken needs go.Foreign {
-	native.Private(dir + "/history.db") catch {
-	case go.Error:
+func opened(files fs.Host, dir string) (historydb.Store, sqlite.DB) fails history.Broken needs go.Foreign {
+	let secret = func() fails fs.NotFound | fs.Denied | fs.Failed {
+		// Made empty first: SQLite gives its own files beside it the same mode.
+		try files.AppendFile(dir+"/history.db", "")
+		try files.Chmod(dir+"/history.db", fs.Private())
+	}
+	secret() catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
 		return history.Broken{Why: "cannot open \(dir)/history.db for its owner alone"}
 	}
 	let db = sqlite.OpenWith(dir+"/history.db", sqlite.DefaultOptions()) catch {
@@ -192,7 +196,7 @@ func sampleCommand(files fs.Host, asJSON bool) fails os.Exit needs os.Ambient | 
 	case option.None:
 		return failed(asJSON, 4, "Busy", "another sample is being taken")
 	}
-	let (store, db) = opened(dir) catch {
+	let (store, db) = opened(files, dir) catch {
 	case history.Broken as b:
 		files.UnlockFile(held)
 		return failed(asJSON, 1, "Broken", b.Why)
@@ -268,7 +272,7 @@ func historyCommand(files fs.Host, ask historyAsk) fails os.Exit needs os.Ambien
 	case fs.NotFound, fs.Denied, fs.Failed:
 		return failed(ask.JSON, 3, "NoHistory", "no sample was taken yet; run reclaim sample")
 	}
-	let (store, db) = opened(dir) catch {
+	let (store, db) = opened(files, dir) catch {
 	case history.Broken as b:
 		return failed(ask.JSON, 1, "Broken", b.Why)
 	}

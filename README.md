@@ -72,6 +72,7 @@ The compiler is the one pinned in `ergo-toolchain.json`; the scripts run on
 [Bun](https://bun.sh) and install nothing.
 
 ```
+go mod download                    # once: Ergo reads modules from the cache and fetches none
 ERGO=/path/to/ergo bun run build   # bin/reclaim, whole or not at all
 ERGO=/path/to/ergo bun run gate    # format, check, lint, laws, build, smoke, mutants
 bun scripts/gate.ts --fixture      # on Linux: the btrfs fixture too
@@ -192,6 +193,8 @@ Sessions list paths they still need, one per line, in files under
 | TheRecordTellsWhatHappened | `historydb/laws_test.ergo` | two simulated days with planted facts: who grew, who burned, what an apply removed, when the disk is full |
 | ThinningKeepsSumsAndPeaks | `historydb/laws_test.ergo` | samples merged by the hour and the day keep every sum and peak |
 | AKilledSampleLeavesNoTrace | `historydb/laws_test.ergo` | a sample killed at any statement leaves the store as it was |
+| ACloneIsNobodysLoss | `historydb/laws_test.ergo` | a lane made as a clone weighs what it wrote; its project neither shrinks when it comes nor grows when it goes |
+| AHomeOfClonesWeighsNoMore | `historydb/laws_test.ergo` | the store keeps nothing for each clone met |
 | ASampleKeepsItsBudget | `historydb/laws_test.ergo` | a sample reads no more than its bound, and enough of them walk everything |
 | ProcessesHaveOneOwner | `history/place.ergo` | a process's agent and session by the evidence table, and unknown where there is none |
 | ASampleChangesNoFile | `probe/probe.ergo` | a sample leaves every path of the disk as it was |
@@ -208,7 +211,7 @@ Sessions list paths they still need, one per line, in files under
 | HoldsAreInside | `holds/holds.ergo` | a folder is held by what is open inside it, not beside it |
 | OwnedDecodes, ProcessDecodes | `darwin/darwin.ergo` | the kernel's records read back as written |
 
-On a Mac the gate also runs three comparisons with the real thing, each in a
+On a Mac the gate also runs four comparisons with the real thing, each in a
 scratch folder it makes and removes:
 
 - `parity/volume.ts`: on a small APFS disk image, what reclaim says a folder of
@@ -218,8 +221,10 @@ scratch folder it makes and removes:
   what they hold, and nothing they hold is removed.
 - `parity/survey.ts`: the reclaim skill's survey and this one on the same
   generated homes, item by item (not run where the skill is not).
+- `scripts/history-live.ts bound`: a lane made by `cp -c` is recorded with its own
+  bytes only, and a process with its CPU and the session its marker names.
 
-`bun scripts/history-live.ts watch|kill|cost|size` records a home it makes itself.
+`bun scripts/history-live.ts watch|bound|kill|cost|size` records a home it makes itself.
 
 `bun scripts/fixture.ts <reclaim-binary>` runs the same apply on a real btrfs
 volume made in a loop image (it needs passwordless sudo to mount it). The

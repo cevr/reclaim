@@ -6,8 +6,6 @@ package native
 
 import (
 	"bytes"
-	"errors"
-	"os"
 	"strings"
 )
 
@@ -64,14 +62,4 @@ func isID(value []byte) bool {
 // in all, its memory in all and the part a program can still have, in bytes.
 type Machine struct {
 	Load, SwapUsed, SwapTotal, Memory, Available int64
-}
-
-// Private makes the file at path, when it is not there, and lets only its
-// owner read it: SQLite gives its own files beside it the same mode.
-func Private(path string) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return err
-	}
-	return errors.Join(f.Chmod(0o600), f.Close())
 }

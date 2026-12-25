@@ -10,6 +10,7 @@ import { closeSync, fsyncSync, linkSync, mkdirSync, mkdtempSync, openSync, realp
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { subject, tools } from "../scripts/programs.ts";
+import { detach, disksOf } from "./detach.ts";
 
 const MiB = 1 << 20;
 const bin = subject(process.argv[2]);
@@ -27,12 +28,11 @@ const must = (argv: string[], env?: Record<string, string>) => {
 };
 
 let failed = false;
-let mounted = false;
+let disks: string[] = [];
 try {
   must(["hdiutil", "create", "-quiet", "-size", "2g", "-type", "SPARSE", "-fs", "APFS", "-volname", "reclaim-parity", image]);
   mkdirSync(at);
-  must(["hdiutil", "attach", "-quiet", "-nobrowse", "-noautofsck", "-mountpoint", at, image]);
-  mounted = true;
+  disks = disksOf(must(["hdiutil", "attach", "-nobrowse", "-noautofsck", "-mountpoint", at, image]));
   const home = join(at, "home");
   const scratch = join(home, "scratch");
   const file = (path: string, mib: number) => {
@@ -128,7 +128,7 @@ try {
   failed ||= !guarded;
   if (!statSync(join(home, "source", "a")).isFile()) failed = true;
 } finally {
-  if (mounted) must(["hdiutil", "detach", "-quiet", "-force", at]);
+  if (disks.length > 0) await detach(disks);
   rmSync(root, { recursive: true, force: true });
 }
 if (failed) process.exit(1);

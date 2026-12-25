@@ -1,0 +1,555 @@
+// Package transcripts takes the inline images out of an agent's transcript, a
+// file of one JSON value a line, and leaves its text: a line that holds no
+// image stays byte for byte, and a line that holds one is written again as
+// JavaScript writes the value (JSON.stringify of JSON.parse), which is how the
+// agents wrote it. It names nothing of reclaim.
+
+import slices
+import strconv
+import strings
+import utf8
+
+// Note is what stands where an image was.
+let Note = "[image removed to save disk]"
+
+// HasImage reports whether text may hold an inline image: the two words that
+// each kind of them has.
+func HasImage(text string) bool { strings.Contains(text, "\"base64\"") || strings.Contains(text, ";base64,") }
+
+// Cull is text with each image and document in base64 replaced by Note, the
+// copy the Read tool keeps for the terminal emptied, and the base64 characters
+// taken out (0, and text itself, when it holds none).
+func Cull(text string) (string, int) {
+	if !HasImage(text) {
+		return (text, 0)
+	}
+	let lines = strings.Split(text, "\n")
+	let mut out = []string{}
+	let mut taken = 0
+	for line in lines {
+		let (next, n) = CullLine(line)
+		out = out.Append(next)
+		taken = taken + n
+	}
+	if taken == 0 { (text, 0) } else { (strings.Join(out, "\n"), taken) }
+}
+
+// CullLine is Cull of one line. A line that is no JSON value stays.
+func CullLine(line string) (string, int) {
+	if !HasImage(line) {
+		return (line, 0)
+	}
+	let mut c = cursor{at: 0, depth: 0}
+	let v = whole(line, &c) catch {
+	case malformed:
+		return (line, 0)
+	}
+	let (next, n) = strip(v)
+	if n == 0 {
+		return (line, 0)
+	}
+	let mut parts = pile{items: []string{}}
+	spell(next, &parts)
+	(strings.Join(parts.items, ""), n)
+}
+
+// ── What is an image ──
+
+// node is one JSON value: an atom already spelled as JavaScript spells it, a
+// list or an object.
+type node = atom{Text string} | list{Items []node} | object{Members []member}
+
+type member { Key string, Value node }
+
+type pile { items []string }
+
+// strip is v without its images, and how many characters they were. Claude:
+// {type: image or document, source: {type: base64, data}}, and the Read tool's
+// {type: image, file: {base64}}, which keeps its shape. Codex: {type:
+// input_image, image_url: "data:..."}.
+func strip(v node) (node, int) {
+	match v {
+	case atom:
+		(v, 0)
+	case list as a:
+		let mut items = []node{}
+		let mut taken = 0
+		for x in a.Items {
+			let (next, n) = strip(x)
+			items = items.Append(next)
+			taken = taken + n
+		}
+		(list{Items: items}, taken)
+	case object as o:
+		let kind = textAt(v, "type")
+		let source = at(v, "source")
+		let data = textAt(source, "data")
+		if (kind == "\"image\"" || kind == "\"document\"") && textAt(source, "type") == "\"base64\"" && data != "" {
+			return (said("text"), units(data))
+		}
+		let copy = textAt(at(v, "file"), "base64")
+		if kind == "\"image\"" && units(copy) > 0 {
+			return (having(v, "file", having(at(v, "file"), "base64", atom{Text: "\"\""})), units(copy))
+		}
+		let address = textAt(v, "image_url")
+		if kind == "\"input_image\"" && strings.HasPrefix(address, "\"data:") {
+			return (said("input_text"), units(address))
+		}
+		let mut members = []member{}
+		let mut taken = 0
+		for m in o.Members {
+			let (next, n) = strip(m.Value)
+			members = members.Append(member{Key: m.Key, Value: next})
+			taken = taken + n
+		}
+		(object{Members: members}, taken)
+	}
+}
+
+// said is the note, as a text part of kind.
+func said(kind string) node { object{Members: []member{member{Key: "\"type\"", Value: atom{Text: "\"\(kind)\""}}, member{Key: "\"text\"", Value: atom{Text: "\"\(Note)\""}}}} }
+
+// at is v's member key, or an atom that is no text.
+func at(v node, key string) node {
+	match v {
+	case object as o:
+		for m in o.Members {
+			if m.Key == "\"\(key)\"" {
+				return m.Value
+			}
+		}
+	case atom, list:
+	}
+	atom{Text: "null"}
+}
+
+// textAt is v's member key as it is spelled, quotes and all, when it is a
+// text, else nothing.
+func textAt(v node, key string) string {
+	match at(v, key) {
+	case atom as a:
+		if strings.HasPrefix(a.Text, "\"") { a.Text } else { "" }
+	case list, object:
+		""
+	}
+}
+
+// having is v with the member key made value.
+func having(v node, key string, value node) node {
+	match v {
+	case object as o:
+		let mut members = []member{}
+		for m in o.Members {
+			members = members.Append(if m.Key == "\"\(key)\"" { member{Key: m.Key, Value: value} } else { m })
+		}
+		object{Members: members}
+	case atom, list:
+		v
+	}
+}
+
+// units is how many UTF-16 units the spelled text q holds, as JavaScript
+// counts its length.
+func units(q string) int {
+	if q.Len() < 2 {
+		return 0
+	}
+	let body = strings.Slice(q, 1, q.Len()-1)
+	let mut n = 0
+	let mut skip = 0
+	for i, r in body {
+		if i < skip {
+			continue
+		}
+		if r == '\\' {
+			skip = i + (if body[i+1] == 'u' { 6 } else { 2 })
+		}
+		n = n + (if int(r) > 0xFFFF { 2 } else { 1 })
+	}
+	n
+}
+
+// ── Reading and spelling ──
+
+type malformed {}
+
+// cursor is where a reader stands, and in how many lists and objects.
+type cursor { at int, depth int }
+
+// deepest is how many lists and objects may stand in each other: a line past it
+// is no transcript, and stays.
+let deepest = 10000
+
+func whole(s string, c mut cursor) node fails malformed {
+	let v = try value(s, c)
+	space(s, c)
+	if c.at != s.Len() {
+		return malformed
+	}
+	v
+}
+
+func space(s string, c mut cursor) {
+	for c.at < s.Len() && (s[c.at] == ' ' || s[c.at] == '\t' || s[c.at] == '\r' || s[c.at] == '\n') {
+		c.at = c.at + 1
+	}
+}
+
+func peek(s string, c mut cursor) byte { if c.at < s.Len() { s[c.at] } else { byte(0) } }
+
+func value(s string, c mut cursor) node fails malformed {
+	space(s, c)
+	let b = peek(s, c)
+	if b == '{' || b == '[' {
+		if c.depth == deepest {
+			return malformed
+		}
+		c.depth = c.depth + 1
+		let v = if b == '{' { try objectAt(s, c) } else { try listAt(s, c) }
+		c.depth = c.depth - 1
+		return v
+	}
+	if b == '"' {
+		return atom{Text: try textOf(s, c)}
+	}
+	for word in []string{"true", "false", "null"} {
+		if strings.HasPrefix(strings.Slice(s, c.at, if c.at+5 < s.Len() { c.at + 5 } else { s.Len() }), word) {
+			c.at = c.at + word.Len()
+			return atom{Text: word}
+		}
+	}
+	atom{Text: try numberOf(s, c)}
+}
+
+func listAt(s string, c mut cursor) node fails malformed {
+	let mut items = []node{}
+	c.at = c.at + 1
+	space(s, c)
+	if peek(s, c) == ']' {
+		c.at = c.at + 1
+		return list{Items: items}
+	}
+	for true {
+		items = items.Append(try value(s, c))
+		space(s, c)
+		let b = peek(s, c)
+		c.at = c.at + 1
+		if b == ']' {
+			break
+		}
+		if b != ',' {
+			return malformed
+		}
+	}
+	list{Items: items}
+}
+
+func objectAt(s string, c mut cursor) node fails malformed {
+	let mut members = []member{}
+	c.at = c.at + 1
+	space(s, c)
+	if peek(s, c) == '}' {
+		c.at = c.at + 1
+		return object{Members: members}
+	}
+	for true {
+		space(s, c)
+		if peek(s, c) != '"' {
+			return malformed
+		}
+		let key = try textOf(s, c)
+		space(s, c)
+		if peek(s, c) != ':' {
+			return malformed
+		}
+		c.at = c.at + 1
+		let v = try value(s, c)
+		// A key told twice keeps its first place and its last value.
+		let old = slices.IndexFunc(members, func(m member) bool { m.Key == key })
+		if old >= 0 {
+			members[old] = member{Key: key, Value: v}
+		} else {
+			members = members.Append(member{Key: key, Value: v})
+		}
+		space(s, c)
+		let b = peek(s, c)
+		c.at = c.at + 1
+		if b == '}' {
+			break
+		}
+		if b != ',' {
+			return malformed
+		}
+	}
+	object{Members: members}
+}
+
+// textOf is the text at c as JSON.stringify spells it, quotes and all: a
+// letter as itself, and an escape only where JSON needs one.
+func textOf(s string, c mut cursor) string fails malformed {
+	let from = c.at
+	let mut i = from + 1
+	let mut plain = true
+	for i < s.Len() && s[i] != '"' {
+		if s[i] < ' ' {
+			return malformed
+		}
+		if s[i] == '\\' {
+			plain = false
+			i = i + 1
+		}
+		i = i + 1
+	}
+	if i >= s.Len() {
+		return malformed
+	}
+	c.at = i + 1
+	let raw = strings.Slice(s, from, i+1)
+	if plain {
+		return raw
+	}
+	let mut out = []string{}
+	let mut start = 0
+	let mut k = 0
+	for k < raw.Len() {
+		if raw[k] != '\\' {
+			k = k + 1
+			continue
+		}
+		out = out.Append(strings.Slice(raw, start, k))
+		let e = raw[k+1]
+		if e == 'u' {
+			let hi = try hexAt(raw, k+2)
+			k = k + 6
+			if hi >= 0xD800 && hi < 0xDC00 && k+1 < raw.Len() && raw[k] == '\\' && raw[k+1] == 'u' {
+				let lo = try hexAt(raw, k+2)
+				if lo >= 0xDC00 && lo < 0xE000 {
+					out = out.Append(utf8.RuneText(rune(0x10000 + (hi-0xD800)*1024 + lo - 0xDC00)))
+					k = k + 6
+					start = k
+					continue
+				}
+			}
+			out = out.Append(unit(hi))
+		} else {
+			out = out.Append(match e {
+			case 'b':
+				"\\b"
+			case 'f':
+				"\\f"
+			case 'n':
+				"\\n"
+			case 'r':
+				"\\r"
+			case 't':
+				"\\t"
+			case '"':
+				"\\\""
+			case '\\':
+				"\\\\"
+			case '/':
+				"/"
+			case _:
+				return malformed
+			})
+			k = k + 2
+		}
+		start = k
+	}
+	strings.Join(out.Append(strings.Slice(raw, start, raw.Len())), "")
+}
+
+let digits = "0123456789abcdef"
+
+// unit is one UTF-16 unit as JSON.stringify writes it.
+func unit(n int) string {
+	match n {
+	case 8:
+		return "\\b"
+	case 9:
+		return "\\t"
+	case 10:
+		return "\\n"
+	case 12:
+		return "\\f"
+	case 13:
+		return "\\r"
+	case 34:
+		return "\\\""
+	case 92:
+		return "\\\\"
+	case _:
+	}
+	if n >= 32 && (n < 0xD800 || n > 0xDFFF) {
+		return utf8.RuneText(rune(n))
+	}
+	let mut out = "\\u"
+	for shift in []int{4096, 256, 16, 1} {
+		let d = n / shift % 16
+		out = out + strings.Slice(digits, d, d+1)
+	}
+	out
+}
+
+func hexAt(s string, from int) int fails malformed {
+	if from+4 > s.Len() {
+		return malformed
+	}
+	let mut n = 0
+	for i in from..from+4 {
+		let d = strings.Index(digits, strings.ToLower(strings.Slice(s, i, i+1)))
+		if d < 0 {
+			return malformed
+		}
+		n = n*16 + d
+	}
+	n
+}
+
+func numberOf(s string, c mut cursor) string fails malformed {
+	let from = c.at
+	if peek(s, c) == '-' {
+		c.at = c.at + 1
+	}
+	let first = peek(s, c)
+	let whole = digitsAt(s, c)
+	if whole == 0 || (first == '0' && whole > 1) {
+		return malformed
+	}
+	let mut simple = whole < 16
+	if peek(s, c) == '.' {
+		simple = false
+		c.at = c.at + 1
+		if digitsAt(s, c) == 0 {
+			return malformed
+		}
+	}
+	if peek(s, c) == 'e' || peek(s, c) == 'E' {
+		simple = false
+		c.at = c.at + 1
+		if peek(s, c) == '+' || peek(s, c) == '-' {
+			c.at = c.at + 1
+		}
+		if digitsAt(s, c) == 0 {
+			return malformed
+		}
+	}
+	let text = strings.Slice(s, from, c.at)
+	if simple && text != "-0" { text } else { Number(text) }
+}
+
+func digitsAt(s string, c mut cursor) int {
+	let from = c.at
+	for peek(s, c) >= '0' && peek(s, c) <= '9' {
+		c.at = c.at + 1
+	}
+	c.at - from
+}
+
+// Number is the JSON number text as JavaScript writes the double it reads:
+// the fewest digits that name it, plain from 1e-6 up to 1e21, and null when it
+// is past the largest double.
+func Number(text string) string {
+	let f = strconv.ParseFloat(text) catch {
+	case strconv.Malformed, strconv.OutOfRange:
+		return "null"
+	}
+	if f == 0.0 {
+		return "0"
+	}
+	let e = strconv.FormatFloat(f, 'e', -1)
+	let minus = if strings.HasPrefix(e, "-") { "-" } else { "" }
+	let parts = strings.Split(strings.TrimPrefix(e, "-"), "e")
+	let d = strings.ReplaceAll(parts[0], ".", "")
+	let power = strconv.Atoi(strings.TrimPrefix(parts[1], "+")) catch {
+	case strconv.Malformed, strconv.OutOfRange:
+		0
+	}
+	// point is where the dot stands, counted from the first digit.
+	let point = power + 1
+	if d.Len() <= point && point <= 21 {
+		return minus + d + strings.Repeat("0", point-d.Len())
+	}
+	if point > 0 && point <= 21 {
+		return minus + strings.Slice(d, 0, point) + "." + strings.Slice(d, point, d.Len())
+	}
+	if point > -6 && point <= 0 {
+		return minus + "0." + strings.Repeat("0", -point) + d
+	}
+	let sign = if power < 0 { "-" } else { "+" }
+	let size = if power < 0 { -power } else { power }
+	minus + strings.Slice(d, 0, 1) + (if d.Len() > 1 { "." + strings.Slice(d, 1, d.Len()) } else { "" }) + "e\(sign)\(size)"
+}
+
+// spell adds v's JSON to out. An object's keys that are whole numbers come
+// first, by size, as JavaScript keeps them.
+func spell(v node, out mut pile) {
+	match v {
+	case atom as a:
+		out.items = out.items.Append(a.Text)
+	case list as a:
+		out.items = out.items.Append("[")
+		for i, x in a.Items {
+			if i > 0 {
+				out.items = out.items.Append(",")
+			}
+			spell(x, out)
+		}
+		out.items = out.items.Append("]")
+	case object as o:
+		let numbered = slices.SortFunc(slices.Filter(o.Members, func(m member) bool { index(m.Key) >= 0 }), func(a member, b member) int { index(a.Key) - index(b.Key) })
+		let named = slices.Filter(o.Members, func(m member) bool { index(m.Key) < 0 })
+		out.items = out.items.Append("{")
+		for i, m in numbered.Concat(named) {
+			out.items = out.items.Append((if i > 0 { "," } else { "" }) + m.Key + ":")
+			spell(m.Value, out)
+		}
+		out.items = out.items.Append("}")
+	}
+}
+
+// index is the whole number the spelled key is, when JavaScript would order
+// it as one (0 to 2^32-2, no leading zero), else -1.
+func index(key string) int {
+	let k = strings.Slice(key, 1, key.Len()-1)
+	if k == "" || k.Len() > 10 || (k.Len() > 1 && k[0] == '0') {
+		return -1
+	}
+	let mut n = 0
+	for b in k.Bytes() {
+		if b < '0' || b > '9' {
+			return -1
+		}
+		n = n*10 + int(b-'0')
+	}
+	if n > 4294967294 { -1 } else { n }
+}
+
+// ── Laws ──
+
+// CullTakesOnlyImages: each kind of inline image is taken out and counted
+// once, what stands beside it is written as JavaScript writes it, and a line
+// without one, or that is no JSON, stays byte for byte.
+law CullTakesOnlyImages(n int, text string) {
+	let k = 1 + (if n < 0 { -(n % 90) } else { n % 90 })
+	let data = strings.Repeat("A", k)
+	let plain = "{ \"a\" : 1.0, \"t\":\"\(strings.Repeat("x", k))\" }"
+	let broken = "{\"type\":\"base64\",\"data\":\"\(data)\""
+	let line = "{\"b\": 1.0,\"2\":true, \"1\":[\"\\u0041\\/\\ud83d\\ude00\\uD800\\u001F\"],\"c\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"data\":\"\(data)\"}},{\"type\":\"input_image\",\"image_url\":\"data:;base64,\(data)\"},{\"type\":\"image\",\"file\":{\"base64\":\"\(data)\",\"n\":-0}},{\"type\":\"input_image\",\"image_url\":\"https://e.x/;base64,A\"},{\"type\":\"text\",\"text\":\"\(data)\"}]}"
+	let want = "{\"1\":[\"A/😀\\ud800\\u001f\"],\"2\":true,\"b\":1,\"c\":[{\"type\":\"text\",\"text\":\"\(Note)\"},{\"type\":\"input_text\",\"text\":\"\(Note)\"},{\"type\":\"image\",\"file\":{\"base64\":\"\",\"n\":0}},{\"type\":\"input_image\",\"image_url\":\"https://e.x/;base64,A\"},{\"type\":\"text\",\"text\":\"\(data)\"}]}"
+	let (got, taken) = Cull("\(plain)\n\(line)\n\(broken)\n")
+	let (same, none) = Cull("\(plain)\n\(broken)\n")
+	let (again, more) = Cull(got)
+	let (own, no) = Cull(text)
+	let deep = "\(strings.Repeat("[", deepest+1))\(line)\(strings.Repeat("]", deepest+1))"
+	let (tooDeep, zero) = CullLine(deep)
+	got == "\(plain)\n\(want)\n\(broken)\n" && taken == 3*k+13 && same == "\(plain)\n\(broken)\n" && none == 0 && again == got && more == 0 && own == text && no == 0 && tooDeep == deep && zero == 0
+}
+
+// NumbersAsJavaScript: a number is written with JavaScript's digits and in its
+// shape at each edge of it, and a whole number stays as it is.
+law NumbersAsJavaScript(n int) {
+	let k = n % 1000000000
+		Number("\(k)") == "\(k)" && Number("\(k)e0") == "\(k)" && Number("1e21") == "1e+21" && Number("1e20") == "100000000000000000000" && Number("12345678901234567890") == "12345678901234567000" && Number("0.000001") == "0.000001" &&
+		Number("1.5e-7") == "1.5e-7" && Number("-12.50") == "-12.5" && Number("1e999") == "null" && Number("-0.0") == "0" && Number("5e-324") == "5e-324"
+}

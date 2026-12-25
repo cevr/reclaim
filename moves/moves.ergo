@@ -1,0 +1,103 @@
+// Package moves is what a tool that puts files away needs of a file system
+// and std's fs does not offer: a move that never replaces what is there and
+// never copies, and a file's times set again after it is rewritten. Host is
+// this Mac's (its kernel's renameatx_np and utimensat), Memory a law's.
+
+import fs
+import fstest
+import strings
+
+extern go github.com/cevr/reclaim/moves/kernel.MoveNew func rawMoveNew(from string, to string) string needs go.Foreign
+extern go github.com/cevr/reclaim/moves/kernel.SetTimes func rawSetTimes(path string, asec int, ansec int, msec int, mnsec int) string needs go.Foreign
+extern go github.com/cevr/reclaim/moves/kernel.User func rawUser() int needs go.Foreign
+extern go github.com/cevr/reclaim/moves/kernel.LocalClock func rawLocalClock(sec int) string needs go.Foreign
+
+// Moves changes where a file is and when it says it was written.
+type Moves {
+	// MoveNew moves the file or folder at from to to in one step. It fails
+	// Exists when anything is at to, whoever put it there, and CrossDevice
+	// between two volumes: it never replaces and never copies.
+	MoveNew(from string, to string) fails fs.Exists | fs.CrossDevice | fs.NotFound | fs.Denied | fs.Failed,
+	// SetTimes gives the file at path the times of e.
+	SetTimes(path string, e fs.Entry) fails fs.NotFound | fs.Denied | fs.Failed,
+}
+
+// Host is this Mac's Moves.
+type Host { made bool } implements Moves
+
+// NewHost is this Mac's Moves.
+func NewHost() Host { Host{made: true} }
+
+// User is the number of the user this program runs as.
+func User() int needs go.Foreign { rawUser() }
+
+// LocalClock is sec (Unix seconds) on the owner's clock, as Finder spells it
+// in the name of a file whose own name the Trash holds already.
+func LocalClock(sec int) string needs go.Foreign { rawLocalClock(sec) }
+
+// MoveNew is one renameatx_np with RENAME_EXCL.
+func MoveNew(_ Host, from string, to string) fails fs.Exists | fs.CrossDevice | fs.NotFound | fs.Denied | fs.Failed needs go.Foreign {
+	let errno = rawMoveNew(from, to)
+	match errno {
+	case "0":
+	case "17", "66":
+		return fs.Exists{Path: to}
+	case "18":
+		return fs.CrossDevice{From: from, To: to}
+	case "2", "20":
+		return fs.NotFound{Path: from}
+	case "1", "13":
+		return fs.Denied{Path: from}
+	case _:
+		return fs.Failed{Path: from, Reason: "rename: errno \(errno)"}
+	}
+}
+
+// SetTimes is one utimensat, to the nanosecond.
+func SetTimes(_ Host, path string, e fs.Entry) fails fs.NotFound | fs.Denied | fs.Failed needs go.Foreign {
+	let errno = rawSetTimes(path, int(e.AccessTime.UnixSeconds()), int(e.AccessTime.Nanosecond()), int(e.ModTime.UnixSeconds()), int(e.ModTime.Nanosecond()))
+	match errno {
+	case "0":
+	case "2", "20":
+		return fs.NotFound{Path: path}
+	case "1", "13":
+		return fs.Denied{Path: path}
+	case _:
+		return fs.Failed{Path: path, Reason: "utimensat: errno \(errno)"}
+	}
+}
+
+// Memory is the Moves of a disk in memory. A memory disk sets no times, so
+// SetTimes writes what it was told into TimesOf(path).
+type Memory { Disk fstest.Memory } implements Moves
+
+// MoveNew is the disk's Rename where nothing is at to.
+func MoveNew(m Memory, from string, to string) fails fs.Exists | fs.CrossDevice | fs.NotFound | fs.Denied | fs.Failed {
+	if try there(m, to) {
+		return fs.Exists{Path: to}
+	}
+	try m.Disk.Rename(from, to)
+}
+
+func there(m Memory, path string) bool fails fs.Denied | fs.Failed {
+	let _ = m.Disk.ReadEntry(path) catch {
+	case fs.NotFound:
+		return false
+	case fs.Denied as d:
+		return d
+	case fs.Failed as f:
+		return f
+	}
+	true
+}
+
+// SetTimes records the time told for path.
+func SetTimes(m Memory, path string, e fs.Entry) fails fs.NotFound | fs.Denied | fs.Failed {
+	let _ = try m.Disk.ReadEntry(path)
+	let at = TimesOf(path)
+	try m.Disk.MkdirAll("/times")
+	try m.Disk.WriteFile(at, "\(e.ModTime.UnixSeconds())")
+}
+
+// TimesOf is where Memory keeps the time SetTimes gave path.
+func TimesOf(path string) string { "/times/" + strings.ReplaceAll(path, "/", "%") }

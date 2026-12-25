@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 const root = join(import.meta.dir, "..");
 const named = process.env.ERGO || "ergo";
 const ergo = named.includes("/") ? resolve(named) : named;
-// Three functions of package darwin call the module's own Go, which this
+// Functions of the packages darwin and moves call the module's own Go, which this
 // compiler builds only by its text route (GAPS.md).
 const env = { ...process.env, ERGO: ergo, ERGO_FALLBACK: "on", GOMAXPROCS: process.env.GOMAXPROCS ?? "4" };
 
@@ -28,6 +28,10 @@ const macOnly: [string, string, string?][] = [
   ["processes", "parity/processes.ts"],
   ["the record", "scripts/history-live.ts", "bound"],
   ["the skill", "parity/survey.ts"],
+  ["the Trash and the tools", "parity/trash.ts"],
+  ["the image cull", "parity/cull.ts"],
+  ["the agent files", "parity/prune.ts"],
+  ["the WebView leftovers", "parity/webview.ts"],
 ];
 
 const steps: [string, string[]][] = [

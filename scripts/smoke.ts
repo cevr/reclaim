@@ -83,7 +83,7 @@ try {
   check(trees.some((i) => i.id === `scratch:${home}/scratch/session`), "the config was read: its scratch folder is listed");
   check(trees.every((i) => !/Developer|\.ssh/.test(i.id.replaceAll(home, "~"))), "no checkout and no key is listed");
   const applied = run("apply", "--plan", survey.plan, "--force", "--dry-run", "--json");
-  check((applied.results as Result[]).length > 0 && (applied.results as Result[]).every((r) => mac || r.outcome === "would"), `the dry run would remove ${applied.results.length} items`);
+  check((applied.results as Result[]).length > 0 && (applied.results as Result[]).every((r) => r.outcome === "would"), `the dry run would remove ${applied.results.length} items`);
   check(listing(home).join("\n") === before, "the dry run changed nothing");
   for (const p of survey.problems) console.log(`info problem: ${p}`);
   for (const r of survey.refused.slice(0, 3)) console.log(`info refused: ${String(r).replaceAll(home, "~")}`);

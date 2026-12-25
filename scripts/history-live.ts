@@ -2,6 +2,7 @@
 // removes: nothing outside it is written, and no other process is stopped.
 //
 //	bun scripts/history-live.ts watch   20 samples, 3 s apart, while a folder grows and a process spins
+//	bun scripts/history-live.ts bound   on a Mac: a real clone weighs its own bytes, a real process is recorded (the gate runs it)
 //	bun scripts/history-live.ts kill    a sample killed (SIGKILL) at 40 points, two samples at once
 //
 //	bun scripts/history-live.ts cost    samples of a home of 300,000 files
@@ -10,7 +11,7 @@
 // RECLAIM names the binary (bin/reclaim).
 
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, readdirSync, lstatSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, lstatSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
@@ -95,6 +96,38 @@ async function watch() {
   const burned = history("burned", "--by", "session").rows.find((r: { name: string }) => r.name === "opencode ses_live");
   console.log(`  burned ${(burned?.cpuMillis ?? 0) / 1000} s at ${burned?.rate}% of a core: opencode ses_live`);
   check("which burned a core", burned !== undefined && burned.cpuMillis > 20_000);
+}
+
+// bound is what the binary's own providers must give on a Mac; every law of
+// the record holds its host in memory.
+async function bound() {
+  const app = join(home, "src/app");
+  const clone = join(home, "src/.work/app/clone");
+  writeFileSync(join(app, "big"), crypto.getRandomValues(new Uint8Array(65536)));
+  for (let i = 0; i < 9; i++) writeFileSync(join(app, "big"), readFileSync(join(app, "big")), { flag: "a" });
+  await sample();
+  const cp = Bun.spawnSync(["/bin/cp", "-Rc", app, clone]);
+  if (cp.exitCode !== 0) throw new Error(`cp -c: ${cp.stderr}`);
+  put(join(clone, "own"), 3 << 20);
+  // Not a program of the system's: macOS shows nobody the environment of those.
+  const spin = Bun.spawn([process.execPath, "-e", "for (;;);"], { cwd: clone, env: { PATH: env.PATH, OPENCODE_SESSION_ID: "ses_bound" }, stdout: "ignore" });
+  let seen;
+  try {
+    await sample();
+    await Bun.sleep(2000);
+    seen = await sample();
+  } finally {
+    spin.kill();
+    await spin.exited;
+  }
+  const rows = history("grew").rows;
+  const grown = rows.find((r: { name: string }) => r.name === clone)?.grew ?? 0;
+  console.log(`  the project holds ${lstatSync(join(app, "big")).size} bytes, its clone grew ${grown}`);
+  check("a lane made by cp -c weighs its own bytes only", grown >= 3 << 20 && grown < 4 << 20);
+  check("and the project it was cloned from lost nothing", !rows.some((r: { name: string }) => r.name === app));
+  check("a sample records this Mac's processes", seen.report.processes > 10);
+  const burned = history("burned", "--by", "session").rows.find((r: { name: string }) => r.name === "opencode ses_bound");
+  check("and the CPU of one, under the session its marker names", burned !== undefined && burned.cpuMillis > 1000);
 }
 
 async function kill() {
@@ -188,10 +221,11 @@ if (existsSync(base)) throw new Error("the scratch is there already");
 try {
   make();
   if (process.argv[2] === "watch") await watch();
+  else if (process.argv[2] === "bound") await bound();
   else if (process.argv[2] === "kill") await kill();
   else if (process.argv[2] === "cost") await cost();
   else if (process.argv[2] === "size") await size();
-  else throw new Error("say watch, kill, cost or size");
+  else throw new Error("say watch, bound, kill, cost or size");
 } finally {
   rmSync(base, { recursive: true, force: true });
 }

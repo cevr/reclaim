@@ -7,8 +7,8 @@ func Load(s Store) history.Prior fails history.Broken {
 	let none = []sql.Value{}
 	let last = try ask(s.db, "SELECT id, at FROM samples ORDER BY id DESC LIMIT 1", none)
 	let mut out = history.Prior{Last: numberAt(last, 0), At: numberAt(last, 1), Items: []history.Item{}, Walked: Map[string, int]{}, Walks: []history.Walk{}, Procs: []history.Known{}, Seen: []string{}}
-	for r in try ask(s.db, "SELECT path, unit, rule, project, lane, own, files, low, removed FROM items ORDER BY id", none) {
-		out.Items = out.Items.Append(history.Item{Path: text(r, 0), Unit: text(r, 1), Rule: text(r, 2), Place: history.Place{Project: text(r, 3), Lane: text(r, 4)}, Own: number(r, 5), Files: number(r, 6), Low: number(r, 7) != 0, Removed: number(r, 8)})
+	for r in try ask(s.db, "SELECT path, unit, rule, project, lane, own, lent, allocated, files, low, removed FROM items ORDER BY id", none) {
+		out.Items = out.Items.Append(history.Item{Path: text(r, 0), Unit: text(r, 1), Rule: text(r, 2), Place: history.Place{Project: text(r, 3), Lane: text(r, 4)}, Own: number(r, 5), Lent: number(r, 6), Allocated: number(r, 7), Files: number(r, 8), Low: number(r, 9) != 0, Removed: number(r, 10)})
 	}
 	for r in try ask(s.db, "SELECT root, walked FROM units", none) {
 		out.Walked[text(r, 0)] = number(r, 1)
@@ -25,8 +25,8 @@ func Load(s Store) history.Prior fails history.Broken {
 		for r in try ask(s.db, "SELECT dir, place, part FROM pending WHERE root = ? ORDER BY n", []sql.Value{t(root)}) {
 			walk.Pending = walk.Pending.Append(history.Pending{Dir: text(r, 0), From: number(r, 1), Part: text(r, 2)})
 		}
-		for r in try ask(s.db, "SELECT part, own, files, low FROM parts WHERE root = ?", []sql.Value{t(root)}) {
-			walk.Parts[text(r, 0)] = history.Sum{Own: number(r, 1), Files: number(r, 2), Low: number(r, 3) != 0}
+		for r in try ask(s.db, "SELECT part, own, allocated, files, low FROM parts WHERE root = ?", []sql.Value{t(root)}) {
+			walk.Parts[text(r, 0)] = history.Sum{Own: number(r, 1), Allocated: number(r, 2), Files: number(r, 3), Low: number(r, 4) != 0}
 		}
 		for r in try ask(s.db, "SELECT file, more FROM links WHERE root = ?", []sql.Value{t(root)}) {
 			walk.Linked[number(r, 0)] = number(r, 1)
@@ -39,7 +39,7 @@ func Load(s Store) history.Prior fails history.Broken {
 // known is a row of procs as JSON, part and left one of parts, pending and links.
 type known { P int, S int, T int, G string, A string, I string, J string, L string }
 
-type part { R string, P string, O int, F int, W bool }
+type part { R string, P string, O int, L int, F int, W bool }
 
 type left { R string, N int, D string, A int, P string }
 
@@ -62,7 +62,7 @@ func Commit(s Store, b history.Batch) fails history.Raced | history.Broken {
 			try run(c, "INSERT INTO volumes (sample, volume, free, low, total) SELECT ?, id, ?, ?, ? FROM names WHERE name = ?", []sql.Value{n(id), n(v.Free), n(v.Free), n(v.Total), t(v.Name)})
 		}
 		for it in b.Items {
-			try run(c, "INSERT INTO items (path, unit, rule, project, lane, own, files, low, removed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (path) DO UPDATE SET unit = excluded.unit, rule = excluded.rule, project = excluded.project, lane = excluded.lane, own = excluded.own, files = excluded.files, low = excluded.low, removed = excluded.removed WHERE own <> excluded.own OR files <> excluded.files OR low <> excluded.low OR removed <> excluded.removed", []sql.Value{t(it.Path), t(it.Unit), t(it.Rule), t(it.Place.Project), t(it.Place.Lane), n(it.Own), n(it.Files), n(if it.Low { 1 } else { 0 }), n(it.Removed)})
+			try run(c, "INSERT INTO items (path, unit, rule, project, lane, own, lent, allocated, files, low, removed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (path) DO UPDATE SET unit = excluded.unit, rule = excluded.rule, project = excluded.project, lane = excluded.lane, own = excluded.own, lent = excluded.lent, allocated = excluded.allocated, files = excluded.files, low = excluded.low, removed = excluded.removed WHERE own <> excluded.own OR lent <> excluded.lent OR allocated <> excluded.allocated OR files <> excluded.files OR low <> excluded.low OR removed <> excluded.removed", []sql.Value{t(it.Path), t(it.Unit), t(it.Rule), t(it.Place.Project), t(it.Place.Lane), n(it.Own), n(it.Lent), n(it.Allocated), n(it.Files), n(if it.Low { 1 } else { 0 }), n(it.Removed)})
 		}
 		for d in b.Changes {
 			try run(c, "INSERT OR IGNORE INTO names (name) VALUES (?)", []sql.Value{t(d.Session)})
@@ -105,7 +105,7 @@ func working(c sql.Conn, b history.Batch) fails history.Broken {
 	for w in b.Walks {
 		try run(c, "INSERT INTO walks (root, began, touched) VALUES (?, ?, ?)", []sql.Value{t(w.Root), n(w.Began), n(w.Touched)})
 		for name, s in w.Parts {
-			parts = parts.Append(part{R: w.Root, P: name, O: s.Own, F: s.Files, W: s.Low})
+			parts = parts.Append(part{R: w.Root, P: name, O: s.Own, L: s.Allocated, F: s.Files, W: s.Low})
 		}
 		for file, more in w.Linked {
 			links = links.Append(link{R: w.Root, F: file, M: more})
@@ -114,7 +114,7 @@ func working(c sql.Conn, b history.Batch) fails history.Broken {
 			pending = pending.Append(left{R: w.Root, N: i, D: p.Dir, A: p.From, P: p.Part})
 		}
 	}
-	try run(c, "INSERT INTO parts SELECT value ->> 'r', value ->> 'p', value ->> 'o', value ->> 'f', value ->> 'w' FROM json_each(?)", []sql.Value{t(json.Encode(json.Codec[[]part]{MaxBytes: 0, MaxDepth: 0}, parts))})
+	try run(c, "INSERT INTO parts SELECT value ->> 'r', value ->> 'p', value ->> 'o', value ->> 'l', value ->> 'f', value ->> 'w' FROM json_each(?)", []sql.Value{t(json.Encode(json.Codec[[]part]{MaxBytes: 0, MaxDepth: 0}, parts))})
 	try run(c, "INSERT INTO links SELECT value ->> 'r', value ->> 'f', value ->> 'm' FROM json_each(?)", []sql.Value{t(json.Encode(json.Codec[[]link]{MaxBytes: 0, MaxDepth: 0}, links))})
 	try run(c, "INSERT INTO pending SELECT value ->> 'r', value ->> 'n', value ->> 'd', value ->> 'a', value ->> 'p' FROM json_each(?)", []sql.Value{t(json.Encode(json.Codec[[]left]{MaxBytes: 0, MaxDepth: 0}, pending))})
 }

@@ -1,0 +1,263 @@
+// Package darwin is what macOS answers through its own system calls, behind
+// the shapes std has for Linux: Files is a clones.Clones (own bytes on APFS
+// by getattrlist), Table a host.System's process table and a holds.Holds
+// (sysctl and proc_info). Nothing here knows reclaim: the package is
+// written to be lifted into std (GAPS.md).
+
+import bits
+import fs
+import github.com/cevr/reclaim/clones
+import github.com/cevr/reclaim/holds
+import os/host
+import slices
+import strings
+
+extern go github.com/cevr/reclaim/darwin/kernel.Owned func rawOwned(path string) string needs go.Foreign
+extern go github.com/cevr/reclaim/darwin/kernel.RealName func rawRealName(path string) string needs go.Foreign
+extern go github.com/cevr/reclaim/darwin/kernel.Table func rawTable() string needs go.Foreign
+extern go github.com/cevr/reclaim/darwin/kernel.Task func rawTask(pid int) string needs go.Foreign
+extern go github.com/cevr/reclaim/darwin/kernel.Args func rawArgs(pid int) string needs go.Foreign
+extern go github.com/cevr/reclaim/darwin/kernel.TickRate func rawTickRate() int needs go.Foreign
+extern go github.com/cevr/reclaim/darwin/kernel.Holding func rawHolding(pid int) string needs go.Foreign
+
+// Files reads what a file of this Mac owns.
+type Files { made bool } implements clones.Clones
+
+// NewFiles is this Mac's Files.
+func NewFiles() Files { Files{made: true} }
+
+// ReadOwned asks APFS for the file's allocated and private bytes, its clone
+// family and the family's size. A volume that keeps no private size (not
+// APFS) leaves the file Unmeasured.
+func ReadOwned(_ Files, path string) clones.Owned fails fs.NotFound | fs.Denied | fs.Failed needs go.Foreign {
+	OwnedOf(try recordOf(path, rawOwned(path)))
+}
+
+// RealName is the name the kernel has for what path leads to: links
+// followed, and each part as the volume spells it (a Mac's volumes usually
+// take a name in any case, and an accented letter in either Unicode form).
+func RealName(path string) string fails fs.NotFound | fs.Denied | fs.Failed needs go.Foreign { try recordOf(path, rawRealName(path)) }
+
+// recordOf is what follows the errno in a getattrlist answer about path.
+func recordOf(path string, answer string) string fails fs.NotFound | fs.Denied | fs.Failed {
+	let errno = strings.Split(answer, " ")[0]
+	match errno {
+	case "0":
+		strings.Slice(answer, 2, answer.Len())
+	case "2", "20":
+		fs.NotFound{Path: path}
+	case "1", "13":
+		fs.Denied{Path: path}
+	case _:
+		fs.Failed{Path: path, Reason: "getattrlist: errno \(errno)"}
+	}
+}
+
+// OwnedOf decodes getattrlist's record: u32 length, five u32 of attributes
+// returned, i64 length of all forks, i64 allocated, i64 private, u64 clone id,
+// u32 clone count. What is allocated past the length is what APFS set aside for
+// a file it saw growing: it is not private yet, and goes with the file. A clone
+// written to since is the only one of its count, and still shares the rest.
+func OwnedOf(record string) clones.Owned {
+	if record.Len() < 60 {
+		return clones.Owned{Allocated: 0, Shared: 0, Method: fs.Unmeasured, Family: uint64(0), Refs: 1}
+	}
+	let returned = u32(record, 20)
+	let allocated = i64(record, 32)
+	if (returned & 0x8) == 0 {
+		return clones.Owned{Allocated: allocated, Shared: 0, Method: fs.Unmeasured, Family: uint64(0), Refs: 1}
+	}
+	let refs = if (returned & 0x1000) == 0 { 1 } else { u32(record, 56) }
+	let length = (i64(record, 24) + 4095) / 4096 * 4096
+	let used = if length < allocated { length } else { allocated }
+	let own = i64(record, 40)
+	clones.Owned{Allocated: allocated, Shared: if used > own { used - own } else { 0 }, Method: fs.Extents, Family: u64(record, 48), Refs: if refs < 1 { 1 } else { refs }}
+}
+
+// Table is this Mac's processes. Status is std's.
+type Table { std host.System } implements host.System, holds.Holds
+
+// NewTable is the process table of this Mac, with std's Status.
+func NewTable(std host.System) Table { Table{std: std} }
+
+// Status is std's answer.
+func Status(t Table, volumes []string) host.Status fails host.Unavailable | host.Malformed { try t.std.Status(volumes) }
+
+// Processes is every process by pid. StartTicks are hundredths of a second
+// since 1970, which tell a reused pid apart as Linux's since boot do. Of
+// another user's process the kernel gives its pid, parent, start and name
+// only: its times and memory are 0.
+func Processes(_ Table) []host.Process fails host.Unavailable | host.Malformed needs go.Foreign {
+	let table = rawTable()
+	if table == "" {
+		return host.Unavailable{Target: "kern.proc.all", Reason: "the kernel gave no table"}
+	}
+	let rate = rawTickRate()
+	let mut out = []host.Process{}
+	for p in EntriesOf(table) {
+		out = out.Append(ProcessOf(p, rawTask(p.PID), rawArgs(p.PID), rate))
+	}
+	out
+}
+
+// Held is every path each process of this user holds.
+func Held(_ Table) []holds.Hold fails host.Unavailable needs go.Foreign {
+	let table = rawTable()
+	if table == "" {
+		return host.Unavailable{Target: "kern.proc.all", Reason: "the kernel gave no table"}
+	}
+	let mut out = []holds.Hold{}
+	for p in EntriesOf(table) {
+		for i, path in strings.Split(rawHolding(p.PID), "\x00") {
+			if path != "" {
+				out = out.Append(holds.Hold{PID: p.PID, Comm: p.Comm, Path: path, Cwd: i == 0})
+			}
+		}
+	}
+	out
+}
+
+// Entry is what kinfo_proc says of one process.
+type Entry { PID int, PPID int, State string, Comm string, StartTicks int64 }
+
+// entryBytes is the size of struct kinfo_proc on a 64-bit Mac.
+let entryBytes = 648
+
+// EntriesOf decodes kern.proc.all, by ascending pid, without the kernel's own pid 0.
+func EntriesOf(table string) []Entry {
+	let mut out = []Entry{}
+	let mut at = (table.Len() / entryBytes) - 1
+	for at >= 0 {
+		let p = at * entryBytes
+		let pid = u32(table, p+40)
+		if pid > 0 {
+			out = out.Append(Entry{PID: pid, PPID: u32(table, p+560), State: stateOf(int(table[p+36])), Comm: text(table, p+243, 17), StartTicks: int64(i64(table, p)*100 + u32(table, p+8)/10000)})
+		}
+		at = at - 1
+	}
+	sorted(out)
+}
+
+func sorted(all []Entry) []Entry { slices.SortFunc(all, func(a Entry, b Entry) int { a.PID - b.PID }) }
+
+func stateOf(code int) string {
+	match code {
+	case 2:
+		"R"
+	case 3:
+		"S"
+	case 4:
+		"T"
+	case 5:
+		"Z"
+	case _:
+		"I"
+	}
+}
+
+// ProcessOf is e with its struct proc_taskinfo task, whose times are in units
+// of rate a second, and its arguments args.
+func ProcessOf(e Entry, task string, args string, rate int) host.Process {
+	let known = task.Len() >= 96
+	let per = if rate < 1 { 1 } else { rate }
+	host.Process{
+		PID:        e.PID,
+		PPID:       e.PPID,
+		State:      e.State,
+		Comm:       e.Comm,
+		Cmdline:    ArgsOf(args),
+		UserTicks:  int64(if known { hundredths(i64(task, 16), per) } else { 0 }),
+		SysTicks:   int64(if known { hundredths(i64(task, 24), per) } else { 0 }),
+		StartTicks: e.StartTicks,
+		RSSBytes:   int64(if known { i64(task, 8) } else { 0 }),
+		VSizeBytes: int64(if known { i64(task, 0) } else { 0 }),
+		Threads:    if known { u32(task, 84) } else { 0 },
+	}
+}
+
+// hundredths is n units of rate a second as hundredths of one.
+func hundredths(n int, rate int) int { n/rate*100 + n%rate*100/rate }
+
+// ArgsOf is the arguments in KERN_PROCARGS2's text.
+func ArgsOf(args string) []string {
+	let mut out = []string{}
+	if args.Len() < 4 {
+		return out
+	}
+	let count = u32(args, 0)
+	let mut at = 4
+	for at < args.Len() && args[at] != 0 {
+		at = at + 1
+	}
+	for at < args.Len() && args[at] == 0 {
+		at = at + 1
+	}
+	for out.Len() < count && at < args.Len() {
+		let word = text(args, at, args.Len()-at)
+		out = out.Append(word)
+		at = at + word.Len() + 1
+	}
+	out
+}
+
+// text is the bytes of record from at to a NUL, at most limit.
+func text(record string, at int, limit int) string {
+	let mut end = at
+	for end < record.Len() && end-at < limit && record[end] != 0 {
+		end = end + 1
+	}
+	strings.Slice(record, at, end)
+}
+
+func u32(t string, at int) int {
+	int(t[at]) | (int(t[at+1]) << 8) | (int(t[at+2]) << 16) | (int(t[at+3]) << 24)
+}
+
+func u64(t string, at int) uint64 { uint64(u32(t, at)) | (uint64(u32(t, at+4)) << 32) }
+
+func i64(t string, at int) int { int(bits.Signed64(u64(t, at))) }
+
+// le is n as width little-endian bytes.
+func le(n int, width int) string {
+	let mut out = []byte{}
+	for i in 0..width {
+		out = out.Append(byte((n >> (8 * i)) & 0xff))
+	}
+	strings.FromBytes(out)
+}
+
+// OwnedDecodes: a record of a file with its private size gives the shared
+// bytes and the family, and counts blocks set aside past its length as its own;
+// one without a private size is Unmeasured, never "shares nothing".
+law OwnedDecodes(blocks int, shared int, spare int, refs int) {
+	let used = abs(blocks%1000) * 4096
+	let s = abs(shared%(used/4096+1)) * 4096
+	let extra = abs(spare%64) * 4096
+	let r = 1 + abs(refs%9)
+	let head = le(60, 4) + le(0, 12) + le(6, 4)
+	let tail = le(if used > 0 { used - 1 } else { 0 }, 8) + le(used+extra, 8) + le(used-s, 8) + le(99, 8) + le(r, 4)
+	let full = OwnedOf(head + le(0x1108, 4) + tail)
+	let bare = OwnedOf(head + le(0, 4) + tail)
+	full == clones.Owned{Allocated: used + extra, Shared: s, Method: fs.Extents, Family: uint64(99), Refs: r} && bare.Method == fs.Unmeasured && bare.Allocated == used+extra
+}
+
+func abs(n int) int { if n < 0 { -n } else { n } }
+
+// ProcessDecodes: a process's times in the kernel's units are read as
+// hundredths of a second and its arguments come back whole; one the kernel
+// will not describe keeps its pid and start with no memory or time.
+law ProcessDecodes(args []string, seconds int) {
+	let secs = if seconds < 0 { -(seconds % 100000) } else { seconds % 100000 }
+	let mut packed = le(args.Len(), 4) + "/bin/x\x00\x00"
+	let mut want = []string{}
+	for a in args {
+		let w = "a" + strings.ReplaceAll(a, "\x00", "")
+		want = want.Append(w)
+		packed = packed + w + "\x00"
+	}
+	let e = Entry{PID: 5, PPID: 1, State: "S", Comm: "x", StartTicks: int64(12)}
+	let task = le(1000, 8) + le(4096, 8) + le(secs*24000000+12000000, 8) + le(0, 8) + le(0, 16) + le(0, 36) + le(3, 4) + le(0, 8)
+	let p = ProcessOf(e, task, packed, 24000000)
+	let other = ProcessOf(e, "", "", 24000000)
+	p.Cmdline == want && p.UserTicks == int64(secs*100+50) && p.RSSBytes == int64(4096) && p.Threads == 3 && other.RSSBytes == int64(0) && other.StartTicks == int64(12)
+}

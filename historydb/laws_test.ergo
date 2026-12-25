@@ -17,6 +17,7 @@ type Recorded {
 	CheckOvertaken() bool,
 	CheckBudget(entries uint8) bool,
 	CheckFair(small uint8) bool,
+	CheckClones() bool,
 	CheckPrivate() bool,
 	CheckVersions() bool,
 
@@ -55,6 +56,11 @@ type Recorded {
 	// ABigTreeHoldsUpNoOther: beside a tree that takes many samples to walk,
 	// every small one is measured in the first.
 	law ABigTreeHoldsUpNoOther(small uint8) { CheckFair(small) },
+
+	// ACloneIsNobodysLoss: a lane made as a clone of its project is no loss of
+	// the project's, and weighs what it wrote until that is removed; when the
+	// lane goes, that is no growth of the project's.
+	law ACloneIsNobodysLoss() { CheckClones() },
 
 	// NoSecretIsStored: no command line is in the store.
 	law NoSecretIsStored() { CheckPrivate() },
@@ -357,6 +363,45 @@ func CheckFair(_ onMemory, small uint8) bool needs go.Foreign {
 			}
 		}
 		r.Waiting == 1 && measured == lanes
+	})
+}
+
+func CheckClones(_ onMemory) bool needs go.Foreign {
+	opened(func(_ sql.DB, s Store) bool fails history.Broken | history.Raced {
+		let w = lived([]spin{})
+		let app = "/home/u/src/app"
+		let lane = "/home/u/src/.work/app/try"
+		w.plot.Plant(app+"/.git/HEAD", 40)
+		for i in 0..4 {
+			w.plot.Plant("\(app)/big\(i)", 256*mib)
+		}
+		let _ = try sampled(s, w, setup())
+		let step = func() fails history.Broken | history.Raced {
+			setTime(w, w.state.Get().Now+300)
+			let _ = try sampled(s, w, setup())
+		}
+		for i in 0..4 {
+			w.plot.Clone("\(app)/big\(i)", "\(lane)/big\(i)")
+		}
+		try step()
+		w.plot.Plant(lane+"/out", 10*mib)
+		try step()
+		let mut own = 0
+		for it in (try s.Load()).Items {
+			if it.Path == lane {
+				own = it.Own
+			}
+		}
+		// More clones that come beside it do not hide what is then removed.
+		w.plot.Clone(app+"/big0", lane+"/again")
+		try step()
+		w.plot.Uproot(lane + "/out")
+		try step()
+		let grew = try s.Grown(history.Window{From: 0, To: hour(9, 0)}, history.ByPath)
+		w.plot.Uproot(lane)
+		try step()
+		let end = try s.Grown(history.Window{From: 0, To: hour(9, 0)}, history.ByPath)
+		own == 10*mib && end == grew && grew.Len() == 1 && grew[0].Name == lane && grew[0].Grew == 10*mib && grew[0].Shrank == 10*mib
 	})
 }
 

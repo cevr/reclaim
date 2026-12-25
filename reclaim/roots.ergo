@@ -10,7 +10,7 @@ type TreeRoot { Rule string, Path string, Each bool }
 // Roots is every root plan surveys, by the survey's own order and guard, and
 // unmeasured: what a record of the same trees over time walks.
 func Roots(plan Plan) []TreeRoot needs Links {
-	let mut problems = Surveyed{made: true, Candidates: []Candidate{}, Refused: []Refusal{}, NotCaches: []NotACache{}, Problems: []string{}}
+	let mut problems = Surveyed{made: true, Candidates: []Candidate{}, Refused: []Refusal{}, NotCaches: []NotACache{}, Problems: []string{}, FreeBytes: 0, TotalBytes: 0}
 	let mut out = []TreeRoot{}
 	let mut seen = Map[string, bool]{}
 	let mut asked = [](string, bool, Path){}

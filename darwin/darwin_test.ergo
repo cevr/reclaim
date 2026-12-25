@@ -1,0 +1,6 @@
+import os/host
+
+// thisMac runs host.System's own laws over the kernel's table.
+let thisMac = context fails host.Malformed needs go.Foreign {
+	host.System: NewTable(try host.NewStatic(host.Status{Cores: 1, Load: host.LoadAvg{One: 0.0, Five: 0.0, Fifteen: 0.0, Running: 0, Entities: 0}, Memory: host.Memory{TotalBytes: 0, AvailableBytes: 0, FreeBytes: 0, UsedBytes: 0}, Volumes: []host.Volume{}}, []host.Process{})),
+}

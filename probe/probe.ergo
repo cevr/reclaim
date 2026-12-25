@@ -3,6 +3,7 @@
 // native), the ties of its processes and the state of the machine.
 
 import fs
+import github.com/cevr/reclaim/clones
 import github.com/cevr/reclaim/history
 import github.com/cevr/reclaim/memory
 import go github.com/cevr/reclaim/probe/native
@@ -13,11 +14,11 @@ import time
 
 // Disk is history.Trees over a file system. Counted says that a folder's
 // link count tells its entries (APFS: two more than it holds).
-type Disk { pages fs.Pages, owns fs.Owns, volumes host.Volumes, counted bool } implements history.Trees
+type Disk { pages fs.Pages, owns clones.Clones, volumes host.Volumes, counted bool } implements history.Trees
 
 // NewDisk is the trees of pages, with own bytes from owns where the volume of
 // a path shares extents.
-func NewDisk(pages fs.Pages, owns fs.Owns, volumes host.Volumes, counted bool) Disk { Disk{pages: pages, owns: owns, volumes: volumes, counted: counted} }
+func NewDisk(pages fs.Pages, owns clones.Clones, volumes host.Volumes, counted bool) Disk { Disk{pages: pages, owns: owns, volumes: volumes, counted: counted} }
 
 func Shares(d Disk, path string) bool {
 	with context { host.Volumes: d.volumes } {
@@ -33,14 +34,14 @@ func Page(d Disk, path string, from int, limit int, own bool) ([]history.Child, 
 	for c in page.Children {
 		let node = nodeOf(d, c.Entry)
 		if own && c.Entry.Kind == fs.FileEntry && c.Entry.AllocatedBytes > 0 {
-			let held = d.owns.ReadOwnership(path + "/" + c.Name) catch {
+			let held = d.owns.ReadOwned(path + "/" + c.Name) catch {
 			case fs.NotFound:
 				// It went away since the folder was read.
 				continue
 			case fs.Denied, fs.Failed:
-				fs.Ownership{Allocated: c.Entry.AllocatedBytes, Shared: 0, Method: fs.Unmeasured}
+				clones.Owned{Allocated: c.Entry.AllocatedBytes, Shared: 0, Method: fs.Unmeasured, Family: uint64(0), Refs: 1}
 			}
-			out = out.Append(history.Child{Name: c.Name, Node: history.Node{..node, Bytes: held.Allocated - held.Shared}})
+			out = out.Append(history.Child{Name: c.Name, Node: history.Node{..node, Bytes: held.Allocated - held.Shared, Shared: held.Shared, Family: int(held.Family), Refs: held.Refs}})
 		} else {
 			out = out.Append(history.Child{Name: c.Name, Node: node})
 		}
@@ -54,7 +55,7 @@ func Page(d Disk, path string, from int, limit int, own bool) ([]history.Child, 
 }
 
 func nodeOf(d Disk, e fs.Entry) history.Node {
-	history.Node{Kind: e.Kind, Bytes: e.AllocatedBytes, ID: e.ID, Links: if e.Kind == fs.DirEntry { 1 } else { e.Nlink }, Entries: if d.counted && e.Kind == fs.DirEntry { e.Nlink - 2 } else { -1 }}
+	history.Node{Kind: e.Kind, Bytes: e.AllocatedBytes, Shared: 0, Family: 0, Refs: 1, ID: e.ID, Links: if e.Kind == fs.DirEntry { 1 } else { e.Nlink }, Entries: if d.counted && e.Kind == fs.DirEntry { e.Nlink - 2 } else { -1 }}
 }
 
 // Host is the ties of this host's processes, and its load, swap and memory.
@@ -100,7 +101,7 @@ law ASampleChangesNoFile(caches uint8, text string) {
 	}
 	let before = memory.Snapshot(h.Disk)
 	let still = stillHost
-	let disk = NewDisk(h.Disk, h.Disk, h.Table, false)
+	let disk = NewDisk(h.Disk, clones.NewExtents(h.Disk), h.Table, false)
 	let how = history.Setup{
 		Plan:    reclaim.SamplePlan(reclaim.SampleConfig()),
 		Rules:   history.Rules{..history.DefaultRules(), TrackEach: []string{"/home/u"}},

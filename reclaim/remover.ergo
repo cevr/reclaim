@@ -67,9 +67,11 @@ func Apply(a Approved, g Guard, measure bool) Receipt needs Remover | Stopper | 
 	let mut at = Map[string, string]{}
 	if measure {
 		for c in a.picks {
-			match c.Target {
-			case Tree as t:
-				let dir = filepath.Dir(t.Path.text)
+			for i, p in PathsOf(c) {
+				if i > 0 {
+					break
+				}
+				let dir = filepath.Dir(p.text)
 				match Gauge.FreeBytes(dir) {
 				case option.Some[Free] as f:
 					at[dir] = f.Value.Volume
@@ -79,7 +81,6 @@ func Apply(a Approved, g Guard, measure bool) Receipt needs Remover | Stopper | 
 					}
 				case option.None:
 				}
-			case Proc:
 			}
 		}
 	}
@@ -88,18 +89,27 @@ func Apply(a Approved, g Guard, measure bool) Receipt needs Remover | Stopper | 
 	let mut after = Map[string, string]{}
 	for c in a.picks {
 		let r = Result{ID: c.ID, Rule: c.Rule, Outcome: Skipped{Why: "not applied"}, Expected: 0}
-		match c.Target {
-		case Tree as t:
-			match Protects(g, t.Path) {
+		let paths = PathsOf(c)
+		let mut blocked = false
+		for p in paths {
+			match Protects(g, p) {
 			case option.Some[Refusal] as hit:
-				results = results.Append(Result{..r, Outcome: Blocked{Refusal: hit.Value}})
-				continue
+				if !blocked {
+					results = results.Append(Result{..r, Outcome: Blocked{Refusal: hit.Value}})
+				}
+				blocked = true
 			case option.None:
 			}
+		}
+		if blocked {
+			continue
+		}
+		match c.Target {
+		case Tree, Trees:
 			let outcome = Remover.Remove(c)
 			match outcome {
 			case Removed as x:
-				let dir = filepath.Dir(t.Path.text)
+				let dir = if paths.Len() == 0 { "" } else { filepath.Dir(paths[0].text) }
 				match at.Get(dir) {
 				case option.Some[string] as v:
 					removed[v.Value] = maps0(removed, v.Value) + x.Own
@@ -109,7 +119,7 @@ func Apply(a Approved, g Guard, measure bool) Receipt needs Remover | Stopper | 
 				}
 			case WouldRemove, Stale, Blocked, Skipped, Broke:
 			}
-			results = results.Append(Result{..r, Outcome: outcome, Expected: t.Size.Own})
+			results = results.Append(Result{..r, Outcome: outcome, Expected: ownOf(c)})
 		case Proc:
 			results = results.Append(Result{..r, Outcome: Stopper.Stop(c)})
 		}
@@ -157,6 +167,8 @@ func ActionOf(c Candidate) string {
 		match c.Target {
 		case Tree as t:
 			"remove: \(Text(t.Path))"
+		case Trees as t:
+			"remove: \(listed(t.Paths))"
 		case Proc as p:
 			"stop: pid \(p.Pid)"
 		}
@@ -164,6 +176,8 @@ func ActionOf(c Candidate) string {
 		match c.Target {
 		case Tree as t:
 			"empty: \(Text(t.Path)) (the folder stays)"
+		case Trees as t:
+			"empty: \(listed(t.Paths)) (each folder stays)"
 		case Proc as p:
 			"stop: pid \(p.Pid)"
 		}
@@ -171,6 +185,8 @@ func ActionOf(c Candidate) string {
 		match c.Target {
 		case Tree as t:
 			"trim: the Go cache entries of \(Text(t.Path)) last used before \(x.Cutoff)"
+		case Trees as t:
+			"trim: \(listed(t.Paths))"
 		case Proc as p:
 			"stop: pid \(p.Pid)"
 		}
@@ -185,4 +201,16 @@ func joinArgs(argv []string) string {
 		s = if i == 0 { a } else { s + " " + a }
 	}
 	s
+}
+
+// ByHand says who runs c's command: this tool runs no other program that
+// removes, so the agent does.
+func ByHand(c Candidate) string { "not removed: \(ActionOf(c))" }
+
+// listed is the first of paths and how many more there are.
+func listed(paths []Path) string {
+	if paths.Len() == 0 {
+		return "nothing"
+	}
+	paths[0].text + (if paths.Len() > 1 { " and \(paths.Len() - 1) more" } else { "" })
 }

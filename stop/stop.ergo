@@ -23,7 +23,7 @@ func Stop(s Signal, c reclaim.Candidate) reclaim.Outcome {
 	let p = match c.Target {
 	case reclaim.Proc as p:
 		p
-	case reclaim.Tree:
+	case reclaim.Tree, reclaim.Trees:
 		return reclaim.Skipped{Why: "this stopper removes no tree"}
 	}
 	match c.How {

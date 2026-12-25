@@ -29,12 +29,37 @@ type Size { Allocated int, Own int, Method Method, Files int }
 type Identity { ID fs.FileID, ModUnix int64 }
 
 // Target is what a candidate names: a tree of the file system, or a
-// process of the process table (its start time tells a reused pid apart).
-type Target = Tree{Path Path, Size Size, Identity Identity} | Proc{Pid int, StartTicks int64, Comm string, Cmdline string, RSSBytes int64, CPUTicks int64}
+// process of the process table (its start time tells a reused pid apart),
+// or several trees freed as one (Trees: the clones of one family are often
+// in more than one of them, so only the set has an own size). Stamp digests
+// each tree's identity; no paths at all is what a tool keeps in a store of
+// its own (Docker's images), whose size the tool gave.
+type Target = Tree{Path Path, Size Size, Identity Identity} | Trees{Paths []Path, Size Size, Stamp string} | Proc{Pid int, StartTicks int64, Comm string, Cmdline string, RSSBytes int64, CPUTicks int64}
 
 // Candidate is one line of a survey: an id unique in its survey, what it
-// is, its tier, how it would be reclaimed and why it is listed.
-type Candidate { ID string, Rule string, Target Target, Tier Tier, How How, Why string }
+// is, its tier, how it would be reclaimed, why it is listed, and its Note.
+type Candidate { ID string, Rule string, Target Target, Tier Tier, How How, Why string, Note Note }
+
+// Note is what a Mac's rules say of an item beside its size: the category
+// it is in, what it is, who holds it (Busy, empty when nobody does: a busy
+// item is never removed), the whole days nothing in it changed (-1 when
+// its rule has no age) and how it comes back.
+type Note { Category string, What string, Busy string, IdleDays int, Comes string }
+
+// NoNote is the note of a rule that has nothing to add to its Why.
+func NoNote() Note { Note{Category: "", What: "", Busy: "", IdleDays: -1, Comes: ""} }
+
+// PathsOf is the trees c names: one, several, or none.
+func PathsOf(c Candidate) []Path {
+	match c.Target {
+	case Tree as t:
+		[]Path{t.Path}
+	case Trees as t:
+		t.Paths
+	case Proc:
+		[]Path{}
+	}
+}
 
 // Removable reports whether c has a way to be reclaimed at all.
 func Removable(c Candidate) bool {

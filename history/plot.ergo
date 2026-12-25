@@ -1,5 +1,6 @@
 import filepath
 import fs
+import option
 import os/host
 import slices
 import strings
@@ -19,7 +20,7 @@ func NewPlot(device int) Plot {
 
 // Plant puts a file of size bytes at path, with the folders above it.
 func Plant(p Plot, path string, size int) {
-	p.state.Update(func(s plotted) plotted { put(s, path, Node{Kind: fs.FileEntry, Bytes: size, ID: fs.NewFileID(uint64(p.device), uint64(s.next)), Links: 1, Entries: -1}) })
+	p.state.Update(func(s plotted) plotted { put(s, path, Node{Kind: fs.FileEntry, Bytes: size, Shared: 0, Family: 0, Refs: 1, ID: fs.NewFileID(uint64(p.device), uint64(s.next)), Links: 1, Entries: -1}) })
 }
 
 // Link gives the file at from a second name, to.
@@ -33,6 +34,39 @@ func Link(p Plot, from string, to string) {
 			s
 		}
 	})
+}
+
+// Clone copies the file at from to the path to as a clone: both share all it
+// holds with every other clone of it.
+func Clone(p Plot, from string, to string) {
+	p.state.Update(func(s plotted) plotted {
+		match s.files.Get(from) {
+		case Some as n:
+			let was = n.Value
+			let both = Node{..was, Bytes: 0, Shared: was.Bytes + was.Shared, Family: if was.Refs > 1 { was.Family } else { int(fs.Ino(was.ID)) }, Refs: 2}
+			let out = put(s, from, both)
+			related(put(out, to, Node{..both, ID: fs.NewFileID(uint64(p.device), uint64(out.next))}))
+		case None:
+			s
+		}
+	})
+}
+
+// related gives each file of a clone family the count of those there are: the
+// last one's bytes are its own.
+func related(s plotted) plotted {
+	let mut count = Map[int, int]{}
+	for _, n in s.files {
+		count[n.Family] = option.GetOr(count.Get(n.Family), 0) + 1
+	}
+	let mut out = s
+	for path, n in s.files {
+		let refs = option.GetOr(count.Get(n.Family), 1)
+		if n.Family != 0 {
+			out.files[path] = if refs > 1 { Node{..n, Refs: refs} } else { Node{..n, Bytes: n.Bytes + n.Shared, Shared: 0, Family: 0, Refs: 1} }
+		}
+	}
+	out
 }
 
 // Uproot removes the file or the folder at path with all in it.
@@ -55,7 +89,7 @@ func Uproot(p Plot, path string) {
 			out.dirs[up] = names.Value.Delete(filepath.Base(path))
 		case None:
 		}
-		out
+		related(out)
 	})
 }
 
@@ -102,7 +136,7 @@ func nodeAt(p Plot, s plotted, path string) Option[Node] {
 	}
 	match s.dirs.Get(path) {
 	case Some as names:
-		Some{Node{Kind: fs.DirEntry, Bytes: 0, ID: fs.NewFileID(uint64(p.device), uint64(0)), Links: 1, Entries: names.Value.Len()}}
+		Some{Node{Kind: fs.DirEntry, Bytes: 0, Shared: 0, Family: 0, Refs: 1, ID: fs.NewFileID(uint64(p.device), uint64(0)), Links: 1, Entries: names.Value.Len()}}
 	case None:
 		None
 	}

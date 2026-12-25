@@ -6,10 +6,11 @@ import testing
 import time
 
 // Node is what a walk reads of one path, links not followed: its kind, the
-// bytes that are its own, its device and file, its hard links and, for a
-// folder, how many entries it holds when the system says so without a read
-// (else -1).
-type Node { Kind fs.EntryKind, Bytes int, ID fs.FileID, Links int, Entries int }
+// bytes that are its own, those it shares with the Refs files of its clone
+// Family (0 and 1 when it is not asked or cannot be told), its device and
+// file, its hard links and, for a folder, how many entries it holds when the
+// system says so without a read (else -1).
+type Node { Kind fs.EntryKind, Bytes int, Shared int, Family int, Refs int, ID fs.FileID, Links int, Entries int }
 
 // Child is one entry of a folder.
 type Child { Name string, Node Node }
@@ -27,20 +28,23 @@ type Trees {
 // Limits bound one sample. Entries and Millis bound its walks; Page is how
 // many entries of a folder are read at once; a folder of more than Wide
 // entries is not read (0: no bound); an entry of a folder walked entry by
-// entry is followed by itself from Floor bytes on.
-type Limits { Entries int, Millis int, Page int, Wide int, Floor int }
+// entry is followed by itself from Floor bytes on; a walk keeps at most
+// Families clone families and links in mind, and what is shared in later ones
+// counts as shared with others.
+type Limits { Entries int, Millis int, Page int, Wide int, Floor int, Families int }
 
 // DefaultLimits is the budget docs/history.md states. wide says that the
 // system lists a folder only whole, so that its size bounds a read.
 func DefaultLimits(wide bool) Limits {
-	Limits{Entries: 200000, Millis: 10000, Page: if wide { 200000 } else { 1024 }, Wide: if wide { 200000 } else { 0 }, Floor: 1048576}
+	Limits{Entries: 200000, Millis: 10000, Page: if wide { 200000 } else { 1024 }, Wide: if wide { 200000 } else { 0 }, Floor: 1048576, Families: 50000}
 }
 
-// Sum is the size of a tree. Low says that a part of it could not be read,
+// Sum is the size of a tree: its own bytes, which are what removing it frees,
+// and all that is allocated to it, shared or not. Low says that a part of it could not be read,
 // so the tree holds at least this.
-type Sum { Own int, Files int, Low bool }
+type Sum { Own int, Allocated int, Files int, Low bool }
 
-let zero = Sum{Own: 0, Files: 0, Low: false}
+let zero = Sum{Own: 0, Allocated: 0, Files: 0, Low: false}
 
 // Unit is one tree a sample walks: Each says that every entry of Root is
 // summed by itself. Under is the projects folder it was found in, if any.
@@ -52,7 +56,8 @@ type Pending { Dir string, From int, Part string }
 
 // Walk is a walk of the unit at Root as far as it came: the folders still to
 // read, the sum of each part and, of each file met by one of its links, how
-// many are not met yet. Began is when it started, Touched
+// many are not met yet; and the same of each clone family, under a negative
+// name. Began is when it started, Touched
 // the last sample that read on.
 type Walk { Root string, Began int, Touched int, Pending []Pending, Parts Map[string, Sum], Linked Map[int, int] }
 
@@ -62,14 +67,14 @@ func start(u Unit, now int) Option[Walk] needs Trees {
 	case fs.NotFound:
 		return None
 	case fs.Denied, fs.Failed:
-		return Some{Walk{Root: u.Root, Began: now, Touched: now, Pending: []Pending{}, Parts: Map[string, Sum]{"": Sum{Own: 0, Files: 0, Low: true}}, Linked: Map[int, int]{}}}
+		return Some{Walk{Root: u.Root, Began: now, Touched: now, Pending: []Pending{}, Parts: Map[string, Sum]{"": Sum{Own: 0, Allocated: 0, Files: 0, Low: true}}, Linked: Map[int, int]{}}}
 	}
 	match top.Kind {
 	case fs.DirEntry:
-		let first = if u.Each { zero } else { Sum{..zero, Own: top.Bytes} }
+		let first = if u.Each { zero } else { Sum{..zero, Own: top.Bytes, Allocated: top.Bytes} }
 		Some{Walk{Root: u.Root, Began: now, Touched: now, Pending: []Pending{Pending{Dir: u.Root, From: 0, Part: ""}}, Parts: Map[string, Sum]{"": first}, Linked: Map[int, int]{}}}
 	case fs.FileEntry:
-		Some{Walk{Root: u.Root, Began: now, Touched: now, Pending: []Pending{}, Parts: Map[string, Sum]{"": Sum{Own: top.Bytes, Files: 1, Low: false}}, Linked: Map[int, int]{}}}
+		Some{Walk{Root: u.Root, Began: now, Touched: now, Pending: []Pending{}, Parts: Map[string, Sum]{"": Sum{Own: top.Bytes, Allocated: top.Bytes, Files: 1, Low: false}}, Linked: Map[int, int]{}}}
 	case fs.SymlinkEntry, fs.OtherEntry:
 		None
 	}
@@ -114,9 +119,9 @@ func goOn(w Walk, each bool, claimed Map[string, bool], limits Limits, room int,
 			match c.Node.Kind {
 			case fs.DirEntry:
 				if limits.Wide > 0 && c.Node.Entries > limits.Wide {
-					out.Parts[part] = Sum{Own: sum.Own + c.Node.Bytes, Files: sum.Files + c.Node.Entries, Low: true}
+					out.Parts[part] = Sum{Own: sum.Own + c.Node.Bytes, Allocated: sum.Allocated + c.Node.Bytes, Files: sum.Files + c.Node.Entries, Low: true}
 				} else {
-					out.Parts[part] = Sum{..sum, Own: sum.Own + c.Node.Bytes}
+					out.Parts[part] = Sum{..sum, Own: sum.Own + c.Node.Bytes, Allocated: sum.Allocated + c.Node.Bytes}
 					out.Pending = out.Pending.Append(Pending{Dir: path, From: 0, Part: part})
 				}
 			case fs.FileEntry, fs.SymlinkEntry, fs.OtherEntry:
@@ -130,7 +135,23 @@ func goOn(w Walk, each bool, claimed Map[string, bool], limits Limits, room int,
 						out.Linked = out.Linked.Delete(ino)
 					}
 				}
-				out.Parts[part] = Sum{..sum, Own: sum.Own + (if again { 0 } else { c.Node.Bytes }), Files: sum.Files + 1}
+				if again {
+					out.Parts[part] = Sum{..sum, Files: sum.Files + 1}
+					continue
+				}
+				let mut mine = c.Node.Bytes
+				if c.Node.Refs > 1 {
+					// What a family shares is the tree's own once all of it is here.
+					let name = -1 - c.Node.Family
+					let left = option.GetOr(out.Linked.Get(name), c.Node.Refs) - 1
+					if left == 0 {
+						mine = mine + c.Node.Shared
+						out.Linked = out.Linked.Delete(name)
+					} else if left < c.Node.Refs-1 || out.Linked.Len() < limits.Families {
+						out.Linked[name] = left
+					}
+				}
+				out.Parts[part] = Sum{..sum, Own: sum.Own + mine, Allocated: sum.Allocated + c.Node.Bytes + c.Node.Shared, Files: sum.Files + 1}
 			}
 		}
 		read = read + children.Len() + 1
@@ -218,9 +239,21 @@ func folders(dir string) []string needs Trees {
 	slices.Sort(out)
 }
 
+// inFolder is the bytes the law's sizes put in the folder d of its five.
+func inFolder(sizes []uint8, d int) int {
+	let mut sum = 0
+	for i, n in sizes {
+		if i%5 == d {
+			sum = sum + int(n)
+		}
+	}
+	sum
+}
+
 // AWalkInPiecesIsTheWalk: a walk stopped after every batch, however small,
 // and gone on with later sums to the walk that was never stopped, part by
-// part; it leaves out a claimed tree, and counts a file of two links once.
+// part; it leaves out a claimed tree, counts a file of two links once, and
+// what clones share once when all of them are in the tree, else not.
 law AWalkInPiecesIsTheWalk(sizes []uint8, page uint8) {
 	let plot = NewPlot(1)
 	for i, n in sizes {
@@ -229,6 +262,10 @@ law AWalkInPiecesIsTheWalk(sizes []uint8, page uint8) {
 	plot.Plant("/data/d0/mine/x", 7)
 	plot.Plant("/data/d1/taken/y", 1000)
 	plot.Link("/data/d0/mine/x", "/data/d0/mine/z")
+	plot.Plant("/data/d2/whole/a", 50)
+	plot.Clone("/data/d2/whole/a", "/data/d2/whole/b")
+	plot.Plant("/data/d3/part/a", 60)
+	plot.Clone("/data/d3/part/a", "/elsewhere/b")
 	let limits = Limits{..DefaultLimits(false), Page: int(page%7) + 1}
 	let claimed = Map[string, bool]{"/data/d1/taken": true}
 	let u = Unit{Root: "/data", Each: true, Rule: "tracked", Place: nowhere, Under: ""}
@@ -248,19 +285,8 @@ law AWalkInPiecesIsTheWalk(sizes []uint8, page uint8) {
 			w = next
 			turns = turns + 1
 		}
-		let mut want = 7
-		for i, n in sizes {
-			if i%5 == 0 {
-				want = want + int(n)
-			}
-		}
-		let mut beside = 0
-		for i, n in sizes {
-			if i%5 == 1 {
-				beside = beside + int(n)
-			}
-		}
-		partOf(whole, "d0").Own == want && partOf(whole, "d1").Own == beside && w.Parts == whole.Parts
+		let of = func(d int) int { inFolder(sizes, d) }
+		partOf(whole, "d0").Own == of(0)+7 && partOf(whole, "d1").Own == of(1) && partOf(whole, "d2").Own == of(2)+50 && partOf(whole, "d2").Allocated == of(2)+100 && partOf(whole, "d3").Own == of(3) && partOf(whole, "d3").Allocated == of(3)+60 && w.Parts == whole.Parts
 	}
 }
 
@@ -280,7 +306,7 @@ law AFolderTooWideIsCounted(over uint8) {
 		match start(u, 0) {
 		case Some as w:
 			let (got, _) = goOn(w.Value, false, Map[string, bool]{}, Limits{..DefaultLimits(true), Wide: 19}, 100000, clock.Now())
-			partOf(got, "") == Sum{Own: 3, Files: n + 1, Low: true}
+			partOf(got, "") == Sum{Own: 3, Allocated: 3, Files: n + 1, Low: true}
 		case None:
 			false
 		}

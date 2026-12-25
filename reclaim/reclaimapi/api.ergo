@@ -1,4 +1,5 @@
 import json
+import jsonschema
 import rpc
 import scope
 import sync
@@ -57,9 +58,44 @@ func Doc(op Op) string {
 func Schema(op Op) json.Value {
 	match op {
 	case SurveyOp:
-		json.Literal("{\"type\":\"object\",\"properties\":{\"processes\":{\"type\":\"integer\"}},\"required\":[\"processes\"]}")
+		json.Literal("{\"type\":\"object\",\"properties\":{\"processes\":{\"type\":\"integer\"},\"roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idleDays\":{\"type\":\"integer\"},\"buildDays\":{\"type\":\"integer\"},\"transcriptDays\":{\"type\":\"integer\"},\"keepSince\":{\"type\":\"integer\"},\"jobs\":{\"type\":\"integer\"}},\"required\":[\"processes\",\"roots\",\"idleDays\",\"buildDays\",\"transcriptDays\",\"keepSince\",\"jobs\"],\"description\":\"SurveyAsk is what a survey is asked: how many processes to list (0 for the default, 15), and on a Mac the code folders to scan (none for ~/Developer), the days without a change after which a project's node_modules (0 for 30), a build output (0 for 2) and an agent's files (0 for 7) are listed, the Unix time from which agent files are kept whatever their age (0 for none), and how many trees are sized at once (0 for 4). Elsewhere those change nothing.\"}")
 	case ApplyOp:
-		json.Literal("{\"type\":\"object\",\"properties\":{\"plan\":{\"type\":\"string\"},\"yes\":{\"type\":\"boolean\"},\"force\":{\"type\":\"boolean\"},\"dryRun\":{\"type\":\"boolean\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"plan\",\"yes\",\"force\",\"dryRun\",\"items\"]}")
+		json.Literal("{\"type\":\"object\",\"properties\":{\"plan\":{\"type\":\"string\"},\"yes\":{\"type\":\"boolean\"},\"force\":{\"type\":\"boolean\"},\"dryRun\":{\"type\":\"boolean\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"plan\",\"yes\",\"force\",\"dryRun\",\"items\"],\"description\":\"ApplyAsk is what an apply is asked. Plan is the id a survey gave. Yes removes the plan's items of the rules the config approves unattended; Force removes those of every regenerable rule; Items names items one by one instead (any tier, and a process when the config lets processes be stopped), and needs Yes. DryRun says what either would do and changes nothing. The never-touch list beats every flag.\"}")
+	}
+}
+
+// ReplySchema is the JSON schema of op's reply: the value of its done
+// Outcome, null for an operation with no value.
+func ReplySchema(op Op) json.Value {
+	match op {
+	case SurveyOp:
+		json.Literal("{\"type\":\"object\",\"properties\":{\"plan\":{\"type\":\"string\"},\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"rule\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\"},\"how\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"action\":{\"type\":\"string\"},\"removable\":{\"type\":\"boolean\"},\"why\":{\"type\":\"string\"},\"allocated\":{\"type\":\"integer\"},\"own\":{\"type\":\"integer\"},\"method\":{\"type\":\"string\"},\"files\":{\"type\":\"integer\"},\"dev\":{\"type\":\"integer\"},\"ino\":{\"type\":\"integer\"},\"modUnix\":{\"type\":\"integer\"},\"pid\":{\"type\":\"integer\"},\"startTicks\":{\"type\":\"integer\"},\"comm\":{\"type\":\"string\"},\"rss\":{\"type\":\"integer\"},\"cpuTicks\":{\"type\":\"integer\"},\"cutoff\":{\"type\":\"integer\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"stamp\":{\"type\":\"string\"},\"category\":{\"type\":\"string\"},\"what\":{\"type\":\"string\"},\"busy\":{\"type\":\"string\"},\"idleDays\":{\"type\":\"integer\"},\"comes\":{\"type\":\"string\"}},\"required\":[\"id\",\"rule\",\"kind\",\"path\",\"tier\",\"how\",\"argv\",\"action\",\"removable\",\"why\",\"allocated\",\"own\",\"method\",\"files\",\"dev\",\"ino\",\"modUnix\",\"pid\",\"startTicks\",\"comm\",\"rss\",\"cpuTicks\",\"cutoff\",\"paths\",\"stamp\",\"category\",\"what\",\"busy\",\"idleDays\",\"comes\"],\"description\":\"Item is one candidate as an agent reads it (JSON, MCP) and as a plan file keeps it: every field Restore needs to give the candidate back, with the state the survey saw.\"}},\"refused\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"notCaches\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"rule\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"why\":{\"type\":\"string\"}},\"required\":[\"rule\",\"path\",\"why\"],\"description\":\"NotACache is a cache line whose folder does not look like its rule's cache (Shape), or is a link: it is not surveyed, and why says so.\"}},\"problems\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"freeBytes\":{\"type\":\"integer\"},\"totalBytes\":{\"type\":\"integer\"}},\"required\":[\"plan\",\"items\",\"refused\",\"notCaches\",\"problems\",\"freeBytes\",\"totalBytes\"],\"description\":\"Report is a survey as an agent reads it: the plan id to pass to apply, the items, what the guard refused, the cache lines that name no cache, what could not be read, and the free and all bytes of a Mac's data volume (0 elsewhere).\"}")
+	case ApplyOp:
+		json.Literal("{\"type\":\"object\",\"properties\":{\"plan\":{\"type\":\"string\"},\"dryRun\":{\"type\":\"boolean\"},\"results\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"rule\":{\"type\":\"string\"},\"outcome\":{\"type\":\"string\"},\"detail\":{\"type\":\"string\"},\"expected\":{\"type\":\"integer\"},\"own\":{\"type\":\"integer\"},\"allocated\":{\"type\":\"integer\"},\"files\":{\"type\":\"integer\"}},\"required\":[\"id\",\"rule\",\"outcome\",\"detail\",\"expected\",\"own\",\"allocated\",\"files\"],\"description\":\"Done is one item of an apply: its outcome's name (removed, would, stale, blocked, skipped, failed), why, the bytes the survey expected, and, when removed, the exclusive and allocated bytes and the files the item held, measured from the item itself at its removal.\"}},\"byRule\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"rule\":{\"type\":\"string\"},\"items\":{\"type\":\"integer\"},\"expected\":{\"type\":\"integer\"},\"removed\":{\"type\":\"integer\"}},\"required\":[\"rule\",\"items\",\"expected\",\"removed\"],\"description\":\"RuleShare is one rule's share of an apply: its items removed (or, in a dry run, that would be), the bytes the survey expected of them, and the exclusive bytes measured from them as they were removed (0 in a dry run).\"}},\"expected\":{\"type\":\"integer\"},\"removed\":{\"type\":\"integer\"},\"volumes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"volume\":{\"type\":\"string\"},\"gained\":{\"type\":\"integer\"},\"removed\":{\"type\":\"integer\"},\"allocated\":{\"type\":\"integer\"},\"mark\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"_tag\":{\"const\":\"Accounted\"}},\"required\":[\"_tag\"]},{\"type\":\"object\",\"properties\":{\"_tag\":{\"const\":\"Moved\"},\"by\":{\"type\":\"integer\"}},\"required\":[\"_tag\",\"by\"]}],\"description\":\"Mark says how a volume's gain over an apply stands to what was removed from it: accounted for by the bytes removed (no less than their exclusive bytes, no more than their allocated bytes), or moved by By bytes past that, because other writers changed the volume under the apply. A moved gain is never an item's: the items' bytes are measured from the items.\"}},\"required\":[\"volume\",\"gained\",\"removed\",\"allocated\",\"mark\"],\"description\":\"VolumeGain is one volume's gain over the whole apply, read once before the first removal and once after the last, with the bytes the apply removed from it and the mark that compares the two.\"}}},\"required\":[\"plan\",\"dryRun\",\"results\",\"byRule\",\"expected\",\"removed\",\"volumes\"],\"description\":\"Applied is an apply's receipt: every item, each rule's share, the totals of the items removed or (dry run) to be removed, and each volume's gain over the whole apply, marked Moved when other writers changed the volume under it. On an unchanged host a dry run's Expected is what the apply then removes (DryExpectsWhatApplyRemoves).\"}")
+	}
+}
+
+// FailureSchema is the JSON schema of f's wire JSON form: the tagged
+// object every transport writes a record failure as, or the union value
+// its variants write. NoFailure conforms to nothing.
+func FailureSchema(f Failure) json.Value {
+	match f {
+	case BadPlan:
+		json.Literal("{\"type\":\"object\",\"properties\":{\"_tag\":{\"const\":\"BadPlan\"},\"plan\":{\"type\":\"string\"},\"why\":{\"type\":\"string\"}},\"required\":[\"_tag\",\"plan\",\"why\"],\"description\":\"BadPlan is the failure of a plan file that does not restore: a field Restore cannot read, or an id that is not its items' digest.\"}")
+	case NeedsConsent:
+		json.Literal("{\"type\":\"object\",\"properties\":{\"_tag\":{\"const\":\"NeedsConsent\"},\"flag\":{\"type\":\"string\"},\"why\":{\"type\":\"string\"}},\"required\":[\"_tag\",\"flag\",\"why\"],\"description\":\"NeedsConsent is the failure of an apply that removes without saying so: Flag is what to pass. The tool never asks; an agent reads the flag.\"}")
+	case NoPlan:
+		json.Literal("{\"type\":\"object\",\"properties\":{\"_tag\":{\"const\":\"NoPlan\"},\"plan\":{\"type\":\"string\"}},\"required\":[\"_tag\",\"plan\"],\"description\":\"NoPlan is the failure of an apply of a plan id no survey on this host saved.\"}")
+	case NotRemovable:
+		json.Literal("{\"type\":\"object\",\"properties\":{\"_tag\":{\"const\":\"NotRemovable\"},\"id\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}},\"required\":[\"_tag\",\"id\",\"reason\"],\"description\":\"NotRemovable is the failure of an approval of a Held candidate, or of a process the policy only lists.\"}")
+	case PlanFailed:
+		json.Literal("{\"type\":\"object\",\"properties\":{\"_tag\":{\"const\":\"PlanFailed\"},\"why\":{\"type\":\"string\"}},\"required\":[\"_tag\",\"why\"],\"description\":\"PlanFailed is the failure of a survey asked for a folder that is no path, or whose plan could not be saved.\"}")
+	case Refused:
+		json.Literal("{\"type\":\"object\",\"properties\":{\"_tag\":{\"const\":\"Refused\"},\"id\":{\"type\":\"string\"},\"refusal\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"entry\":{\"type\":\"string\"},\"why\":{\"type\":\"string\"}},\"required\":[\"path\",\"entry\",\"why\"],\"description\":\"Refusal says why Guard refuses a path: the protected entry it hits.\"}},\"required\":[\"_tag\",\"id\",\"refusal\"],\"description\":\"Refused is the failure of an approval, or a removal, of a path the never-touch list protects.\"}")
+	case StalePlan:
+		json.Literal("{\"type\":\"object\",\"properties\":{\"_tag\":{\"const\":\"StalePlan\"},\"plan\":{\"type\":\"string\"},\"why\":{\"type\":\"string\"}},\"required\":[\"_tag\",\"plan\",\"why\"],\"description\":\"StalePlan is the failure of an apply of a plan that is no longer good: made under another config, or more than a day ago. The agent surveys again.\"}")
+	case Unknown:
+		json.Literal("{\"type\":\"object\",\"properties\":{\"_tag\":{\"const\":\"Unknown\"},\"id\":{\"type\":\"string\"}},\"required\":[\"_tag\",\"id\"],\"description\":\"Unknown is the failure of an approval of an id the survey did not list.\"}")
 	}
 }
 
@@ -326,4 +362,59 @@ law ClientIsCall(r Request, g Given) {
 		return false
 	}
 	got == want && sent.Get() == []Request{r} && gotChecked == want && sentChecked.Get() == []Request{r}
+}
+func tagObject(tag string, v json.Value) json.Value {
+	match v {
+	case json.Object as o:
+		let mut members = []json.Member{json.Member{Key: "_tag", Value: json.Str{Value: tag}}}
+		for m in o.Members {
+			members = members.Append(m)
+		}
+		json.Object{Members: members}
+	case json.Null, json.Boolean, json.Num, json.Str, json.Array:
+		v
+	}
+}
+
+func fitsJSON(raw json.Value, v json.Value) bool {
+	let s = jsonschema.Of(raw) catch {
+	case _:
+		return false
+	}
+	jsonschema.Conforms(s, v)
+}
+
+// ReplyFitsItsSchema: the outcome of r under g conforms to the JSON
+// schema of its operation's reply when done, and to that of its failure
+// when rejected.
+law ReplyFitsItsSchema(r Request, g Given) {
+	let o = OutcomeOf(r, g)
+	match o {
+	case Done as done:
+		match done.Reply {
+		case SurveyReply as reply:
+			fitsJSON(ReplySchema(SurveyOp), json.Literal(rpc.Encode(reply.Value)))
+		case ApplyReply as reply:
+			fitsJSON(ReplySchema(ApplyOp), json.Literal(rpc.Encode(reply.Value)))
+		}
+	case Rejected as rejected:
+		match rejected.Failure {
+		case BadPlan as failure:
+			fitsJSON(FailureSchema(rejected.Failure), tagObject("BadPlan", json.Literal(rpc.Encode(failure.E))))
+		case NeedsConsent as failure:
+			fitsJSON(FailureSchema(rejected.Failure), tagObject("NeedsConsent", json.Literal(rpc.Encode(failure.E))))
+		case NoPlan as failure:
+			fitsJSON(FailureSchema(rejected.Failure), tagObject("NoPlan", json.Literal(rpc.Encode(failure.E))))
+		case NotRemovable as failure:
+			fitsJSON(FailureSchema(rejected.Failure), tagObject("NotRemovable", json.Literal(rpc.Encode(failure.E))))
+		case PlanFailed as failure:
+			fitsJSON(FailureSchema(rejected.Failure), tagObject("PlanFailed", json.Literal(rpc.Encode(failure.E))))
+		case Refused as failure:
+			fitsJSON(FailureSchema(rejected.Failure), tagObject("Refused", json.Literal(rpc.Encode(failure.E))))
+		case StalePlan as failure:
+			fitsJSON(FailureSchema(rejected.Failure), tagObject("StalePlan", json.Literal(rpc.Encode(failure.E))))
+		case Unknown as failure:
+			fitsJSON(FailureSchema(rejected.Failure), tagObject("Unknown", json.Literal(rpc.Encode(failure.E))))
+		}
+	}
 }

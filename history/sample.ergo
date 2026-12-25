@@ -17,9 +17,11 @@ type Gauges {
 type Volume { Name string, Free int, Total int }
 
 // Item is one path the record follows: the unit it was found by, its rule
-// and place, its level when it was last walked, and the bytes applies
-// removed of it since (Removed), not yet accounted for.
-type Item { Path string, Unit string, Rule string, Place Place, Own int, Files int, Low bool, Removed int }
+// and place, its own bytes and all allocated to it when it was last walked,
+// and the bytes applies removed of it since (Removed), not yet accounted for.
+// Lent is what was its own until a clone made elsewhere came to share it:
+// nothing was freed then, so its level, Own and Lent, stayed.
+type Item { Path string, Unit string, Rule string, Place Place, Own int, Lent int, Allocated int, Files int, Low bool, Removed int }
 
 // Change is what a finished walk found of an item: the bytes it gained and
 // lost since the walk before, Span seconds earlier, the highest level seen,
@@ -430,7 +432,7 @@ func walkUnits(setup Setup, prior Prior, procs []Known, units []Unit, began time
 		case Some as it:
 			// A unit no longer asked for (a lane that was removed) is not
 			// walked: what is not there any more is gone.
-			if claimed.Get(it.Value.Unit) == None && it.Value.Own > 0 && !there(it.Value.Unit) {
+			if claimed.Get(it.Value.Unit) == None && level(it.Value) > 0 && !there(it.Value.Unit) {
 				change(it.Value, zero, out.At-prior.At, Unknown, &l, out)
 			}
 		case None:
@@ -464,7 +466,7 @@ func settle(setup Setup, prior Prior, u Unit, parts Map[string, Sum], at Map[str
 	let span = out.At - (if before == 0 { prior.At } else { before })
 	let mut found = Map[string, bool]{}
 	let mut levels = [](Item, Sum){}
-	let fresh = func(path string, place Place) Item { Item{Path: path, Unit: u.Root, Rule: u.Rule, Place: place, Own: 0, Files: 0, Low: false, Removed: 0} }
+	let fresh = func(path string, place Place) Item { Item{Path: path, Unit: u.Root, Rule: u.Rule, Place: place, Own: 0, Lent: 0, Allocated: 0, Files: 0, Low: false, Removed: 0} }
 	let mut small = zero
 	let mut names = []string{}
 	for name, _ in parts {
@@ -474,7 +476,7 @@ func settle(setup Setup, prior Prior, u Unit, parts Map[string, Sum], at Map[str
 		let sum = option.GetOr(parts.Get(name), zero)
 		let path = if name == "" { u.Root } else { u.Root + "/" + name }
 		if u.Each && !has(*l, path) && sum.Own < setup.Limits.Floor {
-			small = Sum{Own: small.Own + sum.Own, Files: small.Files + sum.Files, Low: small.Low || sum.Low}
+			small = Sum{Own: small.Own + sum.Own, Allocated: small.Allocated + sum.Allocated, Files: small.Files + sum.Files, Low: small.Low || sum.Low}
 			continue
 		}
 		let it = match l.items.Get(path) {
@@ -496,7 +498,7 @@ func settle(setup Setup, prior Prior, u Unit, parts Map[string, Sum], at Map[str
 	for path in l.names {
 		match l.items.Get(path) {
 		case Some as it:
-			if it.Value.Unit == u.Root && found.Get(path) == None && it.Value.Own > 0 {
+			if it.Value.Unit == u.Root && found.Get(path) == None && level(it.Value) > 0 {
 				levels = levels.Append((it.Value, zero))
 			}
 		case None:
@@ -505,7 +507,7 @@ func settle(setup Setup, prior Prior, u Unit, parts Map[string, Sum], at Map[str
 	for level in levels {
 		let (it, sum) = level
 		if base || it.Low != sum.Low {
-			keep(l, Item{..it, Own: sum.Own, Files: sum.Files, Low: sum.Low, Removed: 0})
+			keep(l, Item{..it, Own: sum.Own, Lent: 0, Allocated: sum.Allocated, Files: sum.Files, Low: sum.Low, Removed: 0})
 		} else {
 			change(it, sum, span, option.GetOr(at.Get(key(it.Place)), Unknown), l, out)
 		}
@@ -516,17 +518,60 @@ func settle(setup Setup, prior Prior, u Unit, parts Map[string, Sum], at Map[str
 // until, with later ones, it is one.
 let step = 65536
 
+// level is what the record says it holds.
+func level(it Item) int { it.Own + it.Lent }
+
+// lentOf is what it, now of size sum, has lent to clones of its files. Own
+// bytes that fell further than the allocated ones were not freed: they became
+// shared. Own bytes that rose further come back first from what was lent; the
+// rest is a clone that was written over, which takes room. Nothing more is lent
+// than is shared.
+func lentOf(it Item, sum Sum) int {
+	let own = sum.Own - it.Own
+	let all = sum.Allocated - it.Allocated
+	let lent = if own < 0 {
+		it.Lent + most(0, -own-most(0, -all))
+	} else {
+		most(0, it.Lent-most(0, own-most(0, all)))
+	}
+	-most(-lent, sum.Own-sum.Allocated)
+}
+
+func most(a int, b int) int { if a > b { a } else { b } }
+
+// CloningFreesNothing: whatever a tree holds, cloning it elsewhere and
+// removing the clone again is no change of it, and what is removed of it or
+// written over in it meanwhile is.
+law CloningFreesNothing(size uint16, gone uint16, over uint16) {
+	let was = Item{Path: "/a", Unit: "/a", Rule: "project", Place: nowhere, Own: int(size) + int(gone), Lent: 0, Allocated: int(size) + int(gone), Files: 1, Low: false, Removed: 0}
+	let to = func(it Item, own int, all int) Item {
+		let sum = Sum{Own: own, Allocated: all, Files: 1, Low: false}
+		Item{..it, Own: own, Lent: lentOf(it, sum), Allocated: all}
+	}
+	let whole = level(was)
+	let cloned = to(was, 0, whole)
+	// A clone of the tree, itself new, that wrote over some of what it shares.
+	let clone = to(Item{..was, Own: 0, Allocated: whole}, most(0, whole-int(over)), whole)
+	// The clone's files that are still whole go with it.
+	let less = to(was, 0, int(size))
+	level(cloned) == whole && level(to(cloned, whole, whole)) == whole && level(clone) == most(0, whole-int(over)) && level(to(cloned, 0, 0)) == 0 && level(less) == int(size) && level(to(cloned, int(over), whole+int(over))) == whole+int(over)
+}
+
 // change moves it to the level sum, and records the bytes it gained and lost
 // on the way: what an apply removed since the walk before was lost, and as
 // much of it as is there again was gained.
 func change(it Item, sum Sum, span int, session string, l mut ledger, out mut Batch) {
-	let net = sum.Own - it.Own
-	if it.Removed == 0 && net > -step && net < step && !(sum.Own == 0 && net != 0) {
-		keep(l, it)
+	let lent = lentOf(it, sum)
+	let now = sum.Own + lent
+	let net = now - level(it)
+	if it.Removed == 0 && net > -step && net < step && !(now == 0 && net != 0) {
+		// The level stays, and with it what is still to be told.
+		let own = level(it) - lent
+		keep(l, Item{..it, Own: own, Lent: lent, Allocated: own + sum.Allocated - sum.Own})
 		return
 	}
 	let grew = if net+it.Removed > 0 { net + it.Removed } else { 0 }
-	let peak = slices.Fold([]int{it.Own, sum.Own, it.Removed}, 0, func(a int, b int) int { if a > b { a } else { b } })
+	let peak = slices.Fold([]int{level(it), now, it.Removed}, 0, func(a int, b int) int { if a > b { a } else { b } })
 	out.Changes = out.Changes.Append(Change{Path: it.Path, Session: session, Grew: grew, Shrank: grew - net, Peak: peak, Span: span})
-	keep(l, Item{..it, Own: sum.Own, Files: sum.Files, Low: sum.Low, Removed: 0})
+	keep(l, Item{..it, Own: sum.Own, Lent: lent, Allocated: sum.Allocated, Files: sum.Files, Low: sum.Low, Removed: 0})
 }

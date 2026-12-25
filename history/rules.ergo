@@ -76,7 +76,7 @@ func ParseRules(text string, home string) Rules fails reclaim.BadConfig {
 		if f.Len() == 0 {
 			continue
 		}
-		let bad = func(why string) reclaim.BadConfig { reclaim.BadConfig{Line: i + 1, Text: raw, Reason: why} }
+		let bad = func(why string) reclaim.BadConfig { reclaim.BadConfig{File: "history", Line: i + 1, Text: raw, Reason: why} }
 		if f[0] == "agent" && f.Len() == 4 {
 			let kind = match f[3] {
 			case "one":

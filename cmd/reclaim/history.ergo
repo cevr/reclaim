@@ -1,8 +1,8 @@
 import fs
 import github.com/cevr/ergo/modules/sqlite/sqlite
+import github.com/cevr/reclaim/darwin
 import github.com/cevr/reclaim/history
 import github.com/cevr/reclaim/historydb
-import github.com/cevr/reclaim/links
 import github.com/cevr/reclaim/probe
 import go github.com/cevr/reclaim/probe/native
 import github.com/cevr/reclaim/receipts
@@ -173,8 +173,11 @@ func opened(dir string) (historydb.Store, sqlite.DB) fails history.Broken needs 
 // the system frees it however this program ends.
 func sampleCommand(files fs.Host, asJSON bool) fails os.Exit needs os.Ambient | go.Foreign | io.Stdout | fs.Files {
 	let dir = stateDir()
-	let (setup, _) = try setupOf()
-	let rules = try rulesOf(setup)
+	let mac = os.Current().OS == "darwin"
+	let (setup, _) = with context { reclaim.Links: linksOf(mac, files) } {
+		try setupOf(mac)
+	}
+	let rules = try rulesOf(mac, setup)
 	files.MkdirAll(dir) catch {
 	case fs.Denied, fs.Failed:
 		return failed(asJSON, 1, "Broken", "cannot make \(dir)")
@@ -216,38 +219,43 @@ func sampleCommand(files fs.Host, asJSON bool) fails os.Exit needs os.Ambient | 
 	}
 }
 
-func rulesOf(setup reclaim.Setup) history.Rules fails os.Exit needs os.Ambient | fs.Files {
+func rulesOf(mac bool, setup reclaim.Setup) history.Rules fails os.Exit needs os.Ambient | fs.Files {
 	let home = reclaim.Text(setup.Home)
-	let configDir = os.NewHost().ConfigDir() catch {
-	case os.NoDir:
-		home + "/.config"
+	let mut all = ""
+	for dir in configDirs(mac, home) {
+		let path = dir + "/history"
+		let text = fs.Files.ReadFile(path) catch {
+		case fs.NotFound:
+			continue
+		case fs.Denied, fs.Failed:
+			return os.Exit{Code: 1, Message: "reclaim: cannot read \(path)"}
+		}
+		let _ = history.ParseRules(text, home) catch {
+		case reclaim.BadConfig as b:
+			return os.Exit{Code: 2, Message: "reclaim: \(path):\(b.Line): \(b.Reason): \(b.Text)"}
+		}
+		all = all + text + "\n"
 	}
-	let path = configDir + "/reclaim/history"
-	let text = fs.Files.ReadFile(path) catch {
-	case fs.NotFound:
-		""
-	case fs.Denied, fs.Failed:
-		return os.Exit{Code: 1, Message: "reclaim: cannot read \(path)"}
-	}
-	history.ParseRules(text, home) catch {
+	history.ParseRules(all, home) catch {
 	case reclaim.BadConfig as b:
-		return os.Exit{Code: 2, Message: "reclaim: \(path):\(b.Line): \(b.Reason): \(b.Text)"}
+		return os.Exit{Code: 2, Message: "reclaim: \(b.Reason): \(b.Text)"}
 	}
 }
 
 func sampled(files fs.Host, setup reclaim.Setup, rules history.Rules, store historydb.Store, dir string) history.Report fails history.Broken | history.Raced needs os.Ambient | go.Foreign {
-	let table = host.NewHost()
+	let std = host.NewHost()
 	let ties = probe.NewHost()
 	let mac = os.Current().OS == "darwin"
+	let table host.System = if mac { darwin.NewTable(std) } else { std }
 	let clock = time.NewHost()
 	let prior = try store.Load()
 	let how = history.Setup{
-		Plan:    reclaim.PlanOf(setup, 0, int(clock.Now().UnixSeconds())),
+		Plan:    reclaim.PlanOf(setup, reclaim.Usual(), int(clock.Now().UnixSeconds())),
 		Rules:   rules,
 		Limits:  history.DefaultLimits(mac),
 		Volumes: []string{reclaim.Text(setup.Home), "/"},
 	}
-	let batch = with context { history.Trees: probe.NewDisk(files, files, table, mac), reclaim.Links: links.NewHost(files), host.System: table, host.Volumes: table, history.Ties: ties, history.Gauges: ties, history.Receipts: receipts.NewFolder(files, files, dir+"/receipts"), time.Clock: clock } {
+	let batch = with context { history.Trees: probe.NewDisk(files, ownsOf(mac, files), std, mac), reclaim.Links: linksOf(mac, files), host.System: table, host.Volumes: std, history.Ties: ties, history.Gauges: ties, history.Receipts: receipts.NewFolder(files, files, dir+"/receipts"), time.Clock: clock } {
 		history.Take(how, prior)
 	}
 	try store.Commit(batch)

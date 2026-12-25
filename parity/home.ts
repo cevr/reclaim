@@ -4,7 +4,7 @@
 // one folder, and what stands for the shared /private/tmp and for the user's
 // temp and code-signing folders does too.
 import { spawnSync } from "node:child_process";
-import { chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, symlinkSync, linkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, symlinkSync, linkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export const MiB = 1 << 20;
@@ -42,8 +42,12 @@ export const plant = (root: string, seed: number): Home => {
   const file = (path: string, mib: number, days: number, text = "") => {
     mkdirSync(dirname(path), { recursive: true });
     const fd = openSync(path, "w");
+    const last = text ? Buffer.from(text) : block.subarray(0, between(1, 9000));
+    // At its full length first: for a file it sees growing APFS sets blocks
+    // aside past the end, and gives them back later, between the two surveys.
+    ftruncateSync(fd, mib * block.length + last.length);
     for (let i = 0; i < mib; i++) writeSync(fd, block);
-    writeSync(fd, text || block.subarray(0, between(1, 9000)));
+    writeSync(fd, last);
     // APFS counts a file's own blocks once they are on the disk.
     fsyncSync(fd);
     closeSync(fd);

@@ -1,0 +1,119 @@
+// Package probe is what a sample reads of the host it runs on: the sizes of
+// its trees over any file system provider of std's, and, through Go (package
+// native), the ties of its processes and the state of the machine.
+
+import fs
+import github.com/cevr/reclaim/history
+import github.com/cevr/reclaim/memory
+import go github.com/cevr/reclaim/probe/native
+import github.com/cevr/reclaim/reclaim
+import option
+import os/host
+import time
+
+// Disk is history.Trees over a file system. Counted says that a folder's
+// link count tells its entries (APFS: two more than it holds).
+type Disk { pages fs.Pages, owns fs.Owns, volumes host.Volumes, counted bool } implements history.Trees
+
+// NewDisk is the trees of pages, with own bytes from owns where the volume of
+// a path shares extents.
+func NewDisk(pages fs.Pages, owns fs.Owns, volumes host.Volumes, counted bool) Disk { Disk{pages: pages, owns: owns, volumes: volumes, counted: counted} }
+
+func Shares(d Disk, path string) bool {
+	with context { host.Volumes: d.volumes } {
+		reclaim.SharesExtents(path)
+	}
+}
+
+func Look(d Disk, path string) history.Node fails fs.NotFound | fs.Denied | fs.Failed { nodeOf(d, try d.pages.ReadEntry(path)) }
+
+func Page(d Disk, path string, from int, limit int, own bool) ([]history.Child, Option[int]) fails fs.NotFound | fs.Denied | fs.Failed {
+	let page = try d.pages.ReadDirPage(path, fs.NewDirCursor(int64(from)), limit)
+	let mut out = []history.Child{}
+	for c in page.Children {
+		let node = nodeOf(d, c.Entry)
+		if own && c.Entry.Kind == fs.FileEntry && c.Entry.AllocatedBytes > 0 {
+			let held = d.owns.ReadOwnership(path + "/" + c.Name) catch {
+			case fs.NotFound:
+				// It went away since the folder was read.
+				continue
+			case fs.Denied, fs.Failed:
+				fs.Ownership{Allocated: c.Entry.AllocatedBytes, Shared: 0, Method: fs.Unmeasured}
+			}
+			out = out.Append(history.Child{Name: c.Name, Node: history.Node{..node, Bytes: held.Allocated - held.Shared}})
+		} else {
+			out = out.Append(history.Child{Name: c.Name, Node: node})
+		}
+	}
+	(out, match page.Next {
+	case option.Some[fs.DirCursor] as next:
+		Some{int(fs.CursorAt(next.Value))}
+	case option.None:
+		None
+	})
+}
+
+func nodeOf(d Disk, e fs.Entry) history.Node {
+	history.Node{Kind: e.Kind, Bytes: e.AllocatedBytes, ID: e.ID, Links: if e.Kind == fs.DirEntry { 1 } else { e.Nlink }, Entries: if d.counted && e.Kind == fs.DirEntry { e.Nlink - 2 } else { -1 }}
+}
+
+// Host is the ties of this host's processes, and its load, swap and memory.
+type Host {} implements history.Ties, history.Gauges
+
+// NewHost is the running host's.
+func NewHost() Host { Host }
+
+func TieOf(_ Host, pid int, names []string) history.Tie needs go.Foreign {
+	let seen = native.Process(pid, names)
+	history.Tie{Folder: seen.Folder, Env: seen.Env, Marks: seen.Values}
+}
+
+func Read(_ Host) Option[history.Machine] needs go.Foreign {
+	let m = native.ReadMachine() catch {
+	case go.Error:
+		return None
+	}
+	Some{history.Machine{Load: int(m.Load), SwapUsed: int(m.SwapUsed), SwapTotal: int(m.SwapTotal), Memory: int(m.Memory), Available: int(m.Available)}}
+}
+
+// stillHost is a machine that says nothing and holds no receipts, at one time.
+type stillHost {} implements history.Ties, history.Gauges, history.Receipts, time.Clock
+
+func TieOf(_ stillHost, _ int, _ []string) history.Tie { history.Tie{Folder: "/home/u", Env: false, Marks: []string{}} }
+
+func Read(_ stillHost) Option[history.Machine] { None }
+
+func Leave(_ stillHost, _ history.Receipt) fails history.Lost { history.Lost{Why: "a still host"} }
+
+func Others(_ stillHost, _ []string) []history.Receipt { []history.Receipt{} }
+
+func Now(_ stillHost) time.Time { time.Unix(1000000, 0) }
+
+func Elapsed(s stillHost, t time.Time) duration { s.Now().Sub(t) }
+
+// ASampleChangesNoFile: a sample of a home, whatever is in it, leaves every
+// path of the disk as it was, and gives each tree its allocated bytes.
+law ASampleChangesNoFile(caches uint8, text string) {
+	let h = memory.NewHome(int(caches%6), text) catch {
+	case memory.Broken:
+		return false
+	}
+	let before = memory.Snapshot(h.Disk)
+	let still = stillHost
+	let disk = NewDisk(h.Disk, h.Disk, h.Table, false)
+	let how = history.Setup{
+		Plan:    reclaim.SamplePlan(reclaim.SampleConfig()),
+		Rules:   history.Rules{..history.DefaultRules(), TrackEach: []string{"/home/u"}},
+		Limits:  history.DefaultLimits(false),
+		Volumes: []string{"/home/u"},
+	}
+	let prior = history.Prior{Last: 0, At: 0, Items: []history.Item{}, Walked: Map[string, int]{}, Walks: []history.Walk{}, Procs: []history.Known{}, Seen: []string{}}
+	let batch = with context { history.Trees: disk, reclaim.Links: reclaim.LinksOf(h), host.System: h.Table, host.Volumes: h.Table, history.Ties: still, history.Gauges: still, history.Receipts: still, time.Clock: still } {
+		history.Take(how, prior)
+	}
+	let mut sum = 0
+	for it in batch.Items {
+		sum = sum + it.Own
+	}
+	batch.Walks.Len() == 0 && batch.Items.Len() > 0 && (sum > 0 || text == "") && memory.Snapshot(h.Disk) == before
+}

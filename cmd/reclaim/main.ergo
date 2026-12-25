@@ -6,6 +6,9 @@
 //
 //	reclaim survey [--json] [--processes N]
 //	reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json]
+//	reclaim sample [--json]
+//	reclaim history [QUERY] [--since 24h] [--by WHAT] [--json]
+//	    record this host and answer from the record (docs/history.md)
 //	reclaim mcp
 //	    serve survey and apply as MCP tools on standard input and output
 //
@@ -36,7 +39,7 @@ import strings
 import time
 
 // Usage is the text of a usage failure.
-let Usage = "usage: reclaim survey [--json] [--processes N] | reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json] | reclaim mcp"
+let Usage = "usage: reclaim survey [--json] [--processes N] | reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json] | reclaim sample | reclaim history | reclaim mcp"
 
 // Command is what the arguments ask for.
 type Command = SurveyCmd{JSON bool, Ask reclaim.SurveyAsk} | ApplyCmd{JSON bool, Ask reclaim.ApplyAsk} | McpCmd{}
@@ -279,7 +282,10 @@ func run(command Command, r reclaim.Reclaimer) fails os.Exit needs io.Stdout | o
 	}
 }
 
-func main() fails os.Exit needs os.Ambient {
+func main() fails os.Exit needs os.Ambient | go.Foreign {
+	if try recorded(os.NewHost().Args()) {
+		return
+	}
 	let command = try Parse(os.NewHost().Args())
 	let files = fs.NewHost()
 	let table = host.NewHost()
@@ -301,6 +307,6 @@ func main() fails os.Exit needs os.Ambient {
 		Clock:   time.NewHost(),
 	})
 	with context { io.Stdout: io.NewHost() } {
-		try run(command, s)
+		try run(command, leaving(s))
 	}
 }

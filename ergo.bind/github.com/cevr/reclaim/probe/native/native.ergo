@@ -15,6 +15,9 @@ extern go github.com/cevr/reclaim/probe/native.Machine type Machine {
 // ergo:reads names
 extern go github.com/cevr/reclaim/probe/native.Pick func Pick(block []byte, names []string) []string needs go.Foreign
 
+// ergo:go func Private(path string) error
+extern go github.com/cevr/reclaim/probe/native.Private func Private(path string) fails go.Error needs go.Foreign
+
 // ergo:go func Process(pid int, names []string) Seen
 // ergo:reads names
 extern go github.com/cevr/reclaim/probe/native.Process func Process(pid int, names []string) Seen needs go.Foreign

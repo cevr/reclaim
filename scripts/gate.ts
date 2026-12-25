@@ -41,6 +41,7 @@ const steps: [string, string[]][] = [
   ["laws", [ergo, "test", "./..."]],
   ["build", ["bun", "scripts/build.ts"]],
   ["smoke", ["bun", "scripts/smoke.ts"]],
+  ["the unattended run", ["bun", "scripts/tend-live.ts", "bin/reclaim"]],
   ["mutants", [ergo, "verify", "mutants", "."]],
 ];
 

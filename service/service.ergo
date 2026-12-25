@@ -8,6 +8,7 @@ import github.com/cevr/reclaim/dry
 import github.com/cevr/reclaim/holds
 import github.com/cevr/reclaim/reclaim
 import github.com/cevr/reclaim/tools
+import option
 import os/host
 import time
 
@@ -55,6 +56,31 @@ func Survey(s Service, ask reclaim.SurveyAsk) reclaim.Report fails reclaim.PlanF
 		try reclaim.SurveyPlan(s.setup, ask, int(s.clock.Now().UnixSeconds()))
 	}
 }
+
+// TendSurvey surveys only the folders of the rules grants name, and gives the
+// report, the ids a tend takes of it and the Service that applies them: the plan
+// is kept in it, for one that runs every few minutes would leave a file each time.
+func TendSurvey(s Service, grants []reclaim.Grant) (reclaim.Report, []string, Service) {
+	let now = int(s.clock.Now().UnixSeconds())
+	let mut names = []string{}
+	for g in grants {
+		names = names.Append(g.Rule)
+	}
+	let plan = reclaim.Plan{..reclaim.PlanOf(s.setup, reclaim.Usual(), now), Only: option.Some[[]string]{Value: names}}
+	with context { fs.Pages: s.pages, clones.Clones: s.owns, holds.Holds: s.held, tools.Tools: s.tools, host.System: s.system, host.Volumes: s.volumes, reclaim.Links: s.links } {
+		let found = reclaim.Survey(plan)
+		let report = reclaim.ReportOf(found)
+		let saved = reclaim.Saved{Report: report, Config: s.setup.ConfigDigest, MadeUnix: now}
+		(report, reclaim.Taken(found, grants, plan.Guard), Service{..s, plans: inHand{saved: saved}})
+	}
+}
+
+// inHand is the one plan a tend just made.
+type inHand { saved reclaim.Saved } implements reclaim.Plans
+
+func Save(_ inHand, _ reclaim.Saved) fails reclaim.PlanFailed { return reclaim.PlanFailed{Why: "a tend keeps one plan"} }
+
+func Load(p inHand, plan string) reclaim.Saved fails reclaim.NoPlan { if plan == p.saved.Report.Plan { p.saved } else { reclaim.NoPlan{Plan: plan} } }
 
 // Apply applies a saved plan: by the dry run for DryRun, else by the
 // service's remover and stopper.

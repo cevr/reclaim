@@ -12,15 +12,18 @@ type Tier = Regenerable{} | Costly{} | UserData{}
 // be the target of a link the tool reads it through, so the folder stays
 // for the tool to fill again); by removing the Go build cache entries
 // last used before Cutoff (Unix seconds), as Go's own trim removes them
-// past its five days (Trim); by moving each path to the Trash of its volume,
+// past its five days, or of a set of folders the files last written before
+// it (Trim); by moving each path to the Trash of its volume,
 // from where the owner can put it back (ToTrash: the one way for the owner's
 // own files); by rewriting the agent transcripts below the paths last written
 // before Cutoff without their inline images (Cull); by removing the files
 // below the path in a folder named Part, last written before Cutoff, and
 // keeping every folder (Prune); by stopping the processes Lost, which nobody
-// owns and which hold the paths, and then removing the paths (Unowned); or
+// owns and which hold the paths, and then removing the paths (Unowned); by
+// removing a git clone that holds nothing its remote has not and that nobody
+// wrote to since Cutoff, with its scratch folder (Finished); or
 // not at all (Held, with why).
-type How = ByCommand{Argv []string, Dir string} | ByPath{} | Contents{} | Trim{Cutoff int} | ToTrash{} | Cull{Cutoff int} | Prune{Part string, Cutoff int} | Unowned{Lost []Lost} | Held{Reason string}
+type How = ByCommand{Argv []string, Dir string} | ByPath{} | Contents{} | Trim{Cutoff int} | ToTrash{} | Cull{Cutoff int} | Prune{Part string, Cutoff int} | Unowned{Lost []Lost} | Finished{Cutoff int} | Held{Reason string}
 
 // Lost is a process whose parent is gone: its start time tells a reused pid
 // apart.
@@ -76,7 +79,7 @@ func PathsOf(c Candidate) []Path {
 // Removable reports whether c has a way to be reclaimed at all.
 func Removable(c Candidate) bool {
 	match c.How {
-	case ByCommand, ByPath, Contents, Trim, ToTrash, Cull, Prune, Unowned:
+	case ByCommand, ByPath, Contents, Trim, ToTrash, Cull, Prune, Unowned, Finished:
 		true
 	case Held:
 		false

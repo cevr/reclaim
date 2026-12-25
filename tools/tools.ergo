@@ -4,6 +4,8 @@
 
 import exec
 import option
+import time
+import timeout
 
 // Answer is a program's standard output and its exit status.
 type Answer { Out string, Status int }
@@ -33,6 +35,33 @@ func Ask(h Host, argv []string, stdin string) option.Option[Answer] {
 	}
 	option.Some[Answer]{Value: Answer{Out: r.Stdout, Status: r.Status}}
 }
+
+// Patient runs programs through inner and gives each no longer than limit: one
+// that hangs is stopped and is a Failed, so a run with nobody there ends.
+type Patient { inner exec.Runner, clock time.Scheduler, limit duration } implements exec.Runner
+
+// NewPatient is inner, whose programs have limit to end.
+func NewPatient(inner exec.Runner, clock time.Scheduler, limit duration) Patient { Patient{inner: inner, clock: clock, limit: limit} }
+
+func Run(p Patient, c exec.Command) exec.Result fails exec.NotFound | exec.Denied | exec.Failed {
+	let inner = p.inner
+	with context { time.Scheduler: p.clock } {
+		timeout.After(p.limit, func() exec.Result fails exec.NotFound | exec.Denied | exec.Failed { try inner.Run(c) }) catch {
+		case timeout.Expired:
+			return exec.Failed{Name: c.Name, Reason: "it did not end in time and was stopped"}
+		case exec.NotFound as x:
+			return x
+		case exec.Denied as x:
+			return x
+		case exec.Failed as x:
+			return x
+		}
+	}
+}
+
+func Start(p Patient, c exec.Command, s exec.Streams) exec.Running fails exec.NotFound | exec.Denied | exec.Failed { try p.inner.Start(c, s) }
+
+func Env(p Patient) Map[string, string] { p.inner.Env() }
 
 // Fixed answers from a table keyed by the command line, for the laws.
 type Fixed { Answers Map[string, Answer] } implements Tools

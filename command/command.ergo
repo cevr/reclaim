@@ -37,7 +37,7 @@ func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 	let (argv, dir) = match c.How {
 	case reclaim.ByCommand as b:
 		(b.Argv, b.Dir)
-	case reclaim.ByPath, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Held:
+	case reclaim.ByPath, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Finished, reclaim.Held:
 		return reclaim.Skipped{Why: "this remover only runs a tool's own command"}
 	}
 	let set = match c.Target {

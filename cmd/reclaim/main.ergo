@@ -8,6 +8,9 @@
 //	    [--idle-days N] [--build-days N] [--transcript-days N]
 //	    [--keep-since YYYY-MM-DD] [--jobs N]
 //	reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json]
+//	reclaim tend [--dry-run [--free GIB]] [--receipt FILE] [--json]
+//	reclaim tend --install | --uninstall | --status [--json]
+//	    what the config lets it take unasked, when space runs low (tend.ergo)
 //	reclaim sample [--json]
 //	reclaim history [QUERY] [--since 24h] [--by WHAT] [--json]
 //	    record this host and answer from the record (docs/history.md)
@@ -26,6 +29,7 @@ import github.com/cevr/reclaim/command
 import github.com/cevr/reclaim/cull
 import github.com/cevr/reclaim/darwin
 import github.com/cevr/reclaim/disk
+import github.com/cevr/reclaim/finished
 import github.com/cevr/reclaim/holds
 import github.com/cevr/reclaim/links
 import github.com/cevr/reclaim/moves
@@ -53,7 +57,7 @@ import strings
 import time
 
 // Usage is the text of a usage failure.
-let Usage = "usage: reclaim survey [--json] [--processes N] [--roots DIR,DIR...] [--idle-days N] [--build-days N] [--transcript-days N] [--keep-since YYYY-MM-DD] [--jobs N] | reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json] | reclaim sample | reclaim history | reclaim mcp"
+let Usage = "usage: reclaim survey [--json] [--processes N] [--roots DIR,DIR...] [--idle-days N] [--build-days N] [--transcript-days N] [--keep-since YYYY-MM-DD] [--jobs N] | reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json] | reclaim tend | reclaim sample | reclaim history | reclaim mcp"
 
 // Command is what the arguments ask for.
 type Command = SurveyCmd{JSON bool, Ask reclaim.SurveyAsk} | ApplyCmd{JSON bool, Ask reclaim.ApplyAsk} | McpCmd{}
@@ -215,8 +219,9 @@ func printApplied(a reclaim.Applied) needs io.Stdout {
 }
 
 // setupOf is this host's setup: its home, temp folder, config and keep
-// files, and the folder of its plans.
-func setupOf(mac bool) (reclaim.Setup, string) fails os.Exit needs os.Ambient | fs.Files | reclaim.Links {
+// files (keeps; without them nothing may be surveyed by it), and the folder of
+// its plans.
+func setupOf(mac bool, keeps bool) (reclaim.Setup, string) fails os.Exit needs os.Ambient | fs.Files | reclaim.Links {
 	let h = os.NewHost()
 	let homeText = h.HomeDir() catch {
 	case os.NoDir:
@@ -237,7 +242,7 @@ func setupOf(mac bool) (reclaim.Setup, string) fails os.Exit needs os.Ambient | 
 		return os.Exit{Code: 1, Message: "reclaim: cannot read \(u.Path)"}
 	}
 	let mut kept = []reclaim.Path{}
-	for d in dirs {
+	for d in if keeps { dirs } else { []string{} } {
 		kept = kept.Concat(try keptPaths(d+"/keep.d", reclaim.Text(home)))
 	}
 	let setup = reclaim.NewSetup(mac, home, tmp, configs, kept, h.Pid()) catch {
@@ -361,52 +366,71 @@ func run(asked Command, r reclaim.Reclaimer) fails os.Exit needs io.Stdout | os.
 	}
 }
 
-func main() fails os.Exit needs os.Ambient | go.Foreign {
-	if try recorded(os.NewHost().Args()) {
-		return
-	}
-	let asked = try Parse(os.NewHost().Args())
+// host is what this system gives every command: its files, processes, volumes
+// and links, and the programs run on it. A program of runner gets PATH alone; a
+// tool that removes what it owns runs as the owner runs it, with the whole
+// environment (whole).
+type hostOf { mac bool, files fs.Host, linux host.Host, table host.System, owns clones.Clones, held holds.Holds, links reclaim.Links, runner exec.Runner, whole exec.Runner }
+
+func thisHost() hostOf needs os.Ambient | go.Foreign {
 	let files = fs.NewHost()
 	let mac = os.Current().OS == "darwin"
 	let linux = host.NewHost()
 	let mine = darwin.NewTable(linux)
-	let table host.System = if mac { mine } else { linux }
-	let owns = ownsOf(mac, files)
-	let held holds.Holds = if mac { mine } else { holds.Fixed{All: []holds.Hold{}, Unread: false} }
-	let runner = exec.NewHost().InheritEnv(exec.PathOf(os.NewHost().Environ()))
-	let real = linksOf(mac, files)
-	let (setup, plans) = with context { fs.Files: files, reclaim.Links: real } {
-		try setupOf(mac)
+	hostOf{
+		mac:    mac,
+		files:  files,
+		linux:  linux,
+		table:  if mac { mine } else { linux },
+		owns:   ownsOf(mac, files),
+		held:   if mac { mine } else { holds.Fixed{All: []holds.Hold{}, Unread: false} },
+		links:  linksOf(mac, files),
+		runner: exec.NewHost().InheritEnv(exec.PathOf(os.NewHost().Environ())),
+		whole:  exec.NewHost().InheritEnv(os.NewHost().Environ()),
 	}
+}
+
+// serviceOf is the tool on h, set up as setup, its plans in the folder plans.
+func serviceOf(h hostOf, setup reclaim.Setup, plans string) service.Service needs os.Ambient | go.Foreign {
+	let files = h.files
 	let guard = reclaim.PlanOf(setup, reclaim.Usual(), 0).Guard
-	// A tool that removes what it owns runs as the owner runs it, with the whole
-	// environment; every other program gets PATH alone.
-	let whole = exec.NewHost().InheritEnv(os.NewHost().Environ())
-	let unlinks = disk.NewRemover(files, files, owns, held, files, guard)
-	let bin = if mac { trash.Bin{Home: reclaim.Text(setup.Home), User: moves.User(), Suffix: moves.LocalClock(int(time.NewHost().Now().UnixSeconds()))} } else { trash.NoBin() }
-	let remover = ways.Remover{
-		Disk:    unlinks,
-		Trash:   trash.NewRemover(files, owns, held, moves.NewHost(), guard, bin),
-		Command: command.NewRemover(whole, files, owns, held, guard),
-		Agents:  cull.NewRemover(files, files, owns, held, files, moves.NewHost(), guard, time.NewHost()),
-		Unowned: unowned.NewRemover(table, runner, files, owns, guard, unlinks),
-	}
-	let gauge reclaim.Gauge = if mac { statfs.NewDf(runner) } else { statfs.NewGauge(linux, linux, runner) }
-	let s = service.New(setup, service.Providers{
+	let unlinks = disk.NewRemover(files, files, h.owns, h.held, files, guard)
+	let bin = if h.mac { trash.Bin{Home: reclaim.Text(setup.Home), User: moves.User(), Suffix: moves.LocalClock(int(time.NewHost().Now().UnixSeconds()))} } else { trash.NoBin() }
+	let asks = tools.NewHost(h.runner)
+	service.New(setup, service.Providers{
 		Pages:   files,
-		Owns:    owns,
-		Held:    held,
-		Tools:   tools.NewHost(runner),
-		System:  table,
-		Volumes: linux,
-		Links:   real,
+		Owns:    h.owns,
+		Held:    h.held,
+		Tools:   asks,
+		System:  h.table,
+		Volumes: h.linux,
+		Links:   h.links,
 		Plans:   planfile.NewStore(files, files, plans),
-		Remover: remover,
-		Stopper: stop.NewSignal(table, runner),
-		Gauge:   gauge,
+		Remover: ways.Remover{
+			Disk:     unlinks,
+			Trash:    trash.NewRemover(files, h.owns, h.held, moves.NewHost(), guard, bin),
+			Command:  command.NewRemover(h.whole, files, h.owns, h.held, guard),
+			Agents:   cull.NewRemover(files, files, h.owns, h.held, files, moves.NewHost(), guard, time.NewHost()),
+			Unowned:  unowned.NewRemover(h.table, h.runner, files, h.owns, guard, unlinks),
+			Finished: finished.NewRemover(asks, files, guard, unlinks),
+		},
+		Stopper: stop.NewSignal(h.table, h.runner),
+		Gauge:   if h.mac { statfs.NewDf(h.runner) } else { statfs.NewGauge(h.linux, h.linux, h.runner) },
 		Clock:   time.NewHost(),
 	})
+}
+
+func main() fails os.Exit needs os.Ambient | go.Foreign {
+	let args = os.NewHost().Args()
+	if try recorded(args) || try tended(args) {
+		return
+	}
+	let asked = try Parse(args)
+	let h = thisHost()
+	let (setup, plans) = with context { fs.Files: h.files, reclaim.Links: h.links } {
+		try setupOf(h.mac, true)
+	}
 	with context { io.Stdout: io.NewHost() } {
-		try run(asked, leaving(s))
+		try run(asked, leaving(serviceOf(h, setup, plans)))
 	}
 }

@@ -5,13 +5,15 @@ import github.com/cevr/reclaim/reclaim
 
 // Remover holds a remover for each way: Disk unlinks, Trash moves the owner's
 // own files, Command runs the owning tool, Agents rewrites and prunes agent
-// files, Unowned stops what nobody owns first.
+// files, Unowned stops what nobody owns first,
+// Finished asks git again before a clone goes.
 type Remover {
-	Disk    reclaim.Remover,
-	Trash   reclaim.Remover,
-	Command reclaim.Remover,
-	Agents  reclaim.Remover,
-	Unowned reclaim.Remover,
+	Disk     reclaim.Remover,
+	Trash    reclaim.Remover,
+	Command  reclaim.Remover,
+	Agents   reclaim.Remover,
+	Unowned  reclaim.Remover,
+	Finished reclaim.Remover,
 } implements reclaim.Remover
 
 // Remove is c's outcome by the remover of its way.
@@ -27,6 +29,8 @@ func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 		r.Agents.Remove(c)
 	case reclaim.Unowned:
 		r.Unowned.Remove(c)
+	case reclaim.Finished:
+		r.Finished.Remove(c)
 	case reclaim.Held as h:
 		reclaim.Skipped{Why: h.Reason}
 	}
@@ -40,7 +44,7 @@ func Remove(n named, _ reclaim.Candidate) reclaim.Outcome { reclaim.Skipped{Why:
 // EachWayHasOneRemover: an item goes to the remover of its way and to no other,
 // so what is the owner's own never meets the one that unlinks.
 law EachWayHasOneRemover(cutoff int, reason string) {
-	let r = Remover{Disk: named{name: "disk"}, Trash: named{name: "trash"}, Command: named{name: "command"}, Agents: named{name: "agents"}, Unowned: named{name: "unowned"}}
+	let r = Remover{Disk: named{name: "disk"}, Trash: named{name: "trash"}, Command: named{name: "command"}, Agents: named{name: "agents"}, Unowned: named{name: "unowned"}, Finished: named{name: "finished"}}
 	let pairs = [](reclaim.How, string){
 		(reclaim.ByPath, "disk"),
 		(reclaim.Contents, "disk"),
@@ -50,6 +54,7 @@ law EachWayHasOneRemover(cutoff int, reason string) {
 		(reclaim.Cull{Cutoff: cutoff}, "agents"),
 		(reclaim.Prune{Part: "subagents", Cutoff: cutoff}, "agents"),
 		(reclaim.Unowned{Lost: []reclaim.Lost{}}, "unowned"),
+		(reclaim.Finished{Cutoff: cutoff}, "finished"),
 		(reclaim.Held{Reason: reason}, reason),
 	}
 	let mut ok = true

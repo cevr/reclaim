@@ -57,7 +57,7 @@ func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 		false
 	case reclaim.Contents, reclaim.Trim:
 		true
-	case reclaim.ByCommand, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned:
+	case reclaim.ByCommand, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Finished:
 		return reclaim.Skipped{Why: "this remover only unlinks"}
 	case reclaim.Held as h:
 		return reclaim.Skipped{Why: h.Reason}
@@ -75,7 +75,7 @@ func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 			return reclaim.Stale{Why: "replaced since the survey"}
 		}
 		return trimmed(r, path, t.Cutoff)
-	case reclaim.ByPath, reclaim.Contents, reclaim.ByCommand, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Held:
+	case reclaim.ByPath, reclaim.Contents, reclaim.ByCommand, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Finished, reclaim.Held:
 	}
 	if now.ID != tree.Identity.ID || now.ModTime.UnixSeconds() != tree.Identity.ModUnix {
 		return reclaim.Stale{Why: "replaced or changed since the survey"}
@@ -87,12 +87,12 @@ func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 // the folder the survey saw, outside every checkout.
 func removedSet(r Remover, c reclaim.Candidate, set reclaim.Trees) reclaim.Outcome {
 	let keepRoot = match c.How {
-	case reclaim.ByPath:
+	case reclaim.ByPath, reclaim.Finished:
 		false
 	case reclaim.Contents:
 		true
-	case reclaim.Trim:
-		return reclaim.Skipped{Why: "a set of trees is not a Go cache"}
+	case reclaim.Trim as t:
+		return agedOut(r, set.Paths, t.Cutoff)
 	case reclaim.ByCommand, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned:
 		return reclaim.Skipped{Why: "this remover only unlinks"}
 	case reclaim.Held as h:
@@ -130,7 +130,7 @@ func taken(r Remover, c reclaim.Candidate, paths []reclaim.Path, size reclaim.Si
 		}
 	}
 	let m = with context { fs.Pages: r.pages, clones.Clones: r.owns } {
-		reclaim.MeasureAll(r.guard, paths, true, reclaim.IsCache(c.Tier)) catch {
+		reclaim.MeasureFor(r.guard, c.How, c.Tier, paths, true) catch {
 		case fs.NotFound:
 			return reclaim.Stale{Why: "gone since the survey"}
 		case fs.Denied, fs.Failed:
@@ -231,6 +231,45 @@ func trimmed(r Remover, root string, cutoff int) reclaim.Outcome {
 	}
 	if failed > 0 {
 		return reclaim.Broke{Reason: "cannot remove \(failed) entries of \(root) (\(files) removed)"}
+	}
+	reclaim.Removed{Own: own, Allocated: allocated, Files: files}
+}
+
+// agedOut removes the files below paths last written before cutoff, each as it
+// is now, and leaves every folder. A file removed meanwhile is passed over.
+func agedOut(r Remover, paths []reclaim.Path, cutoff int) reclaim.Outcome {
+	let mut own = 0
+	let mut allocated = 0
+	let mut files = 0
+	let mut failed = 0
+	for p in paths {
+		let (refusal, old) = with context { fs.Pages: r.pages } { (reclaim.RefusalOf(r.guard, p), reclaim.AgedFiles(r.guard, reclaim.Text(p), cutoff)) }
+		match refusal {
+		case option.Some[reclaim.Refusal] as hit:
+			return reclaim.Blocked{Refusal: hit.Value}
+		case option.None:
+		}
+		for f in old {
+			let shared = r.owns.ReadOwned(f.Path) catch {
+			case fs.NotFound:
+				continue
+			case fs.Denied, fs.Failed:
+				clones.Owned{Allocated: f.Entry.AllocatedBytes, Shared: 0, Method: fs.Unmeasured, Family: uint64(0), Refs: 1}
+			}
+			r.writes.Remove(f.Path) catch {
+			case fs.NotFound:
+				continue
+			case fs.Denied, fs.Failed:
+				failed = failed + 1
+				continue
+			}
+			own = own + f.Entry.AllocatedBytes - shared.Shared
+			allocated = allocated + f.Entry.AllocatedBytes
+			files = files + 1
+		}
+	}
+	if failed > 0 {
+		return reclaim.Broke{Reason: "cannot remove \(failed) files (\(files) removed)"}
 	}
 	reclaim.Removed{Own: own, Allocated: allocated, Files: files}
 }
@@ -738,7 +777,7 @@ func byPathTrees(s reclaim.Surveyed) []reclaim.Candidate {
 				trees = trees.Append(c)
 			case reclaim.Trees, reclaim.Proc:
 			}
-		case reclaim.ByCommand, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Held:
+		case reclaim.ByCommand, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Finished, reclaim.Held:
 		}
 	}
 	trees

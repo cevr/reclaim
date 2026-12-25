@@ -1,0 +1,242 @@
+import codec
+import fs
+import github.com/cevr/reclaim/moves
+import github.com/cevr/reclaim/reclaim
+import github.com/cevr/reclaim/schedule
+import github.com/cevr/reclaim/service
+import github.com/cevr/reclaim/statfs
+import github.com/cevr/reclaim/tend
+import github.com/cevr/reclaim/tools
+import exec
+import io
+import json
+import option
+import os
+import strconv
+import strings
+import time
+
+// The unattended run: `reclaim tend`, and what makes it run by itself.
+
+// TendUsage is the text of its usage failure.
+let TendUsage = "usage: reclaim tend [--dry-run [--free GIB]] [--receipt FILE] [--json] | reclaim tend (--install | --uninstall | --status) [--json]"
+
+// tendAsk is what `reclaim tend` is asked: Do is install, uninstall, status or
+// nothing for a run; Free the GiB a dry run takes to be free (0 for the
+// volume's own); Receipt a file for the receipt beside the last one's.
+type tendAsk { Do string, DryRun bool, JSON bool, Free int, Receipt string }
+
+func tendAskOf(args []string) tendAsk fails os.Exit {
+	let mut ask = tendAsk{Do: "", DryRun: false, JSON: false, Free: 0, Receipt: ""}
+	let mut i = 1
+	for i < args.Len() {
+		let a = args[i]
+		let v = if i+1 < args.Len() { args[i+1] } else { "" }
+		if a == "--json" {
+			ask.JSON = true
+		} else if a == "--dry-run" {
+			ask.DryRun = true
+		} else if (a == "--install" || a == "--uninstall" || a == "--status") && ask.Do == "" {
+			ask.Do = strings.TrimPrefix(a, "--")
+		} else if a == "--receipt" && v != "" {
+			ask.Receipt = v
+			i = i + 1
+		} else if a == "--free" && gibOf(v) > 0 {
+			ask.Free = gibOf(v)
+			i = i + 1
+		} else {
+			return os.Exit{Code: 2, Message: "reclaim: unknown argument \(a)\n\(TendUsage)"}
+		}
+		i = i + 1
+	}
+	if (ask.Free > 0 && !ask.DryRun) || (ask.Do != "" && (ask.DryRun || ask.Receipt != "")) {
+		return os.Exit{Code: 2, Message: "reclaim: --free is for a dry run, and a run's flags go with no other\n\(TendUsage)"}
+	}
+	ask
+}
+
+func gibOf(v string) int {
+	let n = strconv.Atoi(v) catch {
+	case strconv.Malformed, strconv.OutOfRange:
+		0
+	}
+	if n > 1000000 { 0 } else { n }
+}
+
+// askLimit is how long a program that is only asked has to answer, and toolLimit
+// how long a tool has to remove what it owns: nobody is there to stop one that
+// hangs, and the next tend waits for this one.
+let askLimit = 2m
+let toolLimit = 1h
+
+// logMost is how many bytes of lines the log keeps before it is set aside.
+let logMost = 1 << 20
+
+// tended runs args when they ask for a tend, and says whether they did.
+func tended(args []string) bool fails os.Exit needs os.Ambient | go.Foreign {
+	if args.Len() == 0 || args[0] != "tend" {
+		return false
+	}
+	let ask = try tendAskOf(args)
+	let base = thisHost()
+	let clock = time.NewHost()
+	let live = time.NewLiveScheduler()
+	let h = hostOf{..base, runner: tools.NewPatient(base.runner, live, askLimit), whole: tools.NewPatient(base.whole, live, toolLimit)}
+	let dir = stateDir() + "/tend"
+	with context { io.Stdout: io.NewHost(), fs.Files: h.files, fs.Writes: h.files, reclaim.Links: h.links, exec.Runner: h.whole } {
+		let (setup, plans) = setupOf(h.mac, false) catch {
+		case os.Exit as x:
+			if x.Code == 2 {
+				return failed(ask.JSON, 2, "BadConfig", strings.TrimPrefix(x.Message, "reclaim: "))
+			}
+			return x
+		}
+		if ask.Do != "" {
+			try installed(ask, h, setup, dir)
+			return true
+		}
+		h.files.MkdirAll(dir) catch {
+		case fs.Denied, fs.Failed:
+			return failed(ask.JSON, 1, "NoState", "cannot make \(dir)")
+		}
+		let lock = fs.LockFile(h.files, dir+"/lock", 0s) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			return failed(ask.JSON, 1, "NoState", "cannot lock \(dir)/lock")
+		}
+		match lock {
+		case option.Some[fs.FileLock]:
+		case option.None:
+			return failed(ask.JSON, 3, "TendRunning", "another tend is at work")
+		}
+		setAside(dir + "/tend.log")
+		let glance = homeGauge{gauge: if h.mac { statfs.NewGlance(h.runner) } else { statfs.NewLook(h.linux, h.linux, h.runner) }, home: reclaim.Text(setup.Home)}
+		let host = func() service.Service fails tend.NoHost needs os.Ambient | go.Foreign | fs.Files | reclaim.Links {
+			let (full, _) = setupOf(h.mac, true) catch {
+			case os.Exit as x:
+				return tend.NoHost{Why: strings.TrimPrefix(x.Message, "reclaim: ")}
+			}
+			serviceOf(h, full, plans)
+		}
+		let t = tend.Run(setup.Config.Tend, glance, host, int(clock.Now().UnixSeconds()), ask.DryRun, ask.Free*(1<<30), h.mac) catch {
+		case tend.NoGauge:
+			return failed(ask.JSON, 1, "NoGauge", "cannot read the free space, so nothing is removed")
+		case tend.NoHost as n:
+			return failed(ask.JSON, 1, "NoHost", n.Why)
+		}
+		let text = json.Encode(tendedCodec(), t)
+		if !ask.DryRun {
+			try left(dir+"/last.json", text)
+		}
+		if ask.Receipt != "" {
+			try left(ask.Receipt, text)
+		}
+		io.Stdout.Println(if ask.JSON { text } else { tend.Line(t) })
+		if t.Failed != "" {
+			return os.Exit{Code: 3, Message: "reclaim: \(t.Failed)"}
+		}
+	}
+	true
+}
+
+// homeGauge is the free bytes of the volume of the owner's home.
+type homeGauge { gauge reclaim.Gauge, home string } implements tend.Glance
+
+func FreeBytes(g homeGauge) option.Option[int] {
+	match g.gauge.FreeBytes(g.home) {
+	case option.Some[reclaim.Free] as f:
+		option.Some[int]{Value: f.Value.Bytes}
+	case option.None:
+		option.None
+	}
+}
+
+func tendedCodec() json.Codec[tend.Tended] { json.Codec[tend.Tended]{MaxBytes: 0, MaxDepth: 0} }
+
+// left puts text at path in one step, so that a tend killed as it writes leaves
+// the receipt before it.
+func left(path string, text string) fails os.Exit needs fs.Writes {
+	fs.Writes.WriteFile(path+".new", text) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return os.Exit{Code: 1, Message: "reclaim: cannot write \(path)"}
+	}
+	fs.Writes.Rename(path+".new", path) catch {
+	case fs.NotFound, fs.Denied, fs.Failed, fs.CrossDevice:
+		return os.Exit{Code: 1, Message: "reclaim: cannot write \(path)"}
+	}
+}
+
+// setAside renames a log past logMost, over the one before it. The system opens
+// the log anew for each run, so the next one starts another.
+func setAside(log string) needs fs.Files | fs.Writes {
+	let at = fs.Files.Stat(log) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return
+	}
+	if at.Size > logMost {
+		fs.Writes.Rename(log, log+".1") catch {
+		case fs.NotFound, fs.Denied, fs.Failed, fs.CrossDevice:
+		}
+	}
+}
+
+// status is what `tend --status` says: whether the system runs it, how often,
+// when it last ran (Unix seconds, 0 for never) and that run's receipt.
+type status { Installed bool, Every int, LastRun int, Line string, Receipt string, Log string }
+
+func installed(ask tendAsk, h hostOf, setup reclaim.Setup, dir string) fails os.Exit needs os.Ambient | go.Foreign | io.Stdout | fs.Files | fs.Writes | exec.Runner {
+	let me = os.NewHost()
+	let home = reclaim.Text(setup.Home)
+	let place = schedule.Place{Mac: h.mac, Dir: if h.mac { home + "/Library/LaunchAgents" } else { envOr(me, "XDG_CONFIG_HOME", home+"/.config") + "/systemd/user" }, User: moves.User()}
+	let every = reclaim.Every(setup.Config.Tend)
+	let log = dir + "/tend.log"
+	match ask.Do {
+	case "install":
+		let bin = me.Executable() catch {
+		case os.NoDir:
+			return failed(ask.JSON, 1, "NotInstalled", "the program does not know its own path")
+		}
+		let mut env = [](string, string){}
+		for k in []string{"PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME"} {
+			let v = envOr(me, k, "")
+			if v != "" {
+				env = env.Append((k, v))
+			}
+		}
+		fs.Writes.MkdirAll(dir) catch {
+		case fs.Denied, fs.Failed:
+			return failed(ask.JSON, 1, "NoState", "cannot make \(dir)")
+		}
+		schedule.Install(place, schedule.Spec{Bin: bin, Env: env, Every: every, Log: log}) catch {
+		case schedule.NotInstalled as n:
+			return failed(ask.JSON, 1, "NotInstalled", n.Why)
+		}
+	case "uninstall":
+		schedule.Uninstall(place) catch {
+		case schedule.NotInstalled as n:
+			return failed(ask.JSON, 1, "NotInstalled", n.Why)
+		}
+	case _:
+	}
+	let mut s = status{Installed: schedule.Installed(place), Every: every, LastRun: 0, Line: "it has not run", Receipt: "", Log: log}
+	let text = fs.Files.ReadFile(dir + "/last.json") catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		""
+	}
+	if text != "" {
+		s.Receipt = dir + "/last.json"
+		let t = json.Decode(tendedCodec(), text) catch {
+		case json.Malformed, codec.WireMissingField, codec.WireWrongKind, codec.WireUnknownTag:
+			return failed(ask.JSON, 1, "BadReceipt", "\(dir)/last.json is not a receipt of this version")
+		}
+		s.LastRun = t.At
+		s.Line = tend.Line(t)
+	}
+	if ask.JSON {
+		io.Stdout.Println(json.Encode(json.Codec[status]{MaxBytes: 0, MaxDepth: 0}, s))
+	} else {
+		io.Stdout.Println("\(if s.Installed { "installed, every \(s.Every) seconds" } else { "not installed" }); last run: \(s.Line)")
+		if s.Receipt != "" {
+			io.Stdout.Println("receipt: \(s.Receipt)")
+		}
+	}
+}

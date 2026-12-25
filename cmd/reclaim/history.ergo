@@ -179,7 +179,7 @@ func sampleCommand(files fs.Host, asJSON bool) fails os.Exit needs os.Ambient | 
 	let dir = stateDir()
 	let mac = os.Current().OS == "darwin"
 	let (setup, _) = with context { reclaim.Links: linksOf(mac, files) } {
-		try setupOf(mac)
+		try setupOf(mac, true)
 	}
 	let rules = try rulesOf(mac, setup)
 	files.MkdirAll(dir) catch {

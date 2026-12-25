@@ -191,6 +191,8 @@ func ActionOf(c Candidate) string {
 		"remove: the files in \(x.Part) folders last written before \(x.Cutoff) in \(listed(PathsOf(c)))"
 	case Unowned as x:
 		"stop: \(pidsOf(x.Lost)), a headless Chrome nobody owns, then remove: \(listed(PathsOf(c)))"
+	case Finished as x:
+		"remove: the git clone \(listed(PathsOf(c))), all of it on its remote, unless it was written to since \(x.Cutoff)"
 	case ByPath:
 		match c.Target {
 		case Tree as t:
@@ -214,7 +216,7 @@ func ActionOf(c Candidate) string {
 		case Tree as t:
 			"trim: the Go cache entries of \(Text(t.Path)) last used before \(x.Cutoff)"
 		case Trees as t:
-			"trim: \(listed(t.Paths))"
+			"trim: the files in \(listed(t.Paths)) last written before \(x.Cutoff)"
 		case Proc as p:
 			"stop: pid \(p.Pid)"
 		}

@@ -12,7 +12,8 @@ import strings
 // list, the owner's policy, the processes the host holds, the surveying
 // process's own pid (never listed), how many processes to list, the
 // config's cache lines and the survey's time (Unix seconds), from which a
-// Go cache's entries are aged.
+// Go cache's entries are aged; the user's temp folder and the config's folders
+// of clones; and the rules it is only for, if any.
 type Plan {
 	Rules        []Rule,
 	Caches       []NamedCache,
@@ -24,6 +25,21 @@ type Plan {
 	ProcessLimit int,
 	Now          int,
 	Mac          option.Option[MacPlan],
+	Temp         Path,
+	Clones       []CloneFolder,
+	Only         option.Option[[]string],
+}
+
+// Wants reports whether plan surveys any of rules: all of them, unless it was
+// made for some rules only (Only, a tend's), whose survey reads no other
+// rule's folders and no process.
+func Wants(plan Plan, rules []string) bool {
+	match plan.Only {
+	case option.Some[[]string] as only:
+		slices.Any(rules, func(r string) bool { slices.Contains(only.Value, r) })
+	case option.None:
+		true
+	}
 }
 
 // NewPlan is the plan of a host whose home is home and temp folder tmp,
@@ -40,6 +56,9 @@ func NewPlan(home Path, tmp Path, c Config, kept []Path, selfPid int, processLim
 		ProcessLimit: processLimit,
 		Now:          now,
 		Mac:          option.None,
+		Temp:         tmp,
+		Clones:       c.Clones,
+		Only:         option.None,
 	}
 }
 
@@ -119,7 +138,15 @@ let protectedProcesses = []string{"systemd", "init", "sshd", "tailscaled", "tmux
 func Survey(plan Plan) Surveyed needs fs.Pages | clones.Clones | host.System | host.Volumes | Links | holds.Holds | tools.Tools {
 	let mut out = EmptySurvey()
 	let mut roots = []rooted{}
+	let mut listed = Map[string, bool]{}
+	let (held, judged) = surveyBuilt(plan, &out)
+	for p in judged {
+		listed[p] = true
+	}
 	for r in plan.Rules {
+		if !Wants(plan, []string{r.Name}) {
+			continue
+		}
 		let written = RootOf(r, plan.Home) catch {
 		case BadPath as b:
 			out.Problems = out.Problems.Append("rule \(r.Name): \(b.Text): \(b.Reason)")
@@ -132,6 +159,9 @@ func Survey(plan Plan) Surveyed needs fs.Pages | clones.Clones | host.System | h
 		}
 	}
 	for k in plan.Caches {
+		if !Wants(plan, []string{k.Rule}) {
+			continue
+		}
 		let r = match NamedRule(k.Rule) {
 		case option.Some[Rule] as got:
 			Rule{..got.Value, Root: k.Path.text, Why: "\(got.Value.Why) (a cache line)"}
@@ -159,7 +189,6 @@ func Survey(plan Plan) Surveyed needs fs.Pages | clones.Clones | host.System | h
 	for x in roots {
 		claims = claims.Append(x.at.text)
 	}
-	let mut listed = Map[string, bool]{}
 	for i, x in roots {
 		let r = x.rule
 		let root = x.at
@@ -203,8 +232,12 @@ func Survey(plan Plan) Surveyed needs fs.Pages | clones.Clones | host.System | h
 	}
 	match plan.Mac {
 	case option.Some[MacPlan] as m:
-		surveyMac(plan, m.Value, &out)
+		surveyMac(plan, m.Value, held, &out)
 	case option.None:
+	}
+	if plan.Only != option.None {
+		out.Candidates = slices.SortFunc(out.Candidates, byOwnDescending)
+		return out
 	}
 	let procs = surveyProcesses(plan) catch {
 	case host.Unavailable, host.Malformed:
@@ -340,24 +373,27 @@ func GoEntryDirs() []string {
 // "-a" or an output "-d" file): the only files Go's own trim removes.
 func GoEntry(name string) bool { strings.HasSuffix(name, "-a") || strings.HasSuffix(name, "-d") }
 
-// trimAges are the ages, in days, a Go cache is offered trimmed at: a
-// day, Go's own five, two weeks and a month.
-let trimAges = []int{1, 5, 14, 30}
+// trimAges are the ages a Go cache is offered trimmed at: twenty minutes (a
+// tend's, which leaves what builds use now), a day, Go's own five, two weeks
+// and a month.
+let trimAges = []age{age{Name: "20m", Seconds: 1200}, age{Name: "1d", Seconds: 86400}, age{Name: "5d", Seconds: 5 * 86400}, age{Name: "14d", Seconds: 14 * 86400}, age{Name: "30d", Seconds: 30 * 86400}}
+
+type age { Name string, Seconds int }
 
 // daySeconds is a day in seconds.
 let daySeconds = 86400
 
 // goTrims lists, for each of trimAges with entries that old, a Trim of
 // the Go cache at p: the entries last used (their modification time,
-// which Go moves forward on use) more than that many days before the
+// which Go moves forward on use) longer than that before the
 // survey, their bytes and count. Its id names the age as a word
 // (go-build:<root>:trim-5d), so an agent picks a trim by id, no flag.
 func goTrims(plan Plan, r Rule, p Path, root fs.Entry, out mut Surveyed) needs fs.Pages | clones.Clones | host.Volumes {
 	let exclusive = sharesExtents(p.text)
 	let mut measured = exclusive
-	let mut alloc = []int{0, 0, 0, 0}
-	let mut own = []int{0, 0, 0, 0}
-	let mut files = []int{0, 0, 0, 0}
+	let mut alloc = []int{0, 0, 0, 0, 0}
+	let mut own = []int{0, 0, 0, 0, 0}
+	let mut files = []int{0, 0, 0, 0, 0}
 	for name in GoEntryDirs() {
 		let dir = p.text + "/" + name
 		let mut from = fs.DirStart()
@@ -387,7 +423,7 @@ func goTrims(plan Plan, r Rule, p Path, root fs.Entry, out mut Surveyed) needs f
 					a
 				}
 				for j, d in trimAges {
-					if used < plan.Now-d*daySeconds {
+					if used < plan.Now-d.Seconds {
 						alloc[j] = alloc[j] + a
 						own[j] = own[j] + mine
 						files[j] = files[j] + 1
@@ -416,12 +452,12 @@ func goTrimsOf(plan Plan, r Rule, p Path, root fs.Entry, alloc []int, own []int,
 			continue
 		}
 		out.Candidates = out.Candidates.Append(Candidate{
-			ID:     "\(r.Name):\(p.text):trim-\(d)d",
+			ID:     "\(r.Name):\(p.text):trim-\(d.Name)",
 			Rule:   r.Name,
 			Target: Tree{Path: p, Size: Size{Allocated: alloc[j], Own: own[j], Method: if measured { Exclusive } else { Blocks }, Files: files[j]}, Identity: Identity{ID: root.ID, ModUnix: root.ModTime.UnixSeconds()}},
 			Tier:   r.Tier,
-			How:    Trim{Cutoff: plan.Now - d*daySeconds},
-			Why:    "the Go cache entries unused for \(d) days or more (Go's own trim removes them past 5); \(trimmed)",
+			How:    Trim{Cutoff: plan.Now - d.Seconds},
+			Why:    "the Go cache entries unused for \(d.Name) or more (Go's own trim removes them past 5); \(trimmed)",
 			Note:   NoNote(),
 		})
 	}
@@ -490,7 +526,7 @@ func surveyTree(plan Plan, r Rule, p Path, out mut Surveyed) needs fs.Pages | cl
 	let size = match r.How {
 	case Contents:
 		Size{..m.Size, Allocated: m.Size.Allocated - root.AllocatedBytes, Own: m.Size.Own - root.AllocatedBytes}
-	case ByCommand, ByPath, Trim, ToTrash, Cull, Prune, Unowned, Held:
+	case ByCommand, ByPath, Trim, ToTrash, Cull, Prune, Unowned, Finished, Held:
 		m.Size
 	}
 	let why = if m.Unreadable > 0 { "\(r.Why) (\(m.Unreadable) folders unreadable: size is a lower bound)" } else { r.Why }

@@ -13,10 +13,14 @@ import strconv
 import strings
 
 // Gauge reads volumes through table and mounts, syncing through runner.
-type Gauge { table host.System, mounts host.Volumes, runner exec.Runner } implements reclaim.Gauge
+type Gauge { table host.System, mounts host.Volumes, runner exec.Runner, sync bool } implements reclaim.Gauge
 
 // NewGauge is the gauge over table, mounts and runner.
-func NewGauge(table host.System, mounts host.Volumes, runner exec.Runner) Gauge { Gauge{table: table, mounts: mounts, runner: runner} }
+func NewGauge(table host.System, mounts host.Volumes, runner exec.Runner) Gauge { Gauge{table: table, mounts: mounts, runner: runner, sync: true} }
+
+// NewLook is NewGauge without the sync: what the kernel says now, for a program
+// that asks every few minutes and removes nothing by what it reads.
+func NewLook(table host.System, mounts host.Volumes, runner exec.Runner) Gauge { Gauge{table: table, mounts: mounts, runner: runner, sync: false} }
 
 // FreeBytes is the free bytes of path's volume after a sync of it, or
 // None when the volume cannot be read: a receipt then has no gain for
@@ -26,12 +30,14 @@ func FreeBytes(g Gauge, path string) option.Option[reclaim.Free] {
 	case host.Unavailable, host.NotFound, host.Malformed:
 		return option.None
 	}
-	let synced = g.runner.Run(exec.New("sync", []string{"-f", path})) catch {
-	case exec.NotFound, exec.Denied, exec.Failed:
-		return option.None
-	}
-	if synced.Status != 0 {
-		return option.None
+	if g.sync {
+		let synced = g.runner.Run(exec.New("sync", []string{"-f", path})) catch {
+		case exec.NotFound, exec.Denied, exec.Failed:
+			return option.None
+		}
+		if synced.Status != 0 {
+			return option.None
+		}
 	}
 	let st = g.table.Status([]string{path}) catch {
 	case host.Unavailable, host.Malformed:
@@ -46,15 +52,18 @@ func FreeBytes(g Gauge, path string) option.Option[reclaim.Free] {
 
 // Df is the gauge of a Mac, whose sync takes no path and whose mount table std
 // does not read: one sync of every volume, then what df says of path's.
-type Df { runner exec.Runner } implements reclaim.Gauge
+type Df { runner exec.Runner, sync bool } implements reclaim.Gauge
 
 // NewDf is the gauge that runs sync and df through runner.
-func NewDf(runner exec.Runner) Df { Df{runner: runner} }
+func NewDf(runner exec.Runner) Df { Df{runner: runner, sync: true} }
+
+// NewGlance is NewDf without the sync, as NewLook is.
+func NewGlance(runner exec.Runner) Df { Df{runner: runner, sync: false} }
 
 // FreeBytes is the free bytes of path's volume after a sync, named by its
 // device, or None when either program fails.
 func FreeBytes(g Df, path string) option.Option[reclaim.Free] {
-	for c in []exec.Command{exec.New("sync", []string{}), exec.New("df", []string{"-Pk", path})} {
+	for c in (if g.sync { []exec.Command{exec.New("sync", []string{})} } else { []exec.Command{} }).Append(exec.New("df", []string{"-Pk", path})) {
 		let done = g.runner.Run(c) catch {
 		case exec.NotFound, exec.Denied, exec.Failed:
 			return option.None

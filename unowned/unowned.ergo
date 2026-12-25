@@ -40,7 +40,7 @@ func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 	let lost = match c.How {
 	case reclaim.Unowned as u:
 		u.Lost
-	case reclaim.ByCommand, reclaim.ByPath, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Held:
+	case reclaim.ByCommand, reclaim.ByPath, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Finished, reclaim.Held:
 		return reclaim.Skipped{Why: "this remover only takes what a process nobody owns holds"}
 	}
 	let paths = reclaim.PathsOf(c)

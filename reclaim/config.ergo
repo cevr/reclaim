@@ -22,6 +22,9 @@ import strings
 //	cache RULE PATH   the folder PATH is a cache of RULE (go-build, npm),
 //	                  surveyed as that rule's root even inside a never tree
 //	tmp PATH          the temp folder every user shares (/private/tmp on a Mac)
+//	clones DAYS PATH  a folder of git clones: one untouched for DAYS days that
+//	                  holds nothing its remote has not is a Costly candidate
+//	tend ...          what `reclaim tend` may take unasked (TendConfig)
 //
 // A cache line opens exactly its folder and what is inside it, nothing
 // else of a never tree: the folder must look like the rule's cache (its
@@ -36,7 +39,13 @@ type Config {
 	Stop       bool,
 	Caches     []NamedCache,
 	Tmp        option.Option[Path],
+	Clones     []CloneFolder,
+	Tend       TendConfig,
 }
+
+// CloneFolder is a clones line: each git clone directly in Path, once Days
+// days old, may be finished.
+type CloneFolder { Path Path, Days int }
 
 // NamedCache is a cache line: the folder Path is a cache of the rule Rule.
 type NamedCache { Rule string, Path Path, Line int }
@@ -112,7 +121,15 @@ func MergeConfigs(files []ConfigFile, home Path) Config fails BadConfig {
 		out.Unattended = out.Unattended.Concat(c.Unattended)
 		out.Stop = out.Stop || c.Stop
 		out.Caches = out.Caches.Concat(c.Caches)
+		out.Clones = out.Clones.Concat(c.Clones)
+		for l in c.Tend.Lines {
+			out.Tend = withLine(out.Tend, l) catch {
+			case BadConfig as b:
+				return BadConfig{..b, File: f.Path}
+			}
+		}
 	}
+	try ordered(out.Tend)
 	for i, c in parsed {
 		for k in c.Caches {
 			for j, other in parsed {
@@ -136,7 +153,7 @@ func MergeConfigs(files []ConfigFile, home Path) Config fails BadConfig {
 
 // EmptyConfig is the config of a host with no config file.
 func EmptyConfig() Config {
-	Config{Never: []Path{}, Names: []string{}, Scratch: []Path{}, Hold: []string{}, Unattended: []string{}, Stop: false, Caches: []NamedCache{}, Tmp: option.None}
+	Config{Never: []Path{}, Names: []string{}, Scratch: []Path{}, Hold: []string{}, Unattended: []string{}, Stop: false, Caches: []NamedCache{}, Tmp: option.None, Clones: []CloneFolder{}, Tend: NoTend()}
 }
 
 // ParseConfig is the config text says, with `~/` read as home.
@@ -157,9 +174,21 @@ func ParseConfig(text string, home Path) Config fails BadConfig {
 			c.Caches = c.Caches.Append(NamedCache{Rule: f[1], Path: try configPath(after(after(line)), home, i+1), Line: i + 1})
 			continue
 		}
+		if f[0] == "tend" {
+			c.Tend = try withLine(c.Tend, try tendLine(f, raw, i+1))
+			continue
+		}
+		if f.Len() >= 3 && f[0] == "clones" {
+			let days = whole(f[1])
+			if days < 1 {
+				return BadConfig{File: "", Line: i + 1, Text: raw, Reason: "clones takes a count of days, 1 or more, and a folder"}
+			}
+			c.Clones = c.Clones.Append(CloneFolder{Path: try configPath(after(after(line)), home, i+1), Days: days})
+			continue
+		}
 		// A path may hold spaces, as a Mac's own folders do; a word may not.
 		if f.Len() < 2 || (f.Len() > 2 && !slices.Contains([]string{"never", "scratch", "tmp"}, f[0])) {
-			return BadConfig{File: "", Line: i + 1, Text: raw, Reason: "an entry is a keyword and one value (cache takes a rule and a path)"}
+			return BadConfig{File: "", Line: i + 1, Text: raw, Reason: "an entry is a keyword and one value (cache takes a rule and a path, clones days and a path)"}
 		}
 		let v = after(line)
 		match f[0] {

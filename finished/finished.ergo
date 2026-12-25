@@ -1,0 +1,84 @@
+// Package finished is the reclaim.Remover of a git clone that is done with: it
+// asks git again, as the survey did, whether the clone holds anything its remote
+// has not, and only then has it removed with its scratch folder.
+
+import fs
+import github.com/cevr/reclaim/clones
+import github.com/cevr/reclaim/disk
+import github.com/cevr/reclaim/memory
+import github.com/cevr/reclaim/reclaim
+import github.com/cevr/reclaim/tools
+import slices
+
+// Remover hands a clone that is still finished to then.
+type Remover {
+	tools tools.Tools,
+	pages fs.Pages,
+	guard reclaim.Guard,
+	then  reclaim.Remover,
+} implements reclaim.Remover
+
+// NewRemover is the remover over the given capabilities.
+func NewRemover(asks tools.Tools, pages fs.Pages, guard reclaim.Guard, then reclaim.Remover) Remover { Remover{tools: asks, pages: pages, guard: guard, then: then} }
+
+// Remove removes c's clone, or is Stale with what it holds now.
+func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
+	let cutoff = match c.How {
+	case reclaim.Finished as f:
+		f.Cutoff
+	case reclaim.ByCommand, reclaim.ByPath, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Held:
+		return reclaim.Skipped{Why: "this remover only takes finished clones"}
+	}
+	let why = with context { fs.Pages: r.pages, tools.Tools: r.tools } { reclaim.Unfinished(r.guard, reclaim.PathsOf(c), cutoff) }
+	if why == "" { r.then.Remove(c) } else { reclaim.Stale{Why: why} }
+}
+
+// AskedAgainBeforeItGoes: a clone finished at the survey is removed with its
+// scratch folder, and nothing beside it; one that got a commit no remote branch
+// has, a change, or a file written since is Stale, and both folders stay.
+law AskedAgainBeforeItGoes(since uint8, text string) {
+	let row = "/home/u/rows/r1"
+	let h = memory.NewHome(1, text) catch {
+	case memory.Broken:
+		return false
+	}
+	for f in []string{row + "/.git/HEAD", "/home/u/rows/scratch-r1/out", "/home/u/rows/r2/a.go", row + "/a.go"} {
+		memory.Write(h.Disk, f, "x"+text) catch {
+		case memory.Broken:
+			return false
+		}
+	}
+	let last = h.Disk.ReadEntry(row + "/a.go") catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return false
+	}
+	let c = reclaim.ParseConfig("clones 3 ~/rows", reclaim.SampleSetup("").Home) catch {
+	case reclaim.BadConfig:
+		return false
+	}
+	let clean = memory.Home{..h, Tools: tools.Fixed{Answers: reclaim.RowAnswers(row, 9)}}
+	let plan = reclaim.Plan{..reclaim.SamplePlan(c), Now: int(last.ModTime.UnixSeconds()) + 1 + 3*86400}
+	let found = slices.Filter(reclaim.SurveyHome(clean, plan).Candidates, func(x reclaim.Candidate) bool { x.Rule == "row-clone" })
+	if found.Len() != 1 {
+		return false
+	}
+	let what = int(since % 4)
+	if what == 3 {
+		memory.Write(h.Disk, row+"/a.go", text+"more") catch {
+		case memory.Broken:
+			return false
+		}
+	}
+	let before = memory.Snapshot(h.Disk)
+	let now = tools.Fixed{Answers: reclaim.RowAnswers(row, if what == 1 { 0 } else if what == 2 { 1 } else { 9 })}
+	let did = NewRemover(now, h.Disk, plan.Guard, disk.NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk), h.Held, h.Disk, plan.Guard)).Remove(found[0])
+	let has = func(p string) bool { memory.Has(h.Disk, p) }
+	match did {
+	case reclaim.Removed:
+		what == 0 && !has(row) && !has("/home/u/rows/scratch-r1") && has("/home/u/rows/r2/a.go")
+	case reclaim.Stale:
+		what > 0 && memory.Snapshot(h.Disk) == before
+	case reclaim.Ran, reclaim.Trashed, reclaim.NoTrash, reclaim.NoTool, reclaim.WouldRemove, reclaim.Blocked, reclaim.Skipped, reclaim.Broke:
+		false
+	}
+}

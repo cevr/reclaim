@@ -1,0 +1,247 @@
+// Package tend is one unattended run: it reads the free space, and when there is
+// too little of it surveys the folders of the rules the config lets it take, takes
+// exactly those items, and says so in one line and one JSON receipt. With space
+// enough it reads the gauge and nothing else.
+
+import fs
+import github.com/cevr/reclaim/clones
+import github.com/cevr/reclaim/disk
+import github.com/cevr/reclaim/memory
+import github.com/cevr/reclaim/planfile
+import github.com/cevr/reclaim/reclaim
+import github.com/cevr/reclaim/service
+import option
+import slices
+import strings
+import time
+
+// Tended is the receipt of a tend: when (Unix seconds), the free bytes before
+// and after, the thresholds in GiB and the pressure they give (roomy, low,
+// short), what the config granted, how many items its rules had, those in use,
+// what the guard refused, what could not be read, and the apply's own receipt.
+type Tended {
+	At         int,
+	DryRun     bool,
+	FreeBefore int,
+	FreeAfter  int,
+	TrimUnder  int,
+	ClearUnder int,
+	Pressure   string,
+	Granted    []reclaim.Grant,
+	Items      int,
+	Busy       int,
+	Refused    int,
+	Problems   []string,
+	Applied    reclaim.Applied,
+	Failed     string,
+}
+
+// Glance reads the free bytes of the owner's volume, None when it cannot.
+type Glance { FreeBytes() option.Option[int] }
+
+// NoGauge is the failure of a tend that cannot tell how full the volume is: it
+// removes nothing.
+type NoGauge {}
+
+// NoHost is the failure to make the Service a tend works through, with why.
+type NoHost { Why string }
+
+// Run is one tend at now. host makes the Service, and is asked only when a rule
+// is granted; free stands for the free bytes in a dry run, 0 for what the gauge
+// says.
+func Run[R](config reclaim.TendConfig, gauge Glance, host func() service.Service fails NoHost needs R, now int, dryRun bool, free int, mac bool) Tended fails NoGauge | NoHost needs R {
+	let before = match (free, gauge.FreeBytes()) {
+	case (0, option.Some[int] as f):
+		f.Value
+	case (0, option.None):
+		return NoGauge
+	case _:
+		free
+	}
+	let grants = reclaim.Granted(config, before, mac)
+	let none = reclaim.Applied{Plan: "", DryRun: dryRun, Results: []reclaim.Done{}, ByRule: []reclaim.RuleShare{}, Expected: 0, Removed: 0, Volumes: []reclaim.VolumeGain{}}
+	let mut out = Tended{At: now, DryRun: dryRun, FreeBefore: before, FreeAfter: before, TrimUnder: reclaim.TrimUnder(config), ClearUnder: reclaim.ClearUnder(config), Pressure: named(reclaim.PressureAt(config, before)), Granted: grants, Items: 0, Busy: 0, Refused: 0, Problems: []string{}, Applied: none, Failed: ""}
+	if grants.Len() == 0 {
+		return out
+	}
+	let on = try host()
+	let (report, ids, s) = on.TendSurvey(grants)
+	out.Items = report.Items.Len()
+	for it in report.Items {
+		out.Busy = out.Busy + (if it.Busy == "" { 0 } else { 1 })
+	}
+	out.Refused = report.Refused.Len()
+	out.Problems = report.Problems
+	if ids.Len() == 0 {
+		return out
+	}
+	out.Applied = s.Apply(reclaim.ApplyAsk{Plan: report.Plan, Yes: true, Force: false, DryRun: dryRun, Items: ids}) catch {
+	case reclaim.NoPlan, reclaim.NeedsConsent:
+		out.Failed = "its own plan was not taken"
+		none
+	case reclaim.StalePlan as x:
+		out.Failed = x.Why
+		none
+	case reclaim.BadPlan as x:
+		out.Failed = x.Why
+		none
+	case reclaim.Unknown as x:
+		out.Failed = "\(x.ID) is not in the plan"
+		none
+	case reclaim.NotRemovable as x:
+		out.Failed = "\(x.ID): \(x.Reason)"
+		none
+	case reclaim.Refused as x:
+		out.Failed = "\(x.ID): \(x.Refusal.Why)"
+		none
+	}
+	if !dryRun {
+		out.FreeAfter = option.GetOr(gauge.FreeBytes(), before)
+	}
+	out
+}
+
+func named(p reclaim.Pressure) string {
+	match p {
+	case reclaim.Roomy:
+		"roomy"
+	case reclaim.Low:
+		"low"
+	case reclaim.Short:
+		"short"
+	}
+}
+
+// Line is t in one line.
+func Line(t Tended) string {
+	let gib = func(n int) string { "\(n / (1 << 20) / 1024).\(n / (1 << 20) % 1024 * 10 / 1024) GiB" }
+	let head = "tend \(time.Unix(int64(t.At), 0).Format(time.RFC3339)): \(gib(t.FreeBefore)) free, \(t.Pressure)"
+	if t.Failed != "" {
+		return "\(head): nothing removed: \(t.Failed)"
+	}
+	if t.Granted.Len() == 0 {
+		return "\(head): nothing to take"
+	}
+	let mut took = 0
+	let mut ran = 0
+	let mut stayed = 0
+	for r in t.Applied.Results {
+		match r.Outcome {
+		case "removed", "trashed", "would":
+			took = took + 1
+		case "ran":
+			ran = ran + 1
+		case _:
+			stayed = stayed + 1
+		}
+	}
+	let mut rules = ""
+	for r in t.Applied.ByRule {
+		rules = "\(rules)\(if rules == "" { " (" } else { ", " })\(r.Rule) \(r.Items)"
+	}
+	let what = if t.DryRun { "would take \(took) items, \(gib(t.Applied.Expected))" } else { "took \(took + ran) items, \(gib(t.Applied.Removed)) removed\(if ran > 0 { " and \(ran) by their own tool" } else { "" })" }
+	"\(head): \(what)\(if rules == "" { "" } else { rules + ")" }); \(stayed) not taken, \(t.Busy) in use\(if t.DryRun { "" } else { "; \(gib(t.FreeAfter)) free now" })"
+}
+
+// ── Laws ──
+
+// sampleGauge says how much is free, or cannot.
+type sampleGauge { bytes option.Option[int] } implements Glance
+
+func FreeBytes(g sampleGauge) option.Option[int] { g.bytes }
+
+type noGauge {} implements reclaim.Gauge
+
+func FreeBytes(_ noGauge, _ string) option.Option[reclaim.Free] { option.None }
+
+type noStop {} implements reclaim.Stopper
+
+func Stop(_ noStop, _ reclaim.Candidate) reclaim.Outcome { reclaim.Skipped{Why: "a law stops nothing"} }
+
+// tendOn is a tend at now with free GiB free on h, whose config has the lines
+// text beside the sample's.
+func tendOn(h memory.Home, text string, now int, free int, dryRun bool) Tended fails NoGauge | NoHost {
+	let setup = reclaim.SampleSetup(text)
+	let guard = reclaim.PlanOf(setup, reclaim.Usual(), now).Guard
+	let unlinks = disk.NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk), h.Held, h.Disk, guard)
+	let made = service.New(setup, service.Providers{Pages: h.Disk, Owns: clones.NewExtents(h.Disk), Held: h.Held, Tools: h.Tools, System: h.Table, Volumes: h.Table, Links: reclaim.LinksOf(h), Plans: planfile.NewStore(h.Disk, h.Disk, "/state/plans"), Remover: unlinks, Stopper: noStop, Gauge: noGauge, Clock: time.NewManual(int64(now))})
+	try Run(setup.Config.Tend, sampleGauge{bytes: option.Some[int]{Value: free * (1 << 30)}}, func() service.Service { made }, now, dryRun, 0, false)
+}
+
+// AnIdleTendReadsNoFolder: with the first threshold's space free, or a config
+// that takes nothing at the space there is, a tend ends without the host it
+// would survey through: it reads no folder, whatever the home holds. With no
+// gauge to read it fails, and asks for no host either.
+law AnIdleTendReadsNoFolder(over uint8, never bool) {
+	let setup = reclaim.SampleSetup(if never { "tend regenerable never\n" } else { "" })
+	let none = func() service.Service fails NoHost { return NoHost{Why: "asked for"} }
+	let free = (if never { int(over) % 25 } else { 25 + int(over) }) * (1 << 30)
+	let t = Run(setup.Config.Tend, sampleGauge{bytes: option.Some[int]{Value: free}}, none, 5, false, 0, true) catch {
+	case NoGauge, NoHost:
+		return false
+	}
+	let blind = Run(setup.Config.Tend, sampleGauge{bytes: option.None}, none, 5, false, 0, true) catch {
+	case NoGauge:
+		return t.Granted.Len() == 0 && t.Applied.Results.Len() == 0 && t.FreeBefore == free
+	case NoHost:
+		return false
+	}
+	blind.At < 0
+}
+
+// ATendTakesWhatItIsGrantedAlone: on a sample home with old and new entries in
+// its caches, a tend between the thresholds removes exactly the Go cache's and
+// the Ergo copies' old files; one under the second clears the caches whole; a
+// config that names one more rule loses that rule's items too, and one that says
+// never keeps them. Everything else is the same byte for byte, and a dry run
+// changes nothing and says the same items.
+law ATendTakesWhatItIsGrantedAlone(short bool, more bool, never bool, text string) {
+	let h = memory.NewHome(2, text) catch {
+	case memory.Broken:
+		return false
+	}
+	let cache = "/home/u/.cache/go-build"
+	let work = "/home/u/.cache/ergo/toolchain/go1/views/v/work"
+	memory.MakeGoCache(h.Disk, cache) catch {
+	case memory.Broken:
+		return false
+	}
+	for f in []string{cache + "/01/old-a", work + "/w/ir/old.go", "/home/u/.npm/_cacache/content-v2/x", "/home/u/.npm/_cacache/index-v5/y"} {
+		memory.Write(h.Disk, f, "x"+text) catch {
+		case memory.Broken:
+			return false
+		}
+	}
+	let last = h.Disk.ReadEntry(work + "/w/ir/old.go") catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return false
+	}
+	let now = int(last.ModTime.UnixSeconds()) + 1 + 2*86400
+	let lines = (if more { "tend npm always\n" } else { "" }) + (if never { "tend go-build never\n" } else { "" })
+	let before = memory.Snapshot(h.Disk)
+	let free = if short { 11 } else { 20 }
+	let dry = tendOn(h, lines, now, free, true) catch {
+	case NoGauge, NoHost:
+		return false
+	}
+	if memory.Snapshot(h.Disk) != before {
+		return false
+	}
+	let t = tendOn(h, lines, now, free, false) catch {
+	case NoGauge, NoHost:
+		return false
+	}
+	let after = memory.Snapshot(h.Disk)
+	let kept = slices.All(before, func(l string) bool { slices.Contains(after, l) || (!never && strings.HasPrefix(l, cache)) || (more && strings.HasPrefix(l, "/home/u/.npm/_cacache")) || strings.HasPrefix(l, work+"/w/ir") })
+	let has = func(p string) bool { memory.Has(h.Disk, p) }
+	let ids = func(x Tended) string {
+		let mut out = ""
+		for r in x.Applied.Results {
+			out = out + r.ID + "\n"
+		}
+		out
+	}
+		kept && ids(dry) == ids(t) && t.Failed == "" && dry.Failed == "" && t.Pressure == (if short { "short" } else { "low" }) &&
+		!has(work+"/w/ir/old.go") && has(work+"/w/ir") && has(cache) && has(cache+"/01/old-a") == never && has(cache+"/README") == (never || !short) &&
+		has("/home/u/.npm/_cacache/content-v2/x") != more && has("/home/u/.cache/c0/data") && has("/tmp/opencode/s0/out.txt")
+}

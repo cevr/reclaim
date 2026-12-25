@@ -1,0 +1,372 @@
+// Package schedule makes `reclaim tend` run by itself: a launchd agent on a Mac,
+// a systemd user timer with its service on Linux. It writes their files and has
+// launchctl or systemctl take them up; nothing here surveys or removes storage.
+
+import exec
+import fs
+import fstest
+import slices
+import strings
+
+// Spec is what an installed tend is: the program, the environment it needs that
+// the system does not give it (PATH first: go and work are not on a daemon's),
+// the seconds between runs and the file its lines go to.
+type Spec { Bin string, Env [](string, string), Every int, Log string }
+
+// Place is where and by whom it is installed: a Mac or not, the folder of its
+// files (~/Library/LaunchAgents, or systemd's user folder) and the user number.
+type Place { Mac bool, Dir string, User int }
+
+// NotInstalled is the failure to install or remove: what refused, and why.
+type NotInstalled { Why string }
+
+// Label is the agent's name on a Mac, and Unit its units' on Linux.
+let Label = "com.github.cevr.reclaim.tend"
+let Unit = "reclaim-tend"
+
+// File is one file of an installed tend.
+type File { Path string, Text string }
+
+// FilesOf is what an install of s at p writes.
+func FilesOf(p Place, s Spec) []File {
+	if p.Mac {
+		return []File{File{Path: "\(p.Dir)/\(Label).plist", Text: Plist(s)}}
+	}
+	[]File{File{Path: "\(p.Dir)/\(Unit).service", Text: ServiceUnit(s)}, File{Path: "\(p.Dir)/\(Unit).timer", Text: TimerUnit(s)}}
+}
+
+// Plist is the launchd agent of s: it starts at once and every s.Every seconds,
+// behind everything else the disk and the processors do.
+func Plist(s Spec) string {
+	let mut env = ""
+	for (k, v) in s.Env {
+		env = "\(env)\n    <key>\(xml(k))</key>\n    <string>\(xml(v))</string>"
+	}
+	strings.Join([]string{
+		"<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+		"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+		"<plist version=\"1.0\">",
+		"<dict>",
+		"  <key>Label</key>",
+		"  <string>\(Label)</string>",
+		"  <key>ProgramArguments</key>",
+		"  <array>",
+		"    <string>\(xml(s.Bin))</string>",
+		"    <string>tend</string>",
+		"  </array>",
+		"  <key>EnvironmentVariables</key>",
+		"  <dict>\(env)",
+		"  </dict>",
+		"  <key>StartInterval</key>",
+		"  <integer>\(s.Every)</integer>",
+		"  <key>RunAtLoad</key>",
+		"  <true/>",
+		"  <key>ProcessType</key>",
+		"  <string>Background</string>",
+		"  <key>LowPriorityIO</key>",
+		"  <true/>",
+		"  <key>Nice</key>",
+		"  <integer>10</integer>",
+		"  <key>StandardOutPath</key>",
+		"  <string>\(xml(s.Log))</string>",
+		"  <key>StandardErrorPath</key>",
+		"  <string>\(xml(s.Log))</string>",
+		"</dict>",
+		"</plist>",
+		"",
+	}, "\n")
+}
+
+func xml(text string) string { strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;") }
+
+// ServiceUnit is the systemd service that runs s once.
+func ServiceUnit(s Spec) string {
+	let mut env = ""
+	for (k, v) in s.Env {
+		env = "\(env)Environment=\(quoted("\(k)=\(v)"))\n"
+	}
+	"[Unit]\nDescription=reclaim tend: free disk space when it runs low\n\n[Service]\nType=oneshot\nExecStart=\(strings.ReplaceAll(quoted(s.Bin), "$", "$$")) tend\n\(env)Nice=10\nIOSchedulingClass=idle\nCPUSchedulingPolicy=batch\nStandardOutput=append:\(percents(s.Log))\nStandardError=append:\(percents(s.Log))\n"
+}
+
+// TimerUnit is the systemd timer that starts it s.Every seconds after its last
+// run ended.
+func TimerUnit(s Spec) string {
+	"[Unit]\nDescription=reclaim tend every \(s.Every) seconds\n\n[Timer]\nOnBootSec=\(s.Every)\nOnUnitInactiveSec=\(s.Every)\nAccuracySec=10\n\n[Install]\nWantedBy=timers.target\n"
+}
+
+func percents(text string) string { strings.ReplaceAll(text, "%", "%%") }
+
+func quoted(text string) string { "\"" + percents(strings.ReplaceAll(strings.ReplaceAll(text, "\\", "\\\\"), "\"", "\\\"")) + "\"" }
+
+// Install writes the files of s and has the system run it. One installed before
+// is replaced. When the system refuses, no file of it stays.
+func Install(p Place, s Spec) fails NotInstalled needs fs.Writes | exec.Runner {
+	for part in []string{s.Bin, s.Log}.Concat(values(s.Env)) {
+		if strings.Contains(part, "\n") || strings.Contains(part, "\r") {
+			return NotInstalled{Why: "a path or a value holds a line break"}
+		}
+	}
+	fs.Writes.MkdirAll(p.Dir) catch {
+	case fs.Denied, fs.Failed:
+		return NotInstalled{Why: "cannot make \(p.Dir)"}
+	}
+	for f in FilesOf(p, s) {
+		fs.Writes.WriteFile(f.Path, f.Text) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			return NotInstalled{Why: "cannot write \(f.Path)"}
+		}
+	}
+	let why = if p.Mac { loaded(p, s) } else { firstRefusal([][]string{user([]string{"daemon-reload"}), user([]string{"enable", "--now", Unit + ".timer"}), user([]string{"restart", Unit + ".timer"})}) }
+	if why != "" {
+		gone(p, s) catch {
+		case NotInstalled as n:
+			return NotInstalled{Why: "\(why); and \(n.Why)"}
+		}
+		return NotInstalled{Why: why}
+	}
+}
+
+func values(env [](string, string)) []string {
+	let mut out = []string{}
+	for (k, v) in env {
+		out = out.Append(k).Append(v)
+	}
+	out
+}
+
+func user(args []string) []string { []string{"systemctl", "--user"}.Concat(args) }
+
+func service(p Place) string { "gui/\(p.User)/\(Label)" }
+
+// loaded has launchd drop the agent it knows and take the new one: why it did
+// not, or nothing. It drops one a moment after it says so, so the second is
+// asked a few times.
+func loaded(p Place, s Spec) string needs exec.Runner {
+	let _ = refusal([]string{"launchctl", "bootout", service(p)})
+	let mut why = ""
+	for i in 0..5 {
+		if i > 0 {
+			let _ = refusal([]string{"sleep", "1"})
+		}
+		why = refusal([]string{"launchctl", "bootstrap", "gui/\(p.User)", FilesOf(p, s)[0].Path})
+		if why == "" {
+			break
+		}
+	}
+	why
+}
+
+// Uninstall has the system stop running it and removes its files. What is not
+// installed is no failure.
+func Uninstall(p Place) fails NotInstalled needs fs.Writes | exec.Runner {
+	if p.Mac {
+		let _ = refusal([]string{"launchctl", "bootout", service(p)})
+	} else {
+		let _ = refusal(user([]string{"disable", "--now", Unit + ".timer"}))
+	}
+	try gone(p, noSpec)
+	if !p.Mac {
+		let _ = refusal(user([]string{"daemon-reload"}))
+	}
+}
+
+// noSpec is the spec of who asks only for the files' paths.
+let noSpec = Spec{Bin: "", Env: [](string, string){}, Every: 0, Log: ""}
+
+func gone(p Place, s Spec) fails NotInstalled needs fs.Writes {
+	for f in FilesOf(p, s) {
+		fs.Writes.Remove(f.Path) catch {
+		case fs.NotFound:
+		case fs.Denied, fs.Failed:
+			return NotInstalled{Why: "cannot remove \(f.Path)"}
+		}
+	}
+}
+
+// Installed reports whether the files are there and the system runs them.
+func Installed(p Place) bool needs fs.Files | exec.Runner {
+	for f in FilesOf(p, noSpec) {
+		let _ = fs.Files.Stat(f.Path) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			return false
+		}
+	}
+	refusal(if p.Mac { []string{"launchctl", "print", service(p)} } else { user([]string{"is-active", "--quiet", Unit + ".timer"}) }) == ""
+}
+
+func firstRefusal(all [][]string) string needs exec.Runner {
+	for argv in all {
+		let why = refusal(argv)
+		if why != "" {
+			return why
+		}
+	}
+	""
+}
+
+// refusal runs argv, and is what it said when it failed.
+func refusal(argv []string) string needs exec.Runner {
+	let line = strings.Join(argv, " ")
+	let done = exec.Runner.Run(exec.New(argv[0], argv[1:])) catch {
+	case exec.NotFound:
+		return "\(argv[0]) is not installed"
+	case exec.Denied:
+		return "\(line): the system denied running it"
+	case exec.Failed as f:
+		return "\(line): \(f.Reason)"
+	}
+	if done.Status == 0 { "" } else { "\(line) exited \(done.Status): \(strings.TrimSpace(done.Stderr))" }
+}
+
+// ── Laws ──
+
+// sample is an install whose paths and values need every escape there is.
+let sample = Spec{Bin: "/Users/a & b/bin/reclaim", Env: [](string, string){("PATH", "/opt/b:/bin"), ("XDG_STATE_HOME", "/s/100% \"q\" $x \\ <y>")}, Every: 120, Log: "/s/50%/tend.log"}
+
+// WhatIsWrittenIsExactlyThis: the launchd agent, the systemd service and its
+// timer, byte for byte.
+law WhatIsWrittenIsExactlyThis() {
+	let plist = []string{
+		"<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+		"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+		"<plist version=\"1.0\">",
+		"<dict>",
+		"  <key>Label</key>",
+		"  <string>com.github.cevr.reclaim.tend</string>",
+		"  <key>ProgramArguments</key>",
+		"  <array>",
+		"    <string>/Users/a &amp; b/bin/reclaim</string>",
+		"    <string>tend</string>",
+		"  </array>",
+		"  <key>EnvironmentVariables</key>",
+		"  <dict>",
+		"    <key>PATH</key>",
+		"    <string>/opt/b:/bin</string>",
+		"    <key>XDG_STATE_HOME</key>",
+		"    <string>/s/100% \"q\" $x \\ &lt;y&gt;</string>",
+		"  </dict>",
+		"  <key>StartInterval</key>",
+		"  <integer>120</integer>",
+		"  <key>RunAtLoad</key>",
+		"  <true/>",
+		"  <key>ProcessType</key>",
+		"  <string>Background</string>",
+		"  <key>LowPriorityIO</key>",
+		"  <true/>",
+		"  <key>Nice</key>",
+		"  <integer>10</integer>",
+		"  <key>StandardOutPath</key>",
+		"  <string>/s/50%/tend.log</string>",
+		"  <key>StandardErrorPath</key>",
+		"  <string>/s/50%/tend.log</string>",
+		"</dict>",
+		"</plist>",
+		"",
+	}
+	let unit = []string{
+		"[Unit]",
+		"Description=reclaim tend: free disk space when it runs low",
+		"",
+		"[Service]",
+		"Type=oneshot",
+		"ExecStart=\"/Users/a & b/bin/reclaim\" tend",
+		"Environment=\"PATH=/opt/b:/bin\"",
+		"Environment=\"XDG_STATE_HOME=/s/100%% \\\"q\\\" $x \\\\ <y>\"",
+		"Nice=10",
+		"IOSchedulingClass=idle",
+		"CPUSchedulingPolicy=batch",
+		"StandardOutput=append:/s/50%%/tend.log",
+		"StandardError=append:/s/50%%/tend.log",
+		"",
+	}
+	let timer = []string{
+		"[Unit]",
+		"Description=reclaim tend every 120 seconds",
+		"",
+		"[Timer]",
+		"OnBootSec=120",
+		"OnUnitInactiveSec=120",
+		"AccuracySec=10",
+		"",
+		"[Install]",
+		"WantedBy=timers.target",
+		"",
+	}
+	Plist(sample) == strings.Join(plist, "\n") && ServiceUnit(sample) == strings.Join(unit, "\n") && TimerUnit(sample) == strings.Join(timer, "\n")
+}
+
+// records is a system that writes down each command it is given, and fails the
+// one that has refuses in it, if any.
+type records { disk fstest.Memory, refuses string } implements exec.Runner
+
+func Run(r records, c exec.Command) exec.Result fails exec.NotFound | exec.Denied | exec.Failed {
+	if c.Name != "launchctl" && c.Name != "systemctl" && c.Name != "sleep" {
+		return exec.NotFound{Name: c.Name}
+	}
+	let line = "\(c.Name) \(strings.Join(c.Args, " "))"
+	r.disk.AppendFile("/ran", line+"\n") catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return exec.Failed{Name: c.Name, Reason: "log"}
+	}
+	let no = r.refuses != "" && strings.Contains(line, r.refuses)
+	exec.Result{Status: if no { 5 } else { 0 }, Stdout: "", Stderr: if no { "refused\n" } else { "" }}
+}
+
+func Env(_ records) Map[string, string] { Map[string, string]{} }
+
+func Start(_ records, c exec.Command, _ exec.Streams) exec.Running fails exec.NotFound | exec.Denied | exec.Failed { exec.NotFound{Name: c.Name} }
+
+// InstalledThenGone: an install writes its files into its folder alone and has
+// the system of the user take them up; it says installed; an uninstall stops it
+// and leaves the home as it was. When the system refuses, the install says why
+// and leaves no file.
+law InstalledThenGone(mac bool, refuses bool, user uint8) {
+	let m = fstest.NewMemory()
+	let r = records{disk: m, refuses: if refuses { if mac { "bootstrap" } else { "enable" } } else { "" }}
+	let p = Place{Mac: mac, Dir: if mac { "/h/Library/LaunchAgents" } else { "/h/.config/systemd/user" }, User: int(user)}
+	let read = func(path string) string {
+		m.ReadFile(path) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			""
+		}
+	}
+	let me = "gui/\(p.User)"
+	with context { fs.Files: m, fs.Writes: m, exec.Runner: r } {
+		let failed = match failureOf(p) {
+		case "":
+			false
+		case _ as why:
+			strings.Contains(why, "exited 5: refused")
+		}
+		let there = slices.All(FilesOf(p, sample), func(f File) bool { read(f.Path) == f.Text })
+		let none = slices.All(FilesOf(p, sample), func(f File) bool { read(f.Path) == "" })
+		if refuses {
+			return failed && none && !Installed(p)
+		}
+		let on = Installed(p)
+		let mut ok = true
+		Uninstall(p) catch {
+		case NotInstalled:
+			ok = false
+		}
+		Uninstall(p) catch {
+		case NotInstalled:
+			ok = false
+		}
+		let gone = slices.All(FilesOf(p, sample), func(f File) bool { read(f.Path) == "" }) && !Installed(p)
+		let ran = if mac {
+			"launchctl bootout \(me)/\(Label)\nlaunchctl bootstrap \(me) /h/Library/LaunchAgents/\(Label).plist\nlaunchctl print \(me)/\(Label)\nlaunchctl bootout \(me)/\(Label)\nlaunchctl bootout \(me)/\(Label)\n"
+		} else {
+			"systemctl --user daemon-reload\nsystemctl --user enable --now reclaim-tend.timer\nsystemctl --user restart reclaim-tend.timer\nsystemctl --user is-active --quiet reclaim-tend.timer\n" + strings.Repeat("systemctl --user disable --now reclaim-tend.timer\nsystemctl --user daemon-reload\n", 2)
+		}
+		!failed && there && on && ok && gone && read("/ran") == ran
+	}
+}
+
+func failureOf(p Place) string needs fs.Writes | exec.Runner {
+	Install(p, sample) catch {
+	case NotInstalled as n:
+		return n.Why
+	}
+	""
+}

@@ -1,0 +1,405 @@
+import fs
+import github.com/cevr/reclaim/clones
+import github.com/cevr/reclaim/holds
+import github.com/cevr/reclaim/memory
+import github.com/cevr/reclaim/tools
+import option
+import os/host
+import slices
+import strings
+
+// What local builds leave, on either system: a Mac's Go build cache by age,
+// Ergo's own caches of its toolchain, the temp folders of builds, and the git
+// clones that are finished.
+
+// Holders is what processes hold; Unread that it could not be read, and then
+// every item counts as held.
+type Holders { Held []holds.Hold, Unread bool }
+
+// tempAge is how long ago, in seconds, a build's temp folder was last changed
+// before it is listed, and copyAge how long an Ergo copy went unwritten.
+let tempAge = 45 * 60
+let copyAge = 2 * daySeconds
+
+// surveyBuilt adds what builds leave to out. It is what processes hold, read
+// once for the whole survey, and the paths it judged, so that no rule of a wider
+// folder lists them again.
+func surveyBuilt(plan Plan, out mut Surveyed) (Holders, []string) needs fs.Pages | clones.Clones | host.Volumes | Links | holds.Holds | tools.Tools {
+	let mut unread = false
+	let held = holds.Holds.Held() catch {
+	case host.Unavailable:
+		unread = true
+		out.Problems = out.Problems.Append("cannot read what processes hold: every item counts as held")
+		[]holds.Hold{}
+	}
+	let holders = Holders{Held: held, Unread: unread}
+	let mut all = pile[found]{items: []found{}}
+	if Wants(plan, []string{"go-cache"}) && plan.Mac != option.None {
+		macGoTrims(plan, out)
+	}
+	if Wants(plan, []string{"ergo-cache"}) {
+		ergoCaches(plan, &all, out)
+	}
+	if Wants(plan, []string{"build-temp"}) {
+		buildTemp(plan, &all)
+	}
+	if Wants(plan, []string{"row-clone"}) {
+		finishedClones(plan, &all, out)
+	}
+	let mut judged = []string{}
+	for f in all.items {
+		for p in f.paths {
+			judged = judged.Append(p.text)
+		}
+		let s = surveyFound(plan, f, held, unread)
+		out.Candidates = out.Candidates.Concat(s.Candidates)
+		out.Refused = out.Refused.Concat(s.Refused)
+		out.Problems = out.Problems.Concat(s.Problems)
+	}
+	(holders, judged)
+}
+
+// macGoTrims lists the trims of a Mac's Go build cache, whose whole goes by
+// go's own command (MacCatalog).
+func macGoTrims(plan Plan, out mut Surveyed) needs fs.Pages | clones.Clones | host.Volumes | Links {
+	for c in MacCatalog() {
+		if c.Rule != "go-cache" {
+			continue
+		}
+		let mut seen = []string{}
+		for r in c.Roots {
+			let written = Path{text: strings.ReplaceAll(r, "~/", plan.Home.text+"/")}
+			let at = match resolveRoot(written, out) {
+			case option.Some[Path] as p:
+				p.Value
+			case option.None:
+				continue
+			}
+			if slices.Contains(seen, at.text) || linkRefusal(plan.Guard, written, at) != option.None || lacks(GoCacheShape, at) != option.None {
+				continue
+			}
+			seen = seen.Append(at.text)
+			let root = fs.Pages.ReadEntry(at.text) catch {
+			case fs.NotFound, fs.Denied, fs.Failed:
+				continue
+			}
+			goTrims(plan, Rule{Name: c.Rule, Root: r, Spread: Whole, Tier: c.Tier, How: c.How, Why: c.What, Shape: GoCacheShape}, at, root, out)
+		}
+	}
+}
+
+// ergoCaches lists what Ergo's toolchain keeps to build faster: each Go cache
+// of a patched toolchain, whole, and the copies of its intermediate files
+// nobody wrote for copyAge, by age.
+func ergoCaches(plan Plan, all mut pile[found], out mut Surveyed) needs fs.Pages | clones.Clones | host.Volumes | Links {
+	let written = Path{text: plan.Home.text + (if plan.Mac == option.None { "/.cache" } else { "/Library/Caches" }) + "/ergo/toolchain"}
+	let root = match resolveRoot(written, out) {
+	case option.Some[Path] as at:
+		at.Value
+	case option.None:
+		return
+	}
+	if linkRefusal(plan.Guard, written, root) != option.None {
+		return
+	}
+	let c = MacCache{Rule: "ergo-cache", Category: "package caches", What: "", Roots: []string{}, Tier: Regenerable, How: ByPath, Running: NotAsked, Comes: "the next ergo build makes it again"}
+	let mut copies = []Path{}
+	for toolchain in folders(root.text) {
+		let views = under(under(root.text, toolchain), "views")
+		for view in folders(views) {
+			let work = under(under(views, view), "work")
+			for name in folders(work) {
+				let p = under(work, name)
+				if strings.HasPrefix(name, "gocache-") {
+					all.items = all.items.Append(found{..item(MacCache{..c, What: "Go cache of an Ergo toolchain"}, []Path{Path{text: p}}), min: 0})
+				}
+				if slices.Contains(folders(p), "ir") {
+					copies = copies.Append(Path{text: p + "/ir"})
+				}
+			}
+		}
+	}
+	agedCopies(plan, c, root, copies, out)
+}
+
+func agedCopies(plan Plan, c MacCache, root Path, copies []Path, out mut Surveyed) needs fs.Pages | clones.Clones | host.Volumes {
+	let cutoff = plan.Now - copyAge
+	let exclusive = sharesExtents(root.text)
+	let mut paths = []Path{}
+	let mut size = Size{Allocated: 0, Own: 0, Method: if exclusive { Exclusive } else { Blocks }, Files: 0}
+	for p in copies {
+		match RefusalFor(plan.Guard, Trim{Cutoff: cutoff}, p) {
+		case option.Some[Refusal] as hit:
+			out.Refused = out.Refused.Append(hit.Value)
+			continue
+		case option.None:
+		}
+		let old = AgedFiles(plan.Guard, p.text, cutoff)
+		if old.Len() == 0 {
+			continue
+		}
+		paths = paths.Append(p)
+		for f in old {
+			let own = if exclusive { exclusiveOf(f.Path) } else { option.None }
+			size = Size{Allocated: size.Allocated + f.Entry.AllocatedBytes, Own: size.Own + option.GetOr(own, f.Entry.AllocatedBytes), Method: if own == option.None { Blocks } else { size.Method }, Files: size.Files + 1}
+		}
+	}
+	if paths.Len() == 0 {
+		return
+	}
+	out.Candidates = out.Candidates.Append(Candidate{
+		ID:     "ergo-cache:\(root.text):trim-2d",
+		Rule:   "ergo-cache",
+		Target: Trees{Paths: paths, Size: size, Stamp: StampOf(paths)},
+		Tier:   Regenerable,
+		How:    Trim{Cutoff: cutoff},
+		Why:    "copies of a patched toolchain's intermediate files not written for 2 days",
+		Note:   Note{Category: c.Category, What: "Ergo toolchain copies older than 2 days (\(size.Files))", Busy: "", IdleDays: 2, Comes: c.Comes},
+	})
+}
+
+// AgedFiles is the regular files below dir last written before cutoff, by g's
+// leave: none in or at a protected name or a kept path.
+func AgedFiles(g Guard, dir string, cutoff int) []Old needs fs.Pages {
+	let (any, secrets) = StopNames(g, true)
+	let mut out = []Old{}
+	for c in kids(dir) {
+		let p = under(dir, c.Name)
+		if slices.Contains(any, c.Name) || KeptBelow(g, Path{text: p}) != option.None {
+			continue
+		}
+		if isDir(c.Entry) {
+			out = out.Concat(AgedFiles(g, p, cutoff))
+		} else if isFile(c.Entry) && int(c.Entry.ModTime.UnixSeconds()) < cutoff && !slices.Contains(secrets, c.Name) && !strings.HasPrefix(c.Name, ".env.") {
+			out = out.Append(Old{Path: p, Entry: c.Entry})
+		}
+	}
+	out
+}
+
+// BuildTemp reports whether name, in the user's temp folder, is one a Go or an
+// Ergo build makes and leaves when it is stopped.
+func BuildTemp(name string) bool { strings.HasPrefix(name, "go-build") || strings.HasPrefix(name, "ergo-") }
+
+func buildTemp(plan Plan, all mut pile[found]) needs fs.Pages {
+	let c = MacCache{Rule: "build-temp", Category: "stale temp", What: "Temp folder of a build, unchanged for 45 minutes", Roots: []string{}, Tier: Regenerable, How: ByPath, Running: NotAsked, Comes: "nothing needs it again"}
+	for k in kids(plan.Temp.text) {
+		if BuildTemp(k.Name) && (isDir(k.Entry) || isFile(k.Entry)) && int(k.Entry.ModTime.UnixSeconds()) < plan.Now-tempAge {
+			all.items = all.items.Append(found{..item(c, []Path{Path{text: under(plan.Temp.text, k.Name)}}), min: 0})
+		}
+	}
+}
+
+// ── Finished clones ──
+
+// scratchOf is what the scratch folder of the clone NAME is called, beside it.
+let scratchOf = "scratch-"
+
+// finishedClones lists, of each folder a clones line names, the git clones that
+// hold nothing their remote has not and that nobody wrote to for the line's
+// days, each with its scratch folder.
+func finishedClones(plan Plan, all mut pile[found], out mut Surveyed) needs fs.Pages | Links | tools.Tools {
+	for d in plan.Clones {
+		let dir = match resolveRoot(d.Path, out) {
+		case option.Some[Path] as at:
+			at.Value.text
+		case option.None:
+			continue
+		}
+		let names = folders(dir)
+		let cutoff = plan.Now - d.Days*daySeconds
+		for name in names {
+			let p = under(dir, name)
+			if strings.HasPrefix(name, scratchOf) || !slices.Contains(folders(p), ".git") || Protects(plan.Guard, Path{text: p}) != option.None {
+				continue
+			}
+			let mut paths = []Path{Path{text: p}}
+			if slices.Contains(names, scratchOf+name) {
+				paths = paths.Append(Path{text: under(dir, scratchOf+name)})
+			}
+			if Unfinished(plan.Guard, paths, cutoff) != "" {
+				continue
+			}
+			all.items = all.items.Append(found{..item(MacCache{Rule: "row-clone", Category: "worktrees", What: "Git clone \(name), all of it on its remote, untouched \(d.Days)+ days", Roots: []string{}, Tier: Costly, How: Finished{Cutoff: cutoff}, Running: NotAsked, Comes: "clone it again; what git ignores in it, and its scratch folder, do not"}, paths), idle: d.Days, min: 0})
+		}
+	}
+}
+
+// rowQuestions are what git is asked of a clone, and rowRefusals what an answer
+// to each of the first three says it holds; the last lists what git ignores.
+let rowQuestions = [][]string{
+	[]string{"status", "--porcelain", "--untracked-files=normal"},
+	[]string{"log", "--max-count=1", "--format=%H", "HEAD", "--branches", "--not", "--remotes"},
+	[]string{"for-each-ref", "--count=1", "refs/stash"},
+	[]string{"ls-files", "-z", "--others", "--ignored", "--exclude-standard"},
+}
+let rowRefusals = []string{"a change that is not committed", "a commit no remote branch has", "a stash"}
+
+// Unfinished is why the clone at paths[0], with its scratch folder after it, is
+// not to be removed, or nothing: it was written to since cutoff, has a change
+// git does not have, a commit no remote branch has, a stash, a worktree of
+// another folder, or a file with a protected name that git ignores.
+func Unfinished(g Guard, paths []Path, cutoff int) string needs fs.Pages | tools.Tools {
+	if paths.Len() == 0 {
+		return "it names no clone"
+	}
+	let clone = paths[0].text
+	if !slices.Contains(folders(clone), ".git") {
+		return "it is no git clone"
+	}
+	for p in paths {
+		if wroteSince(p.text, cutoff) {
+			return "\(p.text) was written to"
+		}
+	}
+	if kids(clone+"/.git/worktrees").Len() > 0 {
+		return "it has worktrees elsewhere"
+	}
+	let mut ignored = []string{}
+	for i, args in rowQuestions {
+		match tools.Tools.Ask(gitAt(clone).Concat(args), "") {
+		case option.Some[tools.Answer] as a:
+			if a.Value.Status != 0 {
+				return "git cannot read it"
+			}
+			if i == rowRefusals.Len() {
+				ignored = strings.Split(a.Value.Out, "\x00")
+			} else if strings.TrimSpace(a.Value.Out) != "" {
+				return "it has \(rowRefusals[i])"
+			}
+		case option.None:
+			return "git is not there to ask"
+		}
+	}
+	let (any, secrets) = StopNames(g, true)
+	for p in ignored {
+		let words = strings.Split(p, "/")
+		let last = words[words.Len()-1]
+		if p != "" && (last == "" || slices.Contains(secrets, last) || strings.HasPrefix(last, ".env.") || slices.Any(words, func(w string) bool { slices.Contains(any, w) })) {
+			return "git ignores \(p) in it, which is protected"
+		}
+	}
+	""
+}
+
+// gitAt runs git on the clone at p and on no folder above it. It writes nothing
+// there (a status that saves its index would look like work) and starts no
+// program the clone names.
+func gitAt(p string) []string { []string{"git", "--no-optional-locks", "-c", "core.fsmonitor=false", "--git-dir=\(p)/.git", "--work-tree=\(p)", "-C", p} }
+
+func isFinished(h How) bool {
+	match h {
+	case Finished:
+		true
+	case ByCommand, ByPath, Contents, Trim, ToTrash, Cull, Prune, Unowned, Held:
+		false
+	}
+}
+
+// measureFinished is the size of a clone, whose names git answered for
+// (Unfinished), and of its scratch folder, which a protected name stops.
+func measureFinished(g Guard, paths []Path, exclusive bool) Measured fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | clones.Clones {
+	let clone = try MeasureNamed(paths[0:1], exclusive)
+	if paths.Len() == 1 {
+		return clone
+	}
+	let scratch = try MeasureAll(g, paths[1:], exclusive, true)
+	Measured{Size: Size{Allocated: clone.Size.Allocated + scratch.Size.Allocated, Own: clone.Size.Own + scratch.Size.Own, Method: if clone.Size.Method == Exclusive { scratch.Size.Method } else { Blocks }, Files: clone.Size.Files + scratch.Size.Files}, Unreadable: clone.Unreadable + scratch.Unreadable, Refusal: scratch.Refusal}
+}
+
+// ── Laws ──
+
+// changedAt is when the entry at p of h was last changed, or -1.
+func changedAt(h memory.Home, p string) int {
+	let e = h.Disk.ReadEntry(p) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return -1
+	}
+	int(e.ModTime.UnixSeconds())
+}
+
+// BuildLeftoversWaitTheirAge: of what a build leaves, on either system, a temp
+// folder is listed only once 45 minutes went by since it changed, and only one a
+// build names; an Ergo toolchain's Go cache at any age; its copies only when a
+// file in them went two days unwritten, by age and never whole; and nothing else
+// of the toolchain's folder. A temp folder that holds a key is refused.
+law BuildLeftoversWaitTheirAge(over bool, copies bool, mac bool, text string) {
+	let base = if mac { "/Users/u" } else { "/home/u" }
+	let store = base + (if mac { "/Library/Caches" } else { "/.cache" }) + "/ergo/toolchain/go1/views/v"
+	let tmp = base + "/T"
+	let h = (if mac { memory.NewMacHome(base, "/private/tmp", text) } else { memory.NewHome(1, text) }) catch {
+	case memory.Broken:
+		return false
+	}
+	for f in []string{store + "/work/w/ir/a/x.go", store + "/work/gocache-1/00/a-d", store + "/src/main.go", tmp + "/go-build7/k/id_rsa", tmp + "/other/x", tmp + "/go-build5/b/x"} {
+		memory.Write(h.Disk, f, "x"+text) catch {
+		case memory.Broken:
+			return false
+		}
+	}
+	let config = "clones 3 ~/rows"
+	let c = ParseConfig(config, Path{text: base}) catch {
+	case BadConfig:
+		return false
+	}
+	let plan = if mac { sampleMac(base, "/private/tmp", c, 0) } else { SamplePlan(c) }
+	let changed = if copies { changedAt(h, store+"/work/w/ir/a/x.go") + copyAge } else { changedAt(h, tmp+"/go-build5") + tempAge }
+	let s = SurveyHome(h, Plan{..plan, Temp: Path{text: tmp}, Now: changed + (if over { 1 } else { 0 }), Only: option.Some[[]string]{Value: []string{"ergo-cache", "build-temp"}}})
+	let trim = ruleOf(s, "ergo-cache", store+"/work/w/ir")
+	let aged = match trim {
+	case option.Some[Candidate] as t:
+		isTrim(t.Value)
+	case option.None:
+		false
+	}
+		aged == (copies && over) && lists(s, "ergo-cache", store+"/work/gocache-1") &&
+		lists(s, "build-temp", tmp+"/go-build5") == (copies || over) &&
+		!lists(s, "build-temp", tmp+"/go-build7") && !lists(s, "build-temp", tmp+"/other") &&
+		slices.All(s.Candidates, func(x Candidate) bool { slices.All(PathsOf(x), func(p Path) bool { !Within(store+"/src", p.text) && !Within(p.text, store+"/src") }) })
+}
+
+// RowAnswers are git's answers for a finished clone at p; what is odd with it
+// (0 to 3: a change, an unpushed commit, a stash, a key git ignores) if any.
+func RowAnswers(p string, odd int) Map[string, tools.Answer] {
+	let mut out = Map[string, tools.Answer]{}
+	for i, args in rowQuestions {
+		out[tools.LineOf(gitAt(p).Concat(args))] = tools.Answer{Out: if i == odd { if i == 3 { ".env.local\x00" } else { "x\n" } } else if i == 3 { "node_modules/a/b.js\x00" } else { "" }, Status: if odd == 10+i { 128 } else { 0 }}
+	}
+	out
+}
+
+// AClonesWorkIsNeverListed: a clone in a folder the config names is listed, with
+// the scratch folder beside it, only when it is all on its remote and nobody
+// wrote to either for the days; a change, a commit no remote branch has, a
+// stash, a key git ignores, a worktree elsewhere, a git that cannot read it or
+// a key in the scratch folder keep both. It is never regenerable.
+law AClonesWorkIsNeverListed(odd uint8, late bool, text string) {
+	let base = "/home/u"
+	let row = base + "/rows/r1"
+	let h0 = memory.NewHome(1, text) catch {
+	case memory.Broken:
+		return false
+	}
+	let why = int(odd % 16)
+	for f in []string{row + "/.git/HEAD", row + "/a.go", row + "/.env.example", base + "/rows/loose/x", base + "/rows/scratch-r1/out", (if why == 7 { base + "/rows/scratch-r1/id_rsa" } else { row + "/b.go" }), (if why == 8 { row + "/.git/worktrees/w/gitdir" } else { row + "/c.go" })} {
+		memory.Write(h0.Disk, f, "x"+text) catch {
+		case memory.Broken:
+			return false
+		}
+	}
+	let h = memory.Home{..h0, Tools: tools.Fixed{Answers: RowAnswers(row, why)}}
+	let c = ParseConfig("clones 3 ~/rows", Path{text: base}) catch {
+	case BadConfig:
+		return false
+	}
+	let last = changedAt(h, if why == 8 { row + "/.git/worktrees/w/gitdir" } else { row + "/c.go" })
+	let s = SurveyHome(h, Plan{..SamplePlan(c), Now: last + 3*daySeconds + (if late { 1 } else { 0 })})
+	let finished = late && why != 7 && why != 8 && why > 3 && !(why >= 10 && why <= 13)
+	let shape = match ruleOf(s, "row-clone", row) {
+	case option.Some[Candidate] as x:
+		x.Value.Tier == Costly && isFinished(x.Value.How) && PathsOf(x.Value).Len() == 2
+	case option.None:
+		true
+	}
+	lists(s, "row-clone", row) == finished && shape && !lists(s, "row-clone", base+"/rows/loose")
+}

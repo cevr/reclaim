@@ -52,7 +52,7 @@ func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 		culled(r, paths, x.Cutoff, held)
 	case reclaim.Prune as x:
 		pruned(r, paths, x, held)
-	case reclaim.ByCommand, reclaim.ByPath, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Unowned, reclaim.Held:
+	case reclaim.ByCommand, reclaim.ByPath, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Unowned, reclaim.Finished, reclaim.Held:
 		reclaim.Skipped{Why: "this remover only takes agent files"}
 	}
 }

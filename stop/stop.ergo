@@ -28,7 +28,7 @@ func Stop(s Signal, c reclaim.Candidate) reclaim.Outcome {
 	}
 	match c.How {
 	case reclaim.ByPath:
-	case reclaim.ByCommand, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Held:
+	case reclaim.ByCommand, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Finished, reclaim.Held:
 		return reclaim.Skipped{Why: "not a process the plan stops"}
 	}
 	let live = s.table.Processes() catch {

@@ -45,7 +45,7 @@ func NewRemover(pages fs.Pages, owns clones.Clones, held holds.Holds, mover move
 func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 	match c.How {
 	case reclaim.ToTrash:
-	case reclaim.ByCommand, reclaim.ByPath, reclaim.Contents, reclaim.Trim, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Held:
+	case reclaim.ByCommand, reclaim.ByPath, reclaim.Contents, reclaim.Trim, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Finished, reclaim.Held:
 		return reclaim.Skipped{Why: "this remover only moves to the Trash"}
 	}
 	let set = match c.Target {

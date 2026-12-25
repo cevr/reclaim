@@ -1,0 +1,411 @@
+import github.com/cevr/reclaim/holds
+import github.com/cevr/reclaim/memory
+import option
+import slices
+import strconv
+import strings
+
+// What `reclaim tend` may take with nobody asked: the config's tend lines, and
+// what they grant at the free space there is.
+//
+//	tend RULE never|always|under N    a rule by its name, when under N GiB are free
+//	tend TIER never|always|under N    every rule of a tier: regenerable or costly
+//	tend trim under N                 below it what has an age is trimmed by it (25)
+//	tend clear under N                below it caches are cleared whole (12)
+//	tend every SECONDS                how often an installed tend runs (120)
+//
+// A rule's own line beats its tier's, and that beats the default: the caches
+// local builds make again (selfMade), under the two thresholds, and nothing
+// else. The owner's own files (UserData) are taken only by a line that names
+// their rule; a tier line for them is refused.
+
+// When is the free space at which a line lets its rules be taken.
+type When = Never{} | Always{} | Below{GiB int}
+
+// TendLine is one tend line: Name is a rule, a tier, trim, clear or every
+// (whose count of seconds is in When).
+type TendLine { Name string, When When, Line int, Text string }
+
+// TendConfig is the tend lines of a config, one for each name.
+type TendConfig { Lines []TendLine }
+
+// NoTend is the config with no tend line: the defaults.
+func NoTend() TendConfig { TendConfig{Lines: []TendLine{}} }
+
+// The thresholds in GiB and the seconds between two runs, unless a line says
+// otherwise.
+let trimUnder = 25
+let clearUnder = 12
+let everySeconds = 120
+
+// gibibyte is the unit of a threshold.
+let gibibyte = 1 << 30
+
+// TrimUnder, ClearUnder and Every are the thresholds in GiB and the seconds.
+func TrimUnder(t TendConfig) int { settingOf(t, "trim", trimUnder) }
+
+func ClearUnder(t TendConfig) int { settingOf(t, "clear", clearUnder) }
+
+func Every(t TendConfig) int { settingOf(t, "every", everySeconds) }
+
+func settingOf(t TendConfig, name string, otherwise int) int {
+	match lineOf(t, name) {
+	case option.Some[When] as w:
+		match w.Value {
+		case Below as b:
+			b.GiB
+		case Never, Always:
+			otherwise
+		}
+	case option.None:
+		otherwise
+	}
+}
+
+func lineOf(t TendConfig, name string) option.Option[When] {
+	for l in t.Lines {
+		if l.Name == name {
+			return option.Some[When]{Value: l.When}
+		}
+	}
+	option.None
+}
+
+// selfMade are the rules a tend takes with no line: what a build on this host
+// makes again with nothing downloaded.
+let selfMade = []string{"go-build", "go-cache", "ergo-cache", "build-temp"}
+
+// agedRules are the rules a tend trims by age above the second threshold, with the
+// end of the id of the trim it takes.
+let agedRules = []TrimOf{TrimOf{Rule: "go-build", End: ":trim-20m"}, TrimOf{Rule: "go-cache", End: ":trim-20m"}, TrimOf{Rule: "ergo-cache", End: ":trim-2d"}}
+
+type TrimOf { Rule string, End string }
+
+func trimEnd(rule string) string {
+	for a in agedRules {
+		if a.Rule == rule {
+			return a.End
+		}
+	}
+	""
+}
+
+// KnownRule is a rule a survey can list: its tier, and why the tool never
+// takes it, if it does not.
+type KnownRule { Name string, Tier Tier, Kept string }
+
+// KnownRules is every rule of either system's survey: a config may be the same
+// file on both.
+func KnownRules() []KnownRule { RulesOn(false).Concat(RulesOn(true)) }
+
+// RulesOn is every rule of a system's survey, but the processes.
+func RulesOn(mac bool) []KnownRule {
+	let mut out = []KnownRule{}
+	let more = func(tier Tier, names []string) {
+		for n in names {
+			out = out.Append(KnownRule{Name: n, Tier: tier, Kept: ""})
+		}
+	}
+	more(Regenerable, []string{"ergo-cache", "build-temp"})
+	more(Costly, []string{"row-clone"})
+	if !mac {
+		for r in LinuxCatalog([]Path{Path{text: "/s"}}, Path{text: "/tmp"}) {
+			out = out.Append(KnownRule{Name: r.Name, Tier: r.Tier, Kept: if r.Name == "trash" { "what is in the Trash can still be put back" } else { "" }})
+		}
+		return out
+	}
+	for c in MacCatalog() {
+		out = out.Append(KnownRule{Name: c.Rule, Tier: c.Tier, Kept: match c.How {
+		case Held as h:
+			h.Reason
+		case ByCommand, ByPath, Contents, Trim, ToTrash, Cull, Prune, Unowned, Finished:
+			""
+		}})
+	}
+	more(Regenerable, []string{"updaters", "code-sign-clone", "claude-versions", "device-support", "bun-webview", "temp-caches", "subagents", "tool-results", "scratchpads", "inlined-images", "build-output", "node-modules", "dead-simulators"})
+	more(Costly, []string{"docker-images", "docker-build-cache"})
+	more(UserData, []string{"stale-temp", "work-workspace", "rift", "worktree", "ignored-data", "work-trash", "rift-trash", "loose-folder", "docker-volumes", "big-file"})
+	out.Append(KnownRule{Name: "big-logs", Tier: Regenerable, Kept: "each is emptied in place, so its writer keeps the file"}).Append(KnownRule{Name: "simulator-runtimes", Tier: Costly, Kept: "xcrun simctl runtime delete <id>"})
+}
+
+// whole is the count text says, or -1: digits alone, at most a million.
+func whole(text string) int {
+	let n = strconv.Atoi(text) catch {
+	case strconv.Malformed, strconv.OutOfRange:
+		return -1
+	}
+	if n < 0 || n > 1000000 { -1 } else { n }
+}
+
+// tendLine is the tend line with the fields f.
+func tendLine(f []string, raw string, at int) TendLine fails BadConfig {
+	let bad = func(why string) BadConfig { BadConfig{File: "", Line: at, Text: raw, Reason: why} }
+	if f.Len() < 3 || f.Len() > 4 {
+		return bad("tend takes a rule or a tier and never, always or under N")
+	}
+	let name = f[1]
+	if name == "every" {
+		let n = whole(f[2])
+		if f.Len() != 3 || n < 10 || n > 86400 {
+			return bad("tend every takes a count of seconds, 10 to 86400")
+		}
+		return TendLine{Name: name, When: Below{GiB: n}, Line: at, Text: raw}
+	}
+	let when When = if f.Len() == 3 && f[2] == "never" {
+		Never
+	} else if f.Len() == 3 && f[2] == "always" {
+		Always
+	} else if f.Len() == 4 && f[2] == "under" && whole(f[3]) > 0 {
+		Below{GiB: whole(f[3])}
+	} else {
+		return bad("tend \(name) takes never, always or under N (GiB, 1 or more)")
+	}
+	let line = TendLine{Name: name, When: when, Line: at, Text: raw}
+	match name {
+	case "trim", "clear":
+		match when {
+		case Below:
+			return line
+		case Never, Always:
+			return bad("tend \(name) takes under N")
+		}
+	case "regenerable", "costly":
+		return line
+	case "user-data":
+		return bad("the owner's own files are taken only by a line that names their rule")
+	case _:
+	}
+	let known = slices.Filter(KnownRules(), func(k KnownRule) bool { k.Name == name })
+	if known.Len() == 0 {
+		return bad("tend names no rule and no tier: \(name)")
+	}
+	for k in known {
+		if k.Kept != "" && when != Never {
+			return bad("the tool never takes \(name): \(k.Kept)")
+		}
+	}
+	line
+}
+
+// withLine is t with l, unless a line already says something of its name.
+func withLine(t TendConfig, l TendLine) TendConfig fails BadConfig {
+	if lineOf(t, l.Name) != option.None {
+		return BadConfig{File: "", Line: l.Line, Text: l.Text, Reason: "another line says tend \(l.Name)"}
+	}
+	TendConfig{Lines: t.Lines.Append(l)}
+}
+
+// ordered is t if it trims no later than it clears.
+func ordered(t TendConfig) fails BadConfig {
+	if TrimUnder(t) < ClearUnder(t) {
+		return BadConfig{File: "", Line: 0, Text: "tend trim under \(TrimUnder(t))", Reason: "it clears under \(ClearUnder(t)) GiB: trim under no less"}
+	}
+}
+
+// Pressure is how full the volume is: Roomy at or above the first threshold,
+// Low under it, Short under the second.
+type Pressure = Roomy{} | Low{} | Short{}
+
+// PressureAt is the pressure at free bytes under t.
+func PressureAt(t TendConfig, free int) Pressure {
+	if free < ClearUnder(t)*gibibyte { Short } else if free < TrimUnder(t)*gibibyte { Low } else { Roomy }
+}
+
+// Grant lets a tend take what a survey lists of Rule: a rule with an age only
+// by its trim, and Whole its caches whole.
+type Grant { Rule string, Whole bool }
+
+// Granted is what t lets a tend take at free bytes on a Mac or on Linux, one
+// grant for each rule.
+func Granted(t TendConfig, free int, mac bool) []Grant {
+	let short = PressureAt(t, free) == Short
+	let mut out = []Grant{}
+	for k in RulesOn(mac) {
+		if k.Kept != "" || slices.Any(out, func(g Grant) bool { g.Rule == k.Name }) {
+			continue
+		}
+		let byAge = trimEnd(k.Name) != ""
+		let usual = if slices.Contains(selfMade, k.Name) { Below{GiB: if byAge { TrimUnder(t) } else { ClearUnder(t) }} } else { Never }
+		let tier = if k.Tier == UserData { usual } else { option.GetOr(lineOf(t, TierName(k.Tier)), usual) }
+		let takes = match option.GetOr(lineOf(t, k.Name), tier) {
+		case Never:
+			false
+		case Always:
+			true
+		case Below as b:
+			free < b.GiB*gibibyte
+		}
+		if takes {
+			out = out.Append(Grant{Rule: k.Name, Whole: !byAge || short})
+		}
+	}
+	out
+}
+
+// Taken is the ids of s that grants take: of each granted rule what the tool
+// can remove, g allows and no process holds. A rule with an age gives its trim,
+// and once Whole its caches whole; the trim of a cache that cannot be taken
+// whole (a process holds it) is taken instead.
+func Taken(s Surveyed, grants []Grant, g Guard) []string {
+	let mut ids = []string{}
+	for grant in grants {
+		let end = trimEnd(grant.Rule)
+		let mut gone = []Path{}
+		for c in s.Candidates {
+			if c.Rule != grant.Rule || !grant.Whole || isTrim(c) || !takable(c, g) {
+				continue
+			}
+			ids = ids.Append(c.ID)
+			gone = gone.Concat(PathsOf(c))
+		}
+		for c in s.Candidates {
+			if c.Rule == grant.Rule && isTrim(c) && end != "" && strings.HasSuffix(c.ID, end) && takable(c, g) && !slices.All(PathsOf(c), func(p Path) bool { slices.Contains(gone, p) }) {
+				ids = ids.Append(c.ID)
+			}
+		}
+	}
+	ids
+}
+
+func isTrim(c Candidate) bool {
+	match c.How {
+	case Trim:
+		true
+	case ByCommand, ByPath, Contents, ToTrash, Cull, Prune, Unowned, Finished, Held:
+		false
+	}
+}
+
+func takable(c Candidate, g Guard) bool {
+	Removable(c) && c.Note.Busy == "" && !slices.Any(PathsOf(c), func(p Path) bool { Blocking(g, c.How, p) != option.None })
+}
+
+// ── Laws ──
+
+// configOf is the tend part of a config of text, or none when it is refused.
+func configOf(text string) option.Option[TendConfig] {
+	let c = MergeConfigs([]ConfigFile{ConfigFile{Path: "/a", Text: text}}, Path{text: "/home/u"}) catch {
+	case BadConfig:
+		return option.None
+	}
+	option.Some[TendConfig]{Value: c.Tend}
+}
+
+// TendLinesAreRefusedTyped: a tend line that names no rule, a size below 1 or
+// no number, every rule at once, the owner's own files by their tier, what the
+// tool never takes, or a name twice (in one file or in two), and a config that
+// trims later than it clears, are refused with their line; the same line put
+// right is taken.
+law TendLinesAreRefusedTyped(n int, name string) {
+	let size = 1 + (if n < 0 { -(n % 1000) } else { n % 1000 })
+	let word = "x" + strings.Join(strings.Fields(strings.ReplaceAll(name, "#", "")), "")
+	let bad = []string{
+		"tend \(word)-none always", "tend go-build under -\(size)", "tend go-build under 0", "tend go-build under", "tend go-build under \(size) GiB", "tend go-build",
+		"tend * always", "tend user-data always", "tend user-data under \(size)", "tend process always", "tend trash always", "tend ai-models always", "tend trim always", "tend every 1", "tend every -\(size)",
+		"tend go-build always\ntend go-build under \(size)", "tend regenerable never\ntend regenerable never", "tend trim under \(size)\ntend clear under \(size + 1)", "clones 0 ~/rows", "clones -\(size) ~/rows", "clones \(size) rows",
+	}
+	let good = []string{"tend go-build under \(size)", "tend regenerable always", "tend costly never", "tend big-file always", "tend trash never", "tend trim under \(size + 1)\ntend clear under \(size)", "tend every \(size + 9)", "clones \(size) ~/rows"}
+	let twice = MergeConfigs([]ConfigFile{ConfigFile{Path: "/a", Text: "tend go-build always\n"}, ConfigFile{Path: "/b", Text: "tend go-build never\n"}}, Path{text: "/home/u"}) catch {
+	case BadConfig as b:
+		return b.File == "/b" && slices.All(bad, func(t string) bool { configOf(t) == option.None }) && slices.All(good, func(t string) bool { configOf(t) != option.None })
+	}
+	twice.Tend.Lines.Len() < 0
+}
+
+// AskedOnlyWhatItMay: whatever the config says and however full the volume is,
+// a tend is granted a rule only by the rule's own line, by its tier's, or as
+// one of the four local builds make again; a rule of the owner's own files only
+// by its own line; a process never; and with no config nothing at or above the
+// first threshold, and no cache whole at or above the second.
+law AskedOnlyWhatItMay(pick int, tierAt int, ruleAt int, gib int, form int, mac bool) {
+	let size = func(n int) int { if n < 0 { -(n % 60) } else { n % 60 } }
+	let known = RulesOn(mac)
+	let k = known[size(pick)%known.Len()]
+	let when = func(n int) string { if size(n)%4 == 0 { "never" } else if size(n)%4 == 1 { "always" } else { "under \(size(n) + 1)" } }
+	let free = size(gib) * gibibyte
+	let text = (if form%3 == 0 || k.Kept != "" { "" } else { "tend \(k.Name) \(when(ruleAt))\n" }) + (if form%2 == 0 { "" } else { "tend regenerable \(when(tierAt))\n" })
+	let t = match configOf(text) {
+	case option.Some[TendConfig] as c:
+		c.Value
+	case option.None:
+		return false
+	}
+	let says = func(w string) bool { w == "always" || (w != "never" && size(gib) < whole(strings.TrimPrefix(w, "under "))) }
+	let grants = Granted(t, free, mac)
+	let has = func(name string) bool { slices.Any(grants, func(g Grant) bool { g.Rule == name }) }
+	for r in known {
+		let named = form%3 != 0 && k.Kept == "" && r.Name == k.Name
+		let byTier = form%2 != 0 && r.Tier == Regenerable
+		let usual = slices.Contains(selfMade, r.Name) && size(gib) < (if r.Name == "build-temp" { clearUnder } else { trimUnder })
+		let want = r.Kept == "" && (if named { says(when(ruleAt)) } else if byTier { says(when(tierAt)) } else { usual })
+		if has(r.Name) != want {
+			return false
+		}
+	}
+	!has("process") && slices.All(grants, func(g Grant) bool { trimEnd(g.Rule) == "" || g.Whole == (size(gib) < clearUnder) })
+}
+
+// EverySurveyedRuleIsKnown: each rule a survey of either sample home lists is
+// one a tend line can name, at the tier it is listed with.
+law EverySurveyedRuleIsKnown(n int, text string) {
+	let mac = memory.NewMacHome("/Users/u", "/private/tmp", text) catch {
+	case memory.Broken:
+		return false
+	}
+	let linux = memory.NewHome(n, text) catch {
+	case memory.Broken:
+		return false
+	}
+	let all = surveyOf(linux).Candidates.Concat(SurveyHome(mac, SampleMac("/Users/u", "/private/tmp", 60)).Candidates)
+	all.Len() > 20 && slices.All(all, func(c Candidate) bool { c.Rule == "process" || slices.Any(KnownRules(), func(k KnownRule) bool { k.Name == c.Rule && k.Tier == c.Tier }) })
+}
+
+// linesOf is what s lists of rules, a line for each item, in one order.
+func linesOf(s Surveyed, rules []string) []string {
+	let mut out = []string{}
+	for c in s.Candidates {
+		if slices.Contains(rules, c.Rule) {
+			out = out.Append("\(c.ID) \(ActionOf(c)) \(ownOf(c))")
+		}
+	}
+	slices.SortFunc(out, strings.Compare)
+}
+
+// ATendTakesTheFullSurveysItems: a survey for some rules lists for them what the
+// full survey lists, and nothing else; what a tend takes of it is of those
+// rules, removable and in use by no process; the owner's own files are among it
+// only when their rule is granted.
+law ATendTakesTheFullSurveysItems(a int, b int, held bool, text string) {
+	let h0 = memory.NewMacHome("/Users/u", "/private/tmp", text) catch {
+	case memory.Broken:
+		return false
+	}
+	let h = if held { memory.Home{..h0, Held: holds.Fixed{All: []holds.Hold{holds.Hold{PID: 7, Comm: "npm", Cwd: false, Path: "/Users/u/.npm/_cacache/a"}}, Unread: false}} } else { h0 }
+	let known = KnownRules()
+	let at = func(n int) string { known[(if n < 0 { -(n % known.Len()) } else { n % known.Len() })].Name }
+	let rules = []string{at(a), at(b), "npm-cache", "loose-folder", "ai-models"}
+	let plan = SampleMac("/Users/u", "/private/tmp", 60)
+	let full = SurveyHome(h, plan)
+	let some = SurveyHome(h, Plan{..plan, Only: option.Some[[]string]{Value: rules}})
+	let lines = func(s Surveyed) []string { linesOf(s, rules) }
+	let mut grants = []Grant{}
+	for r in rules {
+		grants = grants.Append(Grant{Rule: r, Whole: true})
+	}
+	let ids = Taken(some, grants, plan.Guard)
+	let loose = Taken(some, []Grant{Grant{Rule: "npm-cache", Whole: true}}, plan.Guard)
+		lines(full) == lines(some) && slices.All(some.Candidates, func(c Candidate) bool { slices.Contains(rules, c.Rule) }) &&
+		slices.Any(ids, func(id string) bool { strings.HasPrefix(id, "loose-folder") }) && !slices.Any(ids, func(id string) bool { strings.HasPrefix(id, "ai-models") }) &&
+		loose.Len() == (if held { 0 } else { 1 })
+}
+
+// ACacheInUseIsTrimmed: under the second threshold a tend takes a Go cache
+// whole and not its trim as well; a cache a process holds is trimmed; and above
+// it, only trimmed.
+law ACacheInUseIsTrimmed(used bool, whole bool) {
+	let root = Path{text: "/home/u/.cache/go-build"}
+	let size = Size{Allocated: 9, Own: 9, Method: Exclusive, Files: 1}
+	let made = func(id string, how How, busy string) Candidate { Candidate{ID: id, Rule: "go-build", Target: Trees{Paths: []Path{root}, Size: size, Stamp: ""}, Tier: Regenerable, How: how, Why: "", Note: Note{..NoNote(), Busy: busy}} }
+	let s = Surveyed{..EmptySurvey(), Candidates: []Candidate{made("go-build:x", ByPath, if used { "go (7)" } else { "" }), made("go-build:x:trim-20m", Trim{Cutoff: 5}, ""), made("go-build:x:trim-1d", Trim{Cutoff: 1}, "")}}
+	Taken(s, []Grant{Grant{Rule: "go-build", Whole: whole}}, samplePlan().Guard) == (if whole && !used { []string{"go-build:x"} } else { []string{"go-build:x:trim-20m"} })
+}

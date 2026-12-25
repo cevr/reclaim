@@ -192,7 +192,7 @@ let agentPlaces = []string{".claude/projects", ".codex/sessions"}
 // other protected place; Cull and Prune take only the agents' own places.
 func Blocking(g Guard, h How, p Path) option.Option[Refusal] {
 	match h {
-	case ByPath, Contents, Trim, Unowned:
+	case ByPath, Contents, Trim, Unowned, Finished:
 		Protects(g, p)
 	case ByCommand, Held:
 		Reserved(g, p)

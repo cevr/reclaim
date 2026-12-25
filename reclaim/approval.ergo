@@ -46,7 +46,7 @@ func Approve(s Surveyed, ids []string, g Guard, policy Policy) Approved fails Un
 		match c.How {
 		case Held as h:
 			return NotRemovable{ID: id, Reason: h.Reason}
-		case ByCommand, ByPath, Contents, Trim, ToTrash, Cull, Prune, Unowned:
+		case ByCommand, ByPath, Contents, Trim, ToTrash, Cull, Prune, Unowned, Finished:
 		}
 		for p in PathsOf(c) {
 			match Blocking(g, c.How, p) {
@@ -89,7 +89,7 @@ func Chosen(s Surveyed, consent Consent, g Guard, policy Policy) []string {
 		match c.How {
 		case Trim:
 			continue
-		case ByCommand, ByPath, Contents, ToTrash, Cull, Prune, Unowned, Held:
+		case ByCommand, ByPath, Contents, ToTrash, Cull, Prune, Unowned, Finished, Held:
 		}
 		let takes = match c.Tier {
 		case Regenerable:

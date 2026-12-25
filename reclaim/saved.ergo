@@ -76,6 +76,8 @@ func ItemOf(c Candidate) Item {
 		Item{..base, How: "prune", Part: p.Part, Cutoff: p.Cutoff}
 	case Unowned as u:
 		Item{..base, How: "unowned", Lost: u.Lost}
+	case Finished as x:
+		Item{..base, How: "finished", Cutoff: x.Cutoff}
 	case Held as h:
 		Item{..base, How: "held", Action: h.Reason}
 	}
@@ -159,6 +161,8 @@ func candidateOf(id string, it Item) Candidate fails BadPlan {
 		Prune{Part: it.Part, Cutoff: it.Cutoff}
 	case "unowned":
 		Unowned{Lost: it.Lost}
+	case "finished":
+		Finished{Cutoff: it.Cutoff}
 	case "held":
 		Held{Reason: it.Action}
 	case _:

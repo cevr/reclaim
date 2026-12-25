@@ -212,8 +212,10 @@ func PressureAt(t TendConfig, free int) Pressure {
 }
 
 // Grant lets a tend take what a survey lists of Rule: a rule with an age only
-// by its trim, and Whole its caches whole.
-type Grant { Rule string, Whole bool }
+// by its trim, and Whole its caches whole. Stops lets it take the rule's items
+// that stop a process: a line that names the rule itself gives that, a tier's
+// line does not.
+type Grant { Rule string, Whole bool, Stops bool }
 
 // Granted is what t lets a tend take at free bytes on a Mac or on Linux, one
 // grant for each rule.
@@ -236,7 +238,7 @@ func Granted(t TendConfig, free int, mac bool) []Grant {
 			free < b.GiB*gibibyte
 		}
 		if takes {
-			out = out.Append(Grant{Rule: k.Name, Whole: !byAge || short})
+			out = out.Append(Grant{Rule: k.Name, Whole: !byAge || short, Stops: lineOf(t, k.Name) != option.None})
 		}
 	}
 	out
@@ -252,7 +254,7 @@ func Taken(s Surveyed, grants []Grant, g Guard) []string {
 		let end = trimEnd(grant.Rule)
 		let mut gone = []Path{}
 		for c in s.Candidates {
-			if c.Rule != grant.Rule || !grant.Whole || isTrim(c) || !takable(c, g) {
+			if c.Rule != grant.Rule || !grant.Whole || isTrim(c) || (!grant.Stops && StopsOf(c).Len() > 0) || !takable(c, g) {
 				continue
 			}
 			ids = ids.Append(c.ID)
@@ -390,10 +392,10 @@ law ATendTakesTheFullSurveysItems(a int, b int, held bool, text string) {
 	let lines = func(s Surveyed) []string { linesOf(s, rules) }
 	let mut grants = []Grant{}
 	for r in rules {
-		grants = grants.Append(Grant{Rule: r, Whole: true})
+		grants = grants.Append(Grant{Rule: r, Whole: true, Stops: false})
 	}
 	let ids = Taken(some, grants, plan.Guard)
-	let loose = Taken(some, []Grant{Grant{Rule: "npm-cache", Whole: true}}, plan.Guard)
+	let loose = Taken(some, []Grant{Grant{Rule: "npm-cache", Whole: true, Stops: false}}, plan.Guard)
 		lines(full) == lines(some) && slices.All(some.Candidates, func(c Candidate) bool { slices.Contains(rules, c.Rule) }) &&
 		slices.Any(ids, func(id string) bool { strings.HasPrefix(id, "loose-folder") }) && !slices.Any(ids, func(id string) bool { strings.HasPrefix(id, "ai-models") }) &&
 		loose.Len() == (if held { 0 } else { 1 })
@@ -407,5 +409,26 @@ law ACacheInUseIsTrimmed(used bool, whole bool) {
 	let size = Size{Allocated: 9, Own: 9, Method: Exclusive, Files: 1}
 	let made = func(id string, how How, busy string) Candidate { Candidate{ID: id, Rule: "go-build", Target: Trees{Paths: []Path{root}, Size: size, Stamp: ""}, Tier: Regenerable, How: how, Why: "", Note: Note{..NoNote(), Busy: busy}} }
 	let s = Surveyed{..EmptySurvey(), Candidates: []Candidate{made("go-build:x", ByPath, if used { "go (7)" } else { "" }), made("go-build:x:trim-20m", Trim{Cutoff: 5}, ""), made("go-build:x:trim-1d", Trim{Cutoff: 1}, "")}}
-	Taken(s, []Grant{Grant{Rule: "go-build", Whole: whole}}, samplePlan().Guard) == (if whole && !used { []string{"go-build:x"} } else { []string{"go-build:x:trim-20m"} })
+	Taken(s, []Grant{Grant{Rule: "go-build", Whole: whole, Stops: false}}, samplePlan().Guard) == (if whole && !used { []string{"go-build:x"} } else { []string{"go-build:x:trim-20m"} })
+}
+
+// OnlyItsOwnNameStops: an item that stops a process is left out of what Yes and
+// Force take unless the call lets processes be stopped, and a tend takes it only
+// by a line that names its rule: a tier's line and the usual setting do not.
+law OnlyItsOwnNameStops(pid uint16, tier bool, named bool) {
+	let root = Path{text: "/home/u/.cache/go-build"}
+	let size = Size{Allocated: 9, Own: 9, Method: Exclusive, Files: 1}
+	let made = func(id string, lost []Lost) Candidate { Candidate{ID: id, Rule: "bun-webview", Target: Trees{Paths: []Path{root}, Size: size, Stamp: ""}, Tier: Regenerable, How: Unowned{Lost: lost}, Why: "", Note: NoNote()} }
+	let s = Surveyed{..EmptySurvey(), Candidates: []Candidate{made("stops", []Lost{Lost{Pid: int(pid), StartTicks: 1}}), made("alone", []Lost{})}}
+	let plan = samplePlan()
+	let t = match configOf((if tier { "tend regenerable always\n" } else { "" }) + (if named { "tend bun-webview always\n" } else { "" })) {
+	case option.Some[TendConfig] as c:
+		c.Value
+	case option.None:
+		return false
+	}
+	let policy = Policy{..plan.Policy, Unattended: []string{"bun-webview"}}
+	let taken = Taken(s, Granted(t, 1000*gibibyte, true), plan.Guard)
+	let want = if named { []string{"stops", "alone"} } else if tier { []string{"alone"} } else { []string{} }
+	taken == want && Chosen(s, Yes, plan.Guard, policy) == []string{"alone"} && Chosen(s, Force, plan.Guard, policy) == []string{"alone"} && ChosenWith(s, Force, true, plan.Guard, policy) == []string{"stops", "alone"}
 }

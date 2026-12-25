@@ -1,0 +1,84 @@
+// Package programs is the one list of what reclaim runs: a program that is not
+// on it is never started, whatever a plan or a config says.
+
+import exec
+import github.com/cevr/reclaim/memory
+import github.com/cevr/reclaim/reclaim
+import slices
+import strings
+
+// asked are the programs the tool asks, waits with, schedules itself by or
+// stops a process with. The tools of the caches come from the catalog.
+let asked = []string{"df", "docker", "git", "kill", "launchctl", "pnpm", "rift", "sleep", "sync", "systemctl", "work", "xcrun"}
+
+// Names is every program the tool may run, in order: asked, and the tool of
+// each rule of the catalog.
+func Names() []string {
+	let mut out = asked
+	for c in reclaim.MacCatalog() {
+		let name = commandOf(c.How)
+		if name != "" && !slices.Contains(out, name) {
+			out = out.Append(name)
+		}
+	}
+	slices.SortFunc(out, strings.Compare)
+}
+
+func commandOf(h reclaim.How) string {
+	match h {
+	case reclaim.ByCommand as b:
+		if b.Argv.Len() == 0 { "" } else { b.Argv[0] }
+	case reclaim.ByPath, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Finished, reclaim.Held:
+		""
+	}
+}
+
+// Only runs the programs of Names through inner, and no other: another is not
+// found, as if it were not installed.
+type Only { inner exec.Runner } implements exec.Runner
+
+// NewOnly is inner, for the listed programs alone.
+func NewOnly(inner exec.Runner) Only { Only{inner: inner} }
+
+func Run(o Only, c exec.Command) exec.Result fails exec.NotFound | exec.Denied | exec.Failed {
+	if !slices.Contains(Names(), c.Name) {
+		return exec.NotFound{Name: c.Name}
+	}
+	try o.inner.Run(c)
+}
+
+func Env(o Only) Map[string, string] { o.inner.Env() }
+
+func Start(o Only, c exec.Command, s exec.Streams) exec.Running fails exec.NotFound | exec.Denied | exec.Failed {
+	if !slices.Contains(Names(), c.Name) {
+		return exec.NotFound{Name: c.Name}
+	}
+	try o.inner.Start(c, s)
+}
+
+// OnlyListedProgramsRun: every command of the catalog and of what a survey of
+// the sample Mac lists is on the list and runs; a program of any other name does
+// not, by a path to a listed one either.
+law OnlyListedProgramsRun(other string, text string) {
+	let h = memory.NewMacHome("/Users/u", "/private/tmp", text) catch {
+	case memory.Broken:
+		return false
+	}
+	let mut commands = []string{}
+	for c in reclaim.MacCatalog() {
+		commands = commands.Append(commandOf(c.How))
+	}
+	for c in reclaim.SurveyHome(h, reclaim.SampleMac("/Users/u", "/private/tmp", 60)).Candidates {
+		commands = commands.Append(commandOf(c.How))
+	}
+	let named = slices.Filter(commands, func(n string) bool { n != "" })
+	let runs = func(name string) bool {
+		let c = exec.New(name, []string{})
+		let _ = NewOnly(exec.Script{Results: Map[string, exec.Result]{exec.Key(c): exec.Result{Status: 0, Stdout: "", Stderr: ""}}}).Run(c) catch {
+		case exec.NotFound, exec.Denied, exec.Failed:
+			return false
+		}
+		true
+	}
+	named.Len() > 10 && slices.Contains(named, "work") && slices.All(named, runs) && !runs("/bin/kill") && !runs("sh") && runs(other) == slices.Contains(Names(), other)
+}

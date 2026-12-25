@@ -13,8 +13,10 @@ import strings
 // bytes are not free until the owner empties the Trash. Ran says the owning
 // tool's command did it: what that freed only the volume says. NoTrash and
 // NoTool are the refusals of an item whose volume has no Trash and of one
-// whose tool is not installed; nothing was touched.
-type Outcome = Removed{Own int, Allocated int, Files int} | Trashed{To []string, Allocated int, Files int} | Ran{Command string, Said string} | NoTrash{Path string, Why string} | NoTool{Tool string} | WouldRemove{Action string} | Stale{Why string} | Blocked{Refusal Refusal} | Skipped{Why string} | Broke{Reason string}
+// whose tool is not installed; nothing was touched. Spared is the refusal to
+// stop the process Pid (Unstoppable); its item is whole and no process of it was
+// signalled.
+type Outcome = Removed{Own int, Allocated int, Files int} | Trashed{To []string, Allocated int, Files int} | Ran{Command string, Said string} | NoTrash{Path string, Why string} | NoTool{Tool string} | WouldRemove{Action string} | Stale{Why string} | Blocked{Refusal Refusal} | Skipped{Why string} | Spared{Pid int, Why Unstoppable} | Broke{Reason string}
 
 // Result is one candidate's outcome and the bytes the survey expected
 // removing it frees (its exclusive bytes, by FS-OWN).
@@ -128,7 +130,7 @@ func Apply(a Approved, g Guard, measure bool) Receipt needs Remover | Stopper | 
 					after[v.Value] = place
 				case option.None:
 				}
-			case WouldRemove, Stale, Blocked, Skipped, Broke, NoTrash, NoTool:
+			case WouldRemove, Stale, Blocked, Skipped, Broke, NoTrash, NoTool, Spared:
 			}
 			results = results.Append(Result{..r, Outcome: outcome, Expected: if c.How == ToTrash { 0 } else { ownOf(c) }})
 		case Proc:
@@ -190,7 +192,7 @@ func ActionOf(c Candidate) string {
 	case Prune as x:
 		"remove: the files in \(x.Part) folders last written before \(x.Cutoff) in \(listed(PathsOf(c)))"
 	case Unowned as x:
-		"stop: \(pidsOf(x.Lost)), a headless Chrome nobody owns, then remove: \(listed(PathsOf(c)))"
+		"stop (only with --stop-processes): \(pidsOf(x.Lost)), a headless Chrome nobody owns, then remove: \(listed(PathsOf(c)))"
 	case Finished as x:
 		"remove: the git clone \(listed(PathsOf(c))), all of it on its remote, unless it was written to since \(x.Cutoff)"
 	case ByPath:
@@ -200,7 +202,7 @@ func ActionOf(c Candidate) string {
 		case Trees as t:
 			"remove: \(listed(t.Paths))"
 		case Proc as p:
-			"stop: pid \(p.Pid)"
+			"stop (only with --stop-processes): pid \(p.Pid)"
 		}
 	case Contents:
 		match c.Target {
@@ -209,7 +211,7 @@ func ActionOf(c Candidate) string {
 		case Trees as t:
 			"empty: \(listed(t.Paths)) (each folder stays)"
 		case Proc as p:
-			"stop: pid \(p.Pid)"
+			"stop (only with --stop-processes): pid \(p.Pid)"
 		}
 	case Trim as x:
 		match c.Target {
@@ -218,7 +220,7 @@ func ActionOf(c Candidate) string {
 		case Trees as t:
 			"trim: the files in \(listed(t.Paths)) last written before \(x.Cutoff)"
 		case Proc as p:
-			"stop: pid \(p.Pid)"
+			"stop (only with --stop-processes): pid \(p.Pid)"
 		}
 	case Held as h:
 		"keep: \(h.Reason)"

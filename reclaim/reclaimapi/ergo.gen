@@ -1,5 +1,5 @@
 kind api
 generator ergo gen api
 subject github.com/cevr/reclaim/reclaim.Reclaimer
-contract sha256:f277b99109f695aa2a5b115cf2d1a9e66a3cb0a49da7969485d4dd95bdbc8d84
-digest sha256:6c746157ae06bbc1b1cf16bfb83d2d2a738d1e020f056c8fb57ed92f9a9164cb
+contract sha256:70ab2e021030fc0d63ceb28f7cfbb4066fa24c2ee468284c7a9b6e068b671d24
+digest sha256:0cf88d9829e79989f5aba6f6e30ce7100303154df257d12fe8331579e1d3271b

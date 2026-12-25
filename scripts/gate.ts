@@ -4,7 +4,10 @@
 // It stops at the first step that fails. With --fixture it also runs the steps
 // that only Linux can. Usage: ERGO=<compiler> bun scripts/gate.ts [--fixture]
 import { spawn } from "node:child_process";
-import { join, resolve } from "node:path";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { how, wrapped } from "./wrap.ts";
 
 const root = join(import.meta.dir, "..");
 const named = process.env.ERGO || "ergo";
@@ -23,10 +26,9 @@ const linuxOnly = [
 ];
 
 /** What only a Mac can run; each says so itself elsewhere. Items of the skill are compared where the skill is. */
-const macOnly: [string, string, string?][] = [
+const macOnly: [string, string][] = [
   ["own bytes", "parity/volume.ts"],
   ["processes", "parity/processes.ts"],
-  ["the record", "scripts/history-live.ts", "bound"],
   ["the skill", "parity/survey.ts"],
   ["the Trash and the tools", "parity/trash.ts"],
   ["the image cull", "parity/cull.ts"],
@@ -40,10 +42,19 @@ const steps: [string, string[]][] = [
   ["lint", [ergo, "lint", "./..."]],
   ["laws", [ergo, "test", "./..."]],
   ["build", ["bun", "scripts/build.ts"]],
+  ["the wrap", ["bun", "scripts/wrap-holds.ts"]],
   ["smoke", ["bun", "scripts/smoke.ts"]],
+  ["what it stops", ["bun", "scripts/stops.ts", "bin/reclaim"]],
   ["the unattended run", ["bun", "scripts/tend-live.ts", "bin/reclaim"]],
   ["mutants", [ergo, "verify", "mutants", "."]],
 ];
+
+const audits = mkdtempSync(join(realpathSync(tmpdir()), "reclaim-gate-"));
+const audit = join(audits, "audit");
+process.on("exit", () => rmSync(audits, { recursive: true, force: true }));
+/** What runs the binary, by the name of its script: each in the wrap, each held to its audit at the end. */
+const audited: string[] = [];
+const own = ["scripts/build.ts", "scripts/wrap-holds.ts"];
 
 /** No step waits longer: one that does fails here, by name, before a CI job's own limit hides which it was. */
 const limit = 20 * 60_000;
@@ -52,7 +63,10 @@ const limit = 20 * 60_000;
 const ended = (argv: string[]) =>
   new Promise<{ status: number | null; why: string; stdout: string; stderr: string }>((done) => {
     const said = { stdout: "", stderr: "" };
-    const p = spawn(argv[0]!, argv.slice(1), { cwd: root, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const runs = argv[0] === "bun" && !own.includes(argv[1]!);
+    if (runs) audited.push(basename(argv[1]!));
+    const w = runs ? wrapped(argv, { ...env, RECLAIM_AUDIT: audit }) : { argv, env };
+    const p = spawn(w.argv[0]!, w.argv.slice(1), { cwd: root, env: w.env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     const stop = () => {
       try {
         if (p.pid) process.kill(-p.pid, "SIGKILL");
@@ -81,12 +95,13 @@ const run = async (name: string, argv: string[]) => {
     process.exit(1);
   }
   const last = name === "laws" ? `${r.stdout.split("\n").filter((l) => /^(ok|cached) law /.test(l)).length} laws` : (r.stdout.trim().split("\n").at(-1) ?? "").slice(0, 120);
-  console.log(`gate: ${name} ok (${took})${name === "laws" || name === "mutants" || name === "build" || macOnly.some(([n]) => n === name) ? `: ${last}` : ""}`);
+  console.log(`gate: ${name} ok (${took})${name === "laws" || name === "mutants" || name === "build" || name === "the wrap" || macOnly.some(([n]) => n === name) ? `: ${last}` : ""}`);
 };
 
+console.log(`gate: each step that runs the binary runs in ${how()}`);
 for (const [name, argv] of steps) await run(name, argv);
-for (const [name, file, arg = "bin/reclaim"] of macOnly) {
-  if (process.platform === "darwin") await run(name, ["bun", file, arg]);
+for (const [name, file] of macOnly) {
+  if (process.platform === "darwin") await run(name, ["bun", file, "bin/reclaim"]);
   else console.log(`gate: ${file} not run, macOS only`);
 }
 for (const s of linuxOnly) {
@@ -94,3 +109,4 @@ for (const s of linuxOnly) {
   else if (!process.argv.includes("--fixture")) console.log(`gate: ${s.what} not run: pass --fixture (it needs passwordless sudo and mkfs.btrfs)`);
   else await run(s.what, s.argv);
 }
+await run("no host tool", ["bun", "scripts/no-host-tool.ts", "bin/reclaim", audit, ...audited]);

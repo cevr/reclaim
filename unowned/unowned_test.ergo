@@ -1,0 +1,7 @@
+import fstest
+import os/host
+
+// signalled runs host.System's own laws over the table of the laws here.
+let signalled = context fails host.Malformed {
+	host.System: mortal{base: try host.NewStatic(host.Status{Cores: 1, Load: host.LoadAvg{One: 0.0, Five: 0.0, Fifteen: 0.0, Running: 0, Entities: 0}, Memory: host.Memory{TotalBytes: 0, AvailableBytes: 0, FreeBytes: 0, UsedBytes: 0}, Volumes: []host.Volume{}}, []host.Process{}), disk: fstest.NewMemory(), deaf: false},
+}

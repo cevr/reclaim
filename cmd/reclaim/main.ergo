@@ -7,13 +7,13 @@
 //	reclaim survey [--json] [--processes N] [--roots DIR,DIR...]
 //	    [--idle-days N] [--build-days N] [--transcript-days N]
 //	    [--keep-since YYYY-MM-DD] [--jobs N]
-//	reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json]
+//	reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...]
+//	    [--stop-processes] [--json]
 //	reclaim tend [--dry-run [--free GIB]] [--receipt FILE] [--json]
 //	reclaim tend --install | --uninstall | --status [--json]
 //	    what the config lets it take unasked, when space runs low (tend.ergo)
-//	reclaim sample [--json]
-//	reclaim history [QUERY] [--since 24h] [--by WHAT] [--json]
-//	    record this host and answer from the record (docs/history.md)
+//	reclaim programs
+//	    print the name of every program it may run, one to a line
 //	reclaim mcp
 //	    serve survey and apply as MCP tools on standard input and output
 //
@@ -34,6 +34,7 @@ import github.com/cevr/reclaim/holds
 import github.com/cevr/reclaim/links
 import github.com/cevr/reclaim/moves
 import github.com/cevr/reclaim/planfile
+import github.com/cevr/reclaim/programs
 import github.com/cevr/reclaim/reclaim
 import github.com/cevr/reclaim/reclaim/reclaimmcp
 import github.com/cevr/reclaim/service
@@ -42,6 +43,7 @@ import github.com/cevr/reclaim/stop
 import github.com/cevr/reclaim/tools
 import github.com/cevr/reclaim/trash
 import github.com/cevr/reclaim/unowned
+import github.com/cevr/reclaim/users
 import github.com/cevr/reclaim/ways
 import io
 import json
@@ -57,10 +59,10 @@ import strings
 import time
 
 // Usage is the text of a usage failure.
-let Usage = "usage: reclaim survey [--json] [--processes N] [--roots DIR,DIR...] [--idle-days N] [--build-days N] [--transcript-days N] [--keep-since YYYY-MM-DD] [--jobs N] | reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--json] | reclaim tend | reclaim sample | reclaim history | reclaim mcp"
+let Usage = "usage: reclaim survey [--json] [--processes N] [--roots DIR,DIR...] [--idle-days N] [--build-days N] [--transcript-days N] [--keep-since YYYY-MM-DD] [--jobs N] | reclaim apply --plan ID (--yes | --force | --dry-run) [--items ID,ID...] [--stop-processes] [--json] | reclaim tend | reclaim programs | reclaim mcp"
 
 // Command is what the arguments ask for.
-type Command = SurveyCmd{JSON bool, Ask reclaim.SurveyAsk} | ApplyCmd{JSON bool, Ask reclaim.ApplyAsk} | McpCmd{}
+type Command = SurveyCmd{JSON bool, Ask reclaim.SurveyAsk} | ApplyCmd{JSON bool, Ask reclaim.ApplyAsk} | ProgramsCmd{} | McpCmd{}
 
 // Parse is the command of args (without the program name).
 func Parse(args []string) Command fails os.Exit {
@@ -69,7 +71,7 @@ func Parse(args []string) Command fails os.Exit {
 	}
 	let mut asJSON = false
 	let mut survey = reclaim.Usual()
-	let mut ask = reclaim.ApplyAsk{Plan: "", Yes: false, Force: false, DryRun: false, Items: []string{}}
+	let mut ask = reclaim.ApplyAsk{Plan: "", Yes: false, Force: false, StopProcesses: false, DryRun: false, Items: []string{}}
 	let mut i = 1
 	for i < args.Len() {
 		let a = args[i]
@@ -81,6 +83,8 @@ func Parse(args []string) Command fails os.Exit {
 			ask.Yes = true
 		} else if a == "--force" {
 			ask.Force = true
+		} else if a == "--stop-processes" {
+			ask.StopProcesses = true
 		} else if slices.Contains(valued, a) && i+1 < args.Len() {
 			let v = args[i+1]
 			i = i + 1
@@ -98,7 +102,7 @@ func Parse(args []string) Command fails os.Exit {
 				}
 				survey.KeepSince = int(day.UnixSeconds())
 			case "--processes":
-				survey.Processes = if v == "0" { 0 } else { try count(a, v) }
+				survey.Processes = try howMany(v)
 			case "--idle-days":
 				survey.IdleDays = try count(a, v)
 			case "--build-days":
@@ -121,6 +125,8 @@ func Parse(args []string) Command fails os.Exit {
 			return os.Exit{Code: 2, Message: "reclaim: apply needs --plan ID (the id a survey printed)\n\(Usage)"}
 		}
 		ApplyCmd{JSON: asJSON, Ask: ask}
+	case "programs":
+		ProgramsCmd
 	case "mcp":
 		McpCmd
 	case _:
@@ -130,6 +136,19 @@ func Parse(args []string) Command fails os.Exit {
 
 // valued are the flags that take a value.
 let valued = []string{"--processes", "--plan", "--items", "--roots", "--idle-days", "--build-days", "--transcript-days", "--keep-since", "--jobs"}
+
+// howMany is the value v of --processes: 0 is none, and a number below 0 or no
+// number is refused.
+func howMany(v string) reclaim.HowMany fails os.Exit {
+	let n = strconv.Atoi(v) catch {
+	case strconv.Malformed, strconv.OutOfRange:
+		-1
+	}
+	if n < 0 {
+		return os.Exit{Code: 2, Message: "reclaim: --processes takes a count of 0 or more\n\(Usage)"}
+	}
+	reclaim.Count{N: n}
+}
 
 // count is the value v of flag, one or more.
 func count(flag string, v string) int fails os.Exit {
@@ -359,6 +378,10 @@ func run(asked Command, r reclaim.Reclaimer) fails os.Exit needs io.Stdout | os.
 		} else {
 			printApplied(applied)
 		}
+	case ProgramsCmd:
+		for name in programs.Names() {
+			io.Stdout.Println(name)
+		}
 	case McpCmd:
 		with context { reclaim.Reclaimer: r } {
 			let _ = mcp.Serve(mcp.Server{Name: "reclaim", Version: "0.2.0", Tools: reclaimmcp.Tools()}, stdio.New())
@@ -370,7 +393,7 @@ func run(asked Command, r reclaim.Reclaimer) fails os.Exit needs io.Stdout | os.
 // and links, and the programs run on it. A program of runner gets PATH alone; a
 // tool that removes what it owns runs as the owner runs it, with the whole
 // environment (whole).
-type hostOf { mac bool, files fs.Host, linux host.Host, table host.System, owns clones.Clones, held holds.Holds, links reclaim.Links, runner exec.Runner, whole exec.Runner }
+type hostOf { mac bool, files fs.Host, linux host.Host, table host.System, users users.Users, owns clones.Clones, held holds.Holds, links reclaim.Links, runner exec.Runner, whole exec.Runner }
 
 func thisHost() hostOf needs os.Ambient | go.Foreign {
 	let files = fs.NewHost()
@@ -382,11 +405,12 @@ func thisHost() hostOf needs os.Ambient | go.Foreign {
 		files:  files,
 		linux:  linux,
 		table:  if mac { mine } else { linux },
+		users:  if mac { mine } else { users.NewProc(files) },
 		owns:   ownsOf(mac, files),
 		held:   if mac { mine } else { holds.Fixed{All: []holds.Hold{}, Unread: false} },
 		links:  linksOf(mac, files),
-		runner: exec.NewHost().InheritEnv(exec.PathOf(os.NewHost().Environ())),
-		whole:  exec.NewHost().InheritEnv(os.NewHost().Environ()),
+		runner: programs.NewOnly(exec.NewHost().InheritEnv(exec.PathOf(os.NewHost().Environ()))),
+		whole:  programs.NewOnly(exec.NewHost().InheritEnv(os.NewHost().Environ())),
 	}
 }
 
@@ -397,6 +421,7 @@ func serviceOf(h hostOf, setup reclaim.Setup, plans string) service.Service need
 	let unlinks = disk.NewRemover(files, files, h.owns, h.held, files, guard)
 	let bin = if h.mac { trash.Bin{Home: reclaim.Text(setup.Home), User: moves.User(), Suffix: moves.LocalClock(int(time.NewHost().Now().UnixSeconds()))} } else { trash.NoBin() }
 	let asks = tools.NewHost(h.runner)
+	let signal = stop.NewSignal(h.table, h.users, h.runner, setup.SelfPid)
 	service.New(setup, service.Providers{
 		Pages:   files,
 		Owns:    h.owns,
@@ -411,10 +436,10 @@ func serviceOf(h hostOf, setup reclaim.Setup, plans string) service.Service need
 			Trash:    trash.NewRemover(files, h.owns, h.held, moves.NewHost(), guard, bin),
 			Command:  command.NewRemover(h.whole, files, h.owns, h.held, guard),
 			Agents:   cull.NewRemover(files, files, h.owns, h.held, files, moves.NewHost(), guard, time.NewHost()),
-			Unowned:  unowned.NewRemover(h.table, h.runner, files, h.owns, guard, unlinks),
+			Unowned:  unowned.NewRemover(h.table, signal, h.runner, files, h.owns, guard, unlinks),
 			Finished: finished.NewRemover(asks, files, guard, unlinks),
 		},
-		Stopper: stop.NewSignal(h.table, h.runner),
+		Stopper: signal,
 		Gauge:   if h.mac { statfs.NewDf(h.runner) } else { statfs.NewGauge(h.linux, h.linux, h.runner) },
 		Clock:   time.NewHost(),
 	})
@@ -422,7 +447,7 @@ func serviceOf(h hostOf, setup reclaim.Setup, plans string) service.Service need
 
 func main() fails os.Exit needs os.Ambient | go.Foreign {
 	let args = os.NewHost().Args()
-	if try recorded(args) || try tended(args) {
+	if try tended(args) {
 		return
 	}
 	let asked = try Parse(args)
@@ -431,6 +456,6 @@ func main() fails os.Exit needs os.Ambient | go.Foreign {
 		try setupOf(h.mac, true)
 	}
 	with context { io.Stdout: io.NewHost() } {
-		try run(asked, leaving(serviceOf(h, setup, plans)))
+		try run(asked, serviceOf(h, setup, plans))
 	}
 }

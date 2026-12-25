@@ -13,7 +13,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, join } from "node:path";
+import { bare, subject, tools } from "../scripts/programs.ts";
+import { noSignals } from "../scripts/wrap.ts";
 import { listing, plant, type Home } from "./home.ts";
 
 type Mine = { id: string; rule: string; kind: string; paths: string[]; tier: string; category: string; what: string; own: number; allocated: number; idleDays: number; busy: string };
@@ -22,7 +24,7 @@ type Row = { key: string; tier: string; category: string; paths: string[]; own: 
 
 const args = process.argv.slice(2);
 const seeds = (args.includes("--seeds") ? args[args.indexOf("--seeds") + 1]! : "42,7").split(",").map(Number);
-const bin = resolve(args.filter((a, i) => !a.startsWith("--") && args[i - 1] !== "--seeds")[0] ?? join(import.meta.dir, "..", "bin", "reclaim"));
+const bin = subject(args.filter((a, i) => !a.startsWith("--") && args[i - 1] !== "--seeds")[0]);
 const skill = process.env.RECLAIM_SKILL ?? join(homedir(), ".claude", "skills", "reclaim");
 const script = join(skill, "scripts", "survey.ts");
 if (process.platform !== "darwin") {
@@ -76,7 +78,7 @@ const seen = new Set<string>();
 
 const compare = async (h: Home, seed: number) => {
   const env = {
-    PATH: [h.shims, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter),
+    PATH: `${h.shims}:${tools}`,
     HOME: h.home,
     TMPDIR: h.userTmp,
     XDG_CONFIG_HOME: join(h.home, ".config"),
@@ -90,7 +92,7 @@ const compare = async (h: Home, seed: number) => {
   chmodSync(mine, 0o755);
   // CoreFoundation reads one file of the real home in every program: the text encoding.
   const profile = join(h.root, "closed.sb");
-  writeFileSync(profile, '(version 1)\n(allow default)\n(deny file-read-data (subpath "/Users") (subpath "/private/tmp") (with send-signal SIGKILL))\n(allow file-read-data (regex #"^/Users/[^/]+/\\.CFUserTextEncoding$"))\n(deny network*)\n');
+  writeFileSync(profile, '(version 1)\n(allow default)\n(deny file-read-data (subpath "/Users") (subpath "/private/tmp") (with send-signal SIGKILL))\n(allow file-read-data (regex #"^/Users/[^/]+/\\.CFUserTextEncoding$"))\n(deny network*)\n' + noSignals);
 
   const before = listing(h.root);
   const report = JSON.parse(await run(["/usr/bin/sandbox-exec", "-f", profile, mine, "survey", "--json"], env, h.root)) as { items: Record<string, unknown>[]; refused: unknown[]; problems: string[]; freeBytes: number; totalBytes: number };
@@ -105,7 +107,7 @@ const compare = async (h: Home, seed: number) => {
   // change the home either: `git status` writes the index it refreshed, and Bun
   // keeps a cache of what it compiled.
   symlinkSync(process.execPath, join(h.shims, "bun"));
-  const theirs = JSON.parse(await run([process.execPath, "--preload", join(import.meta.dir, "shared-tmp.ts"), script, "--json"], { ...env, PARITY_TMP: h.tmp, GIT_OPTIONAL_LOCKS: "0", BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" }, h.root)) as { items: Theirs[]; freeBytes: number; sizeBytes: number };
+  const theirs = JSON.parse(await run([process.execPath, "--preload", join(import.meta.dir, "shared-tmp.ts"), script, "--json"], { ...env, PATH: [h.shims, bare, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter), PARITY_TMP: h.tmp, GIT_OPTIONAL_LOCKS: "0", BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" }, h.root)) as { items: Theirs[]; freeBytes: number; sizeBytes: number };
 
   const ours = new Map<string, Row>();
   for (const raw of report.items as unknown as Mine[]) {

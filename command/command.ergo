@@ -188,7 +188,7 @@ law AToolRemovesWhatItOwns(text string) {
 					kind == "missing" && ranOn(h.Disk) == "" && n.Tool == strings.Split(want, " ")[0]
 				case reclaim.Stale:
 					change && ranOn(h.Disk) == ""
-				case reclaim.Removed, reclaim.WouldRemove, reclaim.Trashed, reclaim.NoTrash, reclaim.Blocked, reclaim.Skipped:
+				case reclaim.Removed, reclaim.WouldRemove, reclaim.Trashed, reclaim.NoTrash, reclaim.Blocked, reclaim.Skipped, reclaim.Spared:
 					false
 				}
 				let kept = slices.All(reclaim.PathsOf(c), func(p reclaim.Path) bool { memory.Has(h.Disk, reclaim.Text(p)) }) && fstest.UsedBytes(h.Disk) >= used

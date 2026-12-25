@@ -75,7 +75,7 @@ func Run[R](config reclaim.TendConfig, gauge Glance, host func() service.Service
 	if ids.Len() == 0 {
 		return out
 	}
-	out.Applied = s.Apply(reclaim.ApplyAsk{Plan: report.Plan, Yes: true, Force: false, DryRun: dryRun, Items: ids}) catch {
+	out.Applied = s.Apply(reclaim.ApplyAsk{Plan: report.Plan, Yes: true, Force: false, StopProcesses: slices.Any(grants, func(g reclaim.Grant) bool { g.Stops }), DryRun: dryRun, Items: ids}) catch {
 	case reclaim.NoPlan, reclaim.NeedsConsent:
 		out.Failed = "its own plan was not taken"
 		none

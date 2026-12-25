@@ -1,24 +1,66 @@
-// Package stop is the reclaim.Stopper that stops an approved process by
-// sending it SIGTERM with the host's kill command, after reading the
-// process table again: a process that is gone, or whose pid now names a
-// process started at another time, is Stale and nothing is sent.
+// Package stop is the one place that signals a process. Tell sends SIGTERM with
+// the host's kill command to a process an item names, after it has read the
+// process table again: a process that is gone, or whose pid now names a process
+// started at another time, is Gone and nothing is sent; the tool itself, what it
+// runs below, the system's first process, another user's and one the item does
+// not name are Spared, whatever a config or a flag says.
 
 import exec
+import fstest
 import github.com/cevr/reclaim/memory
 import github.com/cevr/reclaim/reclaim
+import github.com/cevr/reclaim/users
 import option
 import os/host
 import slices
 import strconv
 
-// Signal stops processes of table through runner.
-type Signal { table host.System, runner exec.Runner } implements reclaim.Stopper
+// Signal stops processes of table, those owns says are this user's, through
+// runner, for the tool that runs as the pid self.
+type Signal { table host.System, owns users.Users, runner exec.Runner, self int } implements reclaim.Stopper
 
-// NewSignal is the stopper over table and runner.
-func NewSignal(table host.System, runner exec.Runner) Signal { Signal{table: table, runner: runner} }
+// NewSignal is the stopper of the tool that runs as self.
+func NewSignal(table host.System, owns users.Users, runner exec.Runner, self int) Signal { Signal{table: table, owns: owns, runner: runner, self: self} }
 
-// Stop sends SIGTERM to c's process if the table still holds it as the
-// survey saw it (same pid, same start time).
+// Told is what Tell did.
+type Told = Sent{} | Gone{} | Spared{Why reclaim.Unstoppable} | Unsent{Reason string}
+
+// Judge is why who may not be stopped for an item that names named, by the table
+// live, or None.
+func Judge(s Signal, live []host.Process, who reclaim.Lost, named []reclaim.Lost) option.Option[reclaim.Unstoppable] {
+	if !slices.Contains(named, who) {
+		return option.Some[reclaim.Unstoppable]{Value: reclaim.NotNamed}
+	}
+	match reclaim.Kin(live, s.self, who.Pid) {
+	case option.Some[reclaim.Unstoppable] as u:
+		return u
+	case option.None:
+	}
+	if s.owns.Mine(who.Pid) { option.None } else { option.Some[reclaim.Unstoppable]{Value: reclaim.OtherUser} }
+}
+
+// Tell sends SIGTERM to who if the table still has it and Judge allows it.
+func Tell(s Signal, who reclaim.Lost, named []reclaim.Lost) Told {
+	let live = s.table.Processes() catch {
+	case host.Unavailable, host.Malformed:
+		return Unsent{Reason: "cannot read the process table"}
+	}
+	if !slices.Any(live, func(q host.Process) bool { q.PID == who.Pid && int(q.StartTicks) == who.StartTicks }) {
+		return Gone
+	}
+	match Judge(s, live, who, named) {
+	case option.Some[reclaim.Unstoppable] as u:
+		return Spared{Why: u.Value}
+	case option.None:
+	}
+	let r = s.runner.Run(Kill(who.Pid)) catch {
+	case exec.NotFound, exec.Denied, exec.Failed:
+		return Unsent{Reason: "cannot run kill"}
+	}
+	if r.Status == 0 { Sent } else { Unsent{Reason: "kill -TERM \(who.Pid) exited \(r.Status)"} }
+}
+
+// Stop tells c's process, which c names by its pid and its start time.
 func Stop(s Signal, c reclaim.Candidate) reclaim.Outcome {
 	let p = match c.Target {
 	case reclaim.Proc as p:
@@ -31,19 +73,16 @@ func Stop(s Signal, c reclaim.Candidate) reclaim.Outcome {
 	case reclaim.ByCommand, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Finished, reclaim.Held:
 		return reclaim.Skipped{Why: "not a process the plan stops"}
 	}
-	let live = s.table.Processes() catch {
-	case host.Unavailable, host.Malformed:
-		return reclaim.Broke{Reason: "cannot read the process table"}
+	match Tell(s, reclaim.Lost{Pid: p.Pid, StartTicks: int(p.StartTicks)}, reclaim.StopsOf(c)) {
+	case Sent:
+		reclaim.Removed{Own: 0, Allocated: 0, Files: 0}
+	case Gone:
+		reclaim.Stale{Why: "pid \(p.Pid) exited, or names another process, since the survey"}
+	case Spared as x:
+		reclaim.Spared{Pid: p.Pid, Why: x.Why}
+	case Unsent as x:
+		reclaim.Broke{Reason: x.Reason}
 	}
-	let same = slices.IndexFunc(live, func(q host.Process) bool { q.PID == p.Pid && q.StartTicks == p.StartTicks }) >= 0
-	if !same {
-		return reclaim.Stale{Why: "pid \(p.Pid) exited, or names another process, since the survey"}
-	}
-	let r = s.runner.Run(Kill(p.Pid)) catch {
-	case exec.NotFound, exec.Denied, exec.Failed:
-		return reclaim.Broke{Reason: "cannot run kill"}
-	}
-	if r.Status != 0 { reclaim.Broke{Reason: "kill -TERM \(p.Pid) exited \(r.Status)"} } else { reclaim.Removed{Own: 0, Allocated: 0, Files: 0} }
 }
 
 // Kill is the command that sends SIGTERM to pid.
@@ -82,25 +121,25 @@ law StopsOnlyTheApprovedProcess(n int, text string) {
 		return false
 	}
 	let script = exec.Script{Results: Map[string, exec.Result]{exec.Key(Kill(77)): exec.Result{Status: 0, Stdout: "", Stderr: ""}}}
-	let sent = outcomeOf(a, plan, NewSignal(h.Table, script))
+	let sent = outcomeOf(a, plan, NewSignal(h.Table, users.Fixed{Others: []int{}}, script, 40))
 	let rebooted = memory.TableAt(int64(1)) catch {
 	case host.Malformed:
 		return false
 	}
-	let stale = outcomeOf(a, plan, NewSignal(rebooted, script))
+	let stale = outcomeOf(a, plan, NewSignal(rebooted, users.Fixed{Others: []int{}}, script, 40))
 	let held = approvalFails(s, "proc:1:100", plan) && approvalFails(s, "proc:40:4000", plan)
 	let listOnly = reclaim.SamplePlan(reclaim.SampleConfig())
 	let notByDefault = approvalFails(s, worker, listOnly)
 	let ok = match sent {
 	case reclaim.Removed:
 		true
-	case reclaim.WouldRemove, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool:
+	case reclaim.WouldRemove, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool, reclaim.Spared:
 		false
 	}
 	let wasStale = match stale {
 	case reclaim.Stale:
 		true
-	case reclaim.Removed, reclaim.WouldRemove, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool:
+	case reclaim.Removed, reclaim.WouldRemove, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool, reclaim.Spared:
 		false
 	}
 	noneByFlag && ok && wasStale && held && notByDefault
@@ -119,4 +158,148 @@ func approvalFails(s reclaim.Surveyed, id string, plan reclaim.Plan) bool {
 		return true
 	}
 	false
+}
+
+// written writes down each signal, by pid.
+type written { disk fstest.Memory } implements exec.Runner
+
+func Run(w written, c exec.Command) exec.Result fails exec.NotFound | exec.Denied | exec.Failed {
+	if c.Name != "kill" || c.Args.Len() != 2 || c.Args[0] != "-TERM" {
+		return exec.NotFound{Name: c.Name}
+	}
+	memory.Write(w.disk, "/told/"+c.Args[1], "x") catch {
+	case memory.Broken:
+		return exec.Failed{Name: c.Name, Reason: "log"}
+	}
+	exec.Result{Status: 0, Stdout: "", Stderr: ""}
+}
+
+func Env(_ written) Map[string, string] { Map[string, string]{} }
+
+func Start(_ written, c exec.Command, _ exec.Streams) exec.Running fails exec.NotFound | exec.Denied | exec.Failed { exec.NotFound{Name: c.Name} }
+
+// dice is a small generator, so a table can be made again from its seed.
+type dice { at int }
+
+func roll(d mut dice, n int) int {
+	d.at = (d.at*1103515245 + 12345) % 2147483648
+	d.at / 65536 % n
+}
+
+// tableOf is a made process table: each process but the first is a child of one
+// before it, some are another user's (others), and self is the tool.
+type made { all []host.Process, others []int, self int }
+
+func tableOf(d mut dice) made {
+	let mut all = []host.Process{}
+	let mut others = []int{}
+	let n = 4 + roll(d, 40)
+	for i in 0..n {
+		let pid = if i == 0 { 1 } else { all[i-1].PID + 1 + roll(d, 50) }
+		let comm = []string{"node", "bash", "Terminal", "tmux", "agent"}[roll(d, 5)]
+		all = all.Append(host.Process{PID: pid, PPID: if i == 0 { 0 } else { all[roll(d, i)].PID }, State: "S", Comm: comm, Cmdline: []string{comm}, UserTicks: int64(0), SysTicks: int64(0), StartTicks: int64(1000 + roll(d, 9000)), RSSBytes: int64(1 + roll(d, 900)), VSizeBytes: int64(1), Threads: 1})
+		if roll(d, 4) == 0 {
+			others = others.Append(pid)
+		}
+	}
+	made{all: all, others: others, self: all[n-1-roll(d, 3)].PID}
+}
+
+// above reports whether pid is self or a parent of it, by walking down from pid.
+func above(all []host.Process, pid int, self int) bool {
+	pid == self || slices.Any(all, func(p host.Process) bool { p.PPID == pid && above(all, p.PID, self) })
+}
+
+// onlyTheNamed plays one made table: every id of its processes is approved that
+// can be, some of the table is replaced after the survey, and what was told is
+// exactly the named processes that may be stopped.
+func onlyTheNamed(seed int) bool {
+	let mut d = dice{at: if seed < 0 { -(seed % 1000000) } else { seed % 1000000 }}
+	let h = memory.NewHome(0, "x") catch {
+	case memory.Broken:
+		return false
+	}
+	let t = tableOf(&d)
+	let status = h.Table.Status([]string{}) catch {
+	case host.Unavailable, host.Malformed:
+		return false
+	}
+	let c = reclaim.Config{..reclaim.SampleConfig(), Stop: true}
+	let plan = reclaim.Plan{..reclaim.SamplePlan(c), SelfPid: t.self, ProcessLimit: 1000}
+	let before = host.NewStatic(status, t.all) catch {
+	case host.Malformed:
+		return false
+	}
+	let s = reclaim.SurveyHome(memory.Home{..h, Table: before}, plan)
+	let mut now = []host.Process{}
+	let mut reused = []int{}
+	for p in t.all {
+		if p.PID != 1 && roll(&d, 6) == 0 {
+			reused = reused.Append(p.PID)
+			now = now.Append(host.Process{..p, StartTicks: p.StartTicks + int64(1)})
+		} else {
+			now = now.Append(p)
+		}
+	}
+	let after = host.NewStatic(status, now) catch {
+	case host.Malformed:
+		return false
+	}
+	let signal = NewSignal(after, users.Fixed{Others: t.others}, written{disk: h.Disk}, t.self)
+	let mut named = []int{}
+	for p in t.all {
+		if roll(&d, 3) == 0 {
+			continue
+		}
+		let id = "proc:\(p.PID):\(p.StartTicks)"
+		let a = reclaim.Approve(s, []string{id}, plan.Guard, plan.Policy) catch {
+		case reclaim.Unknown, reclaim.Refused:
+			return false
+		case reclaim.NotRemovable:
+			if !above(t.all, p.PID, t.self) && p.Comm != "tmux" {
+				return false
+			}
+			continue
+		}
+		named = named.Append(p.PID)
+		let _ = outcomeOf(a, plan, signal)
+		// The item names p: no other process is told for it.
+		for q in now {
+			let who = reclaim.Lost{Pid: q.PID, StartTicks: int(q.StartTicks)}
+			if q.PID != p.PID && Tell(signal, who, reclaim.StopsOf(reclaim.Picks(a)[0])) != (Spared{Why: reclaim.NotNamed}) {
+				return false
+			}
+		}
+	}
+	slices.All(t.all, func(p host.Process) bool {
+		let may = slices.Contains(named, p.PID) && !slices.Contains(reused, p.PID) && !slices.Contains(t.others, p.PID) && !above(t.all, p.PID, t.self)
+		memory.Has(h.Disk, "/told/\(p.PID)") == may
+	})
+}
+
+// OnlyTheNamedAreSignalled: over made process tables (seeds 42 and 7, and any
+// other), what is signalled is what an approved item names, is still the process
+// the survey saw and is this user's, and is never the tool, what it runs below or
+// the first process; and those are refused even when an item does name them.
+law OnlyTheNamedAreSignalled(seed int) {
+	let mut d = dice{at: 42}
+	let t = tableOf(&d)
+	let h = memory.NewHome(0, "x") catch {
+	case memory.Broken:
+		return false
+	}
+	let status = h.Table.Status([]string{}) catch {
+	case host.Unavailable, host.Malformed:
+		return false
+	}
+	let table = host.NewStatic(status, t.all) catch {
+	case host.Malformed:
+		return false
+	}
+	let signal = NewSignal(table, users.Fixed{Others: t.others}, written{disk: h.Disk}, t.self)
+	let forced = slices.All(t.all, func(p host.Process) bool {
+		let who = reclaim.Lost{Pid: p.PID, StartTicks: int(p.StartTicks)}
+		(Tell(signal, who, []reclaim.Lost{who}) == Sent) == (!slices.Contains(t.others, p.PID) && !above(t.all, p.PID, t.self))
+	})
+	forced && onlyTheNamed(42) && onlyTheNamed(7) && onlyTheNamed(seed)
 }

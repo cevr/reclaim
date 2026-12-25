@@ -50,7 +50,7 @@ law DryChangesNothing(n int, text string) {
 	for r in receipt.Results {
 		match r.Outcome {
 		case reclaim.WouldRemove:
-		case reclaim.Removed, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool:
+		case reclaim.Removed, reclaim.Stale, reclaim.Blocked, reclaim.Skipped, reclaim.Broke, reclaim.Trashed, reclaim.Ran, reclaim.NoTrash, reclaim.NoTool, reclaim.Spared:
 			dry = false
 		}
 	}

@@ -61,4 +61,5 @@ The WebView leftovers have no difference.
 | an agent file or transcript under a `never` or `keep.d` line | knows neither | stays | `ALiveTranscriptIsLeft`, `EachWayHasItsPlaces` |
 | under 55 MB of images, or 50 MiB of old files | cleaned | not listed, as in the skill's survey | `parity/survey.ts` |
 | a browser that does not end | its profile is removed under it after a second | waits 5 seconds, then says so and leaves the profile | `OnlyTheUnownedStop` |
+| a browser nobody owns, by the script's one flag | stopped with `--apply` | only with `--stop-processes`; else it and its profile stay | `parity/processes.ts` |
 | a browser stopped by its number | whatever has the number now | only the process that started when the survey saw it | `OnlyTheUnownedStop` |

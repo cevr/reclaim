@@ -8,14 +8,14 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { programs } from "../scripts/programs.ts";
+import { dirname, join } from "node:path";
+import { planted, subject, tools } from "../scripts/programs.ts";
 
 type Item = { id: string; rule: string; kind: string; paths: string[]; pid: number; comm: string; rss: number; cpuTicks: number; startTicks: number; path: string; busy: string; removable: boolean };
 type Report = { plan: string; items: Item[] };
 type Applied = { results: { id: string; outcome: string; detail: string }[] };
 
-const bin = resolve(process.argv[2] ?? join(import.meta.dir, "..", "bin", "reclaim"));
+const bin = subject(process.argv[2]);
 if (process.platform !== "darwin") {
   console.log("processes: not run: it compares with ps as macOS has it");
   process.exit(0);
@@ -23,7 +23,7 @@ if (process.platform !== "darwin") {
 const root = mkdtempSync(join(realpathSync(process.env.PARITY_DIR ?? tmpdir()), "reclaim-processes-"));
 const home = join(root, "home");
 const userTmp = join(root, "T");
-const env = { PATH: programs(root), HOME: home, TMPDIR: userTmp, XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: join(root, "state") };
+const env = { PATH: tools, HOME: home, TMPDIR: userTmp, XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: join(root, "state") };
 const reclaim = (...args: string[]) => {
   const r = spawnSync(bin, args, { cwd: root, encoding: "utf8", env, timeout: 60_000, maxBuffer: 1 << 28 });
   return { status: r.status, out: r.stdout, err: r.stderr };
@@ -71,7 +71,7 @@ try {
   start(["/bin/bash", "-c", 'exec 3<"$1"; exec sleep 600', "hold", join(places.file, "naïve file")]);
   // Two headless Chromes by their command lines: one is this script's, the other's parent is gone.
   start(["/bin/bash", "-c", 'exec -a "chrome --headless --user-data-dir=$1" sleep 600', "x", owned]);
-  orphan = Number(spawnSync("/bin/bash", ["-c", '(exec -a "chrome --headless --user-data-dir=$1" sleep 600) >/dev/null 2>&1 & echo $!', "x", lost], { encoding: "utf8" }).stdout.trim());
+  orphan = planted(Number(spawnSync("/bin/bash", ["-c", '(exec -a "chrome --headless --user-data-dir=$1" sleep 600) >/dev/null 2>&1 & echo $!', "x", lost], { encoding: "utf8" }).stdout.trim()));
   await Bun.sleep(2000);
   burner.kill("SIGSTOP");
   await Bun.sleep(200);
@@ -93,7 +93,7 @@ try {
 
   // No flag removes what is in use.
   const first = at(report, places.cwd)!;
-  const named = reclaim("apply", "--plan", report.plan, "--items", first.id, "--yes", "--json");
+  const named = reclaim("apply", "--plan", report.plan, "--items", first.id, "--yes", "--stop-processes", "--json");
   check(named.status === 2 && named.out.includes("in use"), "an id does not remove an item in use");
   // Comes into use after the survey.
   start(["/bin/sleep", "600"], places.later);
@@ -104,11 +104,14 @@ try {
     const late = a.results.find((x) => x.id.startsWith("derived-data:"));
     check(!a.results.some((x) => x.id === first.id || x.id === at(report, places.file)!.id) && late?.outcome === "stale" && late.detail.includes("in use"), `${flag} takes no item in use, nor one that came into use since the survey`);
   }
+  const running = () => spawnSync("/bin/ps", ["-o", "pid=", "-p", String(orphan)], { encoding: "utf8" }).stdout.trim() !== "";
+  check(running() && existsSync(join(lost, "p")), "nor the browser nobody owns: the call did not say that processes may be stopped");
+  const stops = JSON.parse(reclaim("apply", "--plan", report.plan, "--force", "--stop-processes", "--json").out) as Applied;
+  check(stops.results.filter((x) => x.outcome === "removed").map((x) => x.id.split(":")[0]).join() === "bun-webview", "and --force --stop-processes takes that alone");
   for (const p of [places.cwd, places.file, places.later, owned]) check(existsSync(join(p, p === owned ? "p" : "naïve file")), `${p.slice(root.length + 1)} is still there`);
   check(!existsSync(places.free), "and what nobody held is gone (--force)");
-  const alive = spawnSync("/bin/ps", ["-o", "pid=", "-p", String(orphan)], { encoding: "utf8" }).stdout.trim();
-  check(!existsSync(lost) && alive === "", "the browser nobody owns was stopped, and its profile is gone");
-  if (alive === "") orphan = 0;
+  check(!existsSync(lost) && !running(), "the browser nobody owns was stopped, and its profile is gone");
+  if (!running()) orphan = 0;
 } finally {
   for (const p of mine) p.kill("SIGKILL");
   if (orphan > 1) process.kill(orphan, "SIGKILL");

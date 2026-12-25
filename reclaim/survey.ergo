@@ -592,7 +592,7 @@ func surveyProcesses(plan Plan) []Candidate fails host.Unavailable | host.Malfor
 			Rule:   "process",
 			Target: Proc{Pid: p.PID, StartTicks: p.StartTicks, Comm: p.Comm, Cmdline: strings.Join(p.Cmdline, " "), RSSBytes: p.RSSBytes, CPUTicks: host.CPUTicks(p)},
 			Tier:   Costly,
-			How:    processHow(plan, p),
+			How:    processHow(plan, all, p),
 			Why:    "\(p.Threads) threads, \(p.RSSBytes / int64(1048576)) MiB resident",
 			Note:   NoNote(),
 		})
@@ -600,9 +600,15 @@ func surveyProcesses(plan Plan) []Candidate fails host.Unavailable | host.Malfor
 	out
 }
 
-// processHow is how a listed process would be reclaimed under the plan.
-func processHow(plan Plan, p host.Process) How {
-	if p.PID == 1 || p.PID == plan.SelfPid || slices.Contains(protectedProcesses, p.Comm) || slices.Contains(plan.Hold, p.Comm) {
+// processHow is how a listed process would be reclaimed under the plan: the
+// tool, what it runs below and the system's first process are held.
+func processHow(plan Plan, all []host.Process, p host.Process) How {
+	match Kin(all, plan.SelfPid, p.PID) {
+	case option.Some[Unstoppable] as u:
+		return Held{Reason: WhyNot(u.Value)}
+	case option.None:
+	}
+	if slices.Contains(protectedProcesses, p.Comm) || slices.Contains(plan.Hold, p.Comm) {
 		return Held{Reason: "a process the tool never stops"}
 	}
 	match plan.Policy.Processes {

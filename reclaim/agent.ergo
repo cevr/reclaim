@@ -8,30 +8,33 @@ import filepath
 import slices
 import strings
 
-// SurveyAsk is what a survey is asked: how many processes to list (0 for
-// the default, 15), and on a Mac the code folders to scan (none for
+// SurveyAsk is what a survey is asked: how many processes to list (Default
+// is 15, Count 0 none), and on a Mac the code folders to scan (none for
 // ~/Developer), the days without a change after which a project's
 // node_modules (0 for 30), a build output (0 for 2) and an agent's files
 // (0 for 7) are listed, the Unix time from which agent files are kept
 // whatever their age (0 for none), and how many trees are sized at once (0
 // for 4). Elsewhere those change nothing.
-type SurveyAsk { Processes int, Roots []string, IdleDays int, BuildDays int, TranscriptDays int, KeepSince int, Jobs int }
+type SurveyAsk { Processes HowMany, Roots []string, IdleDays int, BuildDays int, TranscriptDays int, KeepSince int, Jobs int }
 
 // Usual is the ask that takes every default.
 func Usual() SurveyAsk {
-	SurveyAsk{Processes: 0, Roots: []string{}, IdleDays: 0, BuildDays: 0, TranscriptDays: 0, KeepSince: 0, Jobs: 0}
+	SurveyAsk{Processes: Default, Roots: []string{}, IdleDays: 0, BuildDays: 0, TranscriptDays: 0, KeepSince: 0, Jobs: 0}
 }
 
 // ApplyAsk is what an apply is asked. Plan is the id a survey gave. Yes
 // removes the plan's items of the rules the config approves unattended;
 // Force removes those of every regenerable rule; Items names items one by
 // one instead (any tier, and a process when the config lets processes be
-// stopped), and needs Yes. DryRun says what either would do and changes
-// nothing. The never-touch list beats every flag.
-type ApplyAsk { Plan string, Yes bool, Force bool, DryRun bool, Items []string }
+// stopped), and needs Yes. StopProcesses lets this one call stop the processes
+// its items name: without it an item that stops one is refused by its id and
+// left out of what Yes and Force take, whatever the config says. DryRun says
+// what either would do and changes nothing. The never-touch list beats every
+// flag.
+type ApplyAsk { Plan string, Yes bool, Force bool, StopProcesses bool, DryRun bool, Items []string }
 
 // Done is one item of an apply: its outcome's name (removed, would,
-// stale, blocked, skipped, failed), why, the bytes the survey expected,
+// stale, blocked, skipped, spared, failed), why, the bytes the survey expected,
 // and, when removed, the exclusive and allocated bytes and the files the
 // item held, measured from the item itself at its removal. An item in the
 // Trash (trashed) has its bytes in Trashed, for they are not free, and where
@@ -74,7 +77,8 @@ type Reclaimer {
 	// Apply removes the items of a saved plan: with yes the rules the
 	// config approves unattended, with force every regenerable rule, or
 	// the plan items whose ids items names (with yes); a Go cache's trims
-	// (ids ending :trim-5d and the like) are taken by id only. dryRun says
+	// (ids ending :trim-5d and the like) are taken by id only. An item that
+	// stops a process needs stopProcesses too, in the same call. dryRun says
 	// what it would do and removes nothing.
 	// An item that changed since the survey is skipped as stale; a
 	// never-touch path is never removed.
@@ -153,7 +157,7 @@ func NewSetup(mac bool, home Path, tmp Path, configs []ConfigFile, kept []Path, 
 // PlanOf is the plan of setup for ask, at now. A folder of ask that is no
 // absolute path is left out (SurveyPlan refuses such an ask).
 func PlanOf(setup Setup, ask SurveyAsk, now int) Plan {
-	let processes = orElse(ask.Processes, 15)
+	let processes = processLimit(ask.Processes)
 	if !setup.Mac {
 		return NewPlan(setup.Home, setup.Tmp, setup.Config, setup.Kept, setup.SelfPid, processes, now)
 	}
@@ -192,6 +196,9 @@ func rootPath(home Path, text string) Path fails BadPath {
 // SurveyPlan surveys the host and saves the plan, made at now (Unix
 // seconds).
 func SurveyPlan(setup Setup, ask SurveyAsk, now int) Report fails PlanFailed needs fs.Pages | clones.Clones | host.System | host.Volumes | Links | holds.Holds | tools.Tools | Plans {
+	if processLimit(ask.Processes) < 0 {
+		return PlanFailed{Why: "processes \(processLimit(ask.Processes)): a count is 0 or more"}
+	}
 	for text in ask.Roots {
 		let _ = rootPath(setup.Home, text) catch {
 		case BadPath as b:
@@ -219,14 +226,17 @@ func ApplyPlan(setup Setup, ask ApplyAsk, now int) Applied fails NoPlan | StaleP
 	let plan = PlanOf(setup, Usual(), now)
 	let ids = if ask.Items.Len() > 0 {
 		ask.Items
-	} else if ask.Force {
-		Chosen(s, Force, plan.Guard, plan.Policy)
-	} else if ask.Yes {
-		Chosen(s, Yes, plan.Guard, plan.Policy)
 	} else {
-		Chosen(s, Force, plan.Guard, plan.Policy)
+		ChosenWith(s, if ask.Force || !ask.Yes { Force } else { Yes }, ask.StopProcesses, plan.Guard, plan.Policy)
 	}
 	let a = try Approve(s, ids, plan.Guard, plan.Policy)
+	if !ask.DryRun && !ask.StopProcesses {
+		for c in Picks(a) {
+			if StopsOf(c).Len() > 0 {
+				return NeedsConsent{Flag: "--stop-processes", Why: "\(c.ID) stops a process: \(ActionOf(c)); pass --stop-processes in the same call"}
+			}
+		}
+	}
 	AppliedOf(ask.Plan, ask.DryRun, Apply(a, plan.Guard, !ask.DryRun))
 }
 
@@ -245,13 +255,13 @@ func AppliedOf(plan string, dryRun bool, receipt Receipt) Applied {
 			(x.Own, x.Allocated, x.Files)
 		case Trashed as x:
 			(0, 0, x.Files)
-		case WouldRemove, Stale, Blocked, Skipped, Broke, Ran, NoTrash, NoTool:
+		case WouldRemove, Stale, Blocked, Skipped, Broke, Ran, NoTrash, NoTool, Spared:
 			(0, 0, 0)
 		}
 		let (trashed, to) = match r.Outcome {
 		case Trashed as x:
 			(x.Allocated, x.To)
-		case Removed, WouldRemove, Stale, Blocked, Skipped, Broke, Ran, NoTrash, NoTool:
+		case Removed, WouldRemove, Stale, Blocked, Skipped, Broke, Ran, NoTrash, NoTool, Spared:
 			(0, []string{})
 		}
 		done = done.Append(Done{ID: r.ID, Rule: r.Rule, Outcome: name, Detail: detail, Expected: r.Expected, Own: own, Allocated: allocated, Files: files, Trashed: trashed, To: to})
@@ -292,6 +302,8 @@ func outcomeOf(o Outcome) (string, string) {
 		("ran", if x.Said == "" { x.Command } else { "\(x.Command): \(x.Said)" })
 	case NoTrash as t:
 		("no-trash", "\(t.Path): \(t.Why)")
+	case Spared as x:
+		("spared", "pid \(x.Pid) is not stopped: \(WhyNot(x.Why))")
 	case NoTool as t:
 		("no-tool", "\(t.Tool) is not installed, and only it removes this item")
 	case WouldRemove as w:

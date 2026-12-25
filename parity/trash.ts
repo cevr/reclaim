@@ -14,7 +14,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { programs } from "../scripts/programs.ts";
+import { bare, standIn, tools as standIns } from "../scripts/programs.ts";
 import { plant } from "./home.ts";
 import { bin, check, DAY, eachSeed, inside, MiB, put, reclaim, seenAt, snapshot, survey, type Applied, type Item, type Seen } from "./tree.ts";
 
@@ -33,7 +33,7 @@ const treeAt = (p: string) => {
 
 const generated = (root: string, seed: number) => {
   const h = plant(join(root, "full"), seed);
-  const path = [h.shims, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(":");
+  const path = `${h.shims}:${standIns}`;
   const git = { PATH: path, TMPDIR: h.userTmp, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
   put(join(h.home, ".Trash", "loose stuff"), "in the Trash since long", Date.now() - DAY);
   const all = reclaim<{ plan: string; items: Item[] }>(root, h.home, ["survey"], git);
@@ -48,21 +48,20 @@ const generated = (root: string, seed: number) => {
   mkdirSync(fakes, { recursive: true });
   const fake = (exit: number) => {
     for (const t of tools) {
-      writeFileSync(join(fakes, t), `#!/bin/sh\necho "$(/usr/bin/basename "$0") $* (in $(/bin/pwd))" >> '${log}'\necho 'out of the tool'\necho 'why it is so' >&2\nexit ${exit}\n`);
-      chmodSync(join(fakes, t), 0o755);
+      standIn(fakes, t, `echo "$(/usr/bin/basename "$0") $* (in $(/bin/pwd))" >> '${log}'\necho 'out of the tool'\necho 'why it is so' >&2\nexit ${exit}`);
     }
   };
   const before = snapshot(h.home);
   const apply = (is: Item[], path: string) => reclaim<Applied>(root, h.home, ["apply", "--plan", all.plan, "--yes", "--items", names(is)], { ...git, PATH: path });
-  const missing = apply(run, programs(root, false)).results;
+  const missing = apply(run, bare).results;
   for (const [i, r] of missing.entries()) check(r.outcome === "no-tool" && r.detail.startsWith(run[i]!.action.split(" ")[1]!), `seed ${seed}: ${r.id}: missing tool: ${r.outcome}: ${r.detail}`);
   check(!existsSync(log), `seed ${seed}: a tool ran that is missing`);
   fake(3);
-  const failing = apply(run, `${fakes}:${programs(root, false)}`).results;
+  const failing = apply(run, `${fakes}:${bare}`).results;
   for (const r of failing) check(r.outcome === "failed" && r.detail.includes("exited 3: out of the tool\nwhy it is so"), `seed ${seed}: ${r.id}: failing tool: ${r.outcome}: ${r.detail}`);
   rmSync(log);
   fake(0);
-  const ran = apply(run, `${fakes}:${programs(root, false)}`);
+  const ran = apply(run, `${fakes}:${bare}`);
   for (const r of ran.results) check(r.outcome === "ran" && r.own === 0, `seed ${seed}: ${r.id}: ${r.outcome}: ${r.detail}`);
   const want = run.map((i) => { const a = i.action.slice(5); return a.includes(" (in ") ? a : `${a} (in ${root})`; });
   check(readFileSync(log, "utf8").trim() === want.join("\n"), `seed ${seed}: the tools were called\n${readFileSync(log, "utf8")}not\n${want.join("\n")}`);
@@ -74,7 +73,7 @@ const generated = (root: string, seed: number) => {
   check(rules.join() === "big-file,ignored-data,loose-folder,stale-temp", `seed ${seed}: rules moved: ${rules}`);
   for (const i of all.items) check(i.tier !== "user-data" || !i.removable || i.kind !== "trees" || /^(move to the Trash|run): /.test(i.action), `seed ${seed}: ${i.rule} is the owner's and would be unlinked: ${i.action}`);
   const was = new Map(move.flatMap((i) => i.paths).map((p) => [p, treeAt(p)] as const));
-  const moved = apply(move, programs(root, false));
+  const moved = apply(move, bare);
   let paths = 0;
   for (const [n, r] of moved.results.entries()) {
     const item = move[n]!;
@@ -117,7 +116,7 @@ const killed = async (root: string, seed: number) => {
     const { plan, items } = survey(root, home, ["stale-temp"]);
     if (items.length !== 1) throw new Error(`kill round ${round}: ${items.length} items`);
     const from = count();
-    const env = { PATH: programs(root), HOME: home, TMPDIR: join(home, "T"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: join(root, "state") };
+    const env = { PATH: standIns, HOME: home, TMPDIR: join(home, "T"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: join(root, "state") };
     const p = spawn("/usr/bin/sandbox-exec", ["-f", join(root, "closed.sb"), bin, "apply", "--plan", plan, "--yes", "--items", items[0]!.id, "--json"], { cwd: root, env, stdio: "ignore" });
     const over = new Promise((done) => p.on("exit", done));
     const until = Date.now() + 30_000;

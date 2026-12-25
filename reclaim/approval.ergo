@@ -82,10 +82,17 @@ type Consent = Yes{} | Force{}
 
 // Chosen is the ids of s that consent takes: removable Regenerable trees
 // of the rules it takes that g allows (the never-touch list beats Force)
-// and no process holds.
-func Chosen(s Surveyed, consent Consent, g Guard, policy Policy) []string {
+// and no process holds. None of them stops a process.
+func Chosen(s Surveyed, consent Consent, g Guard, policy Policy) []string { ChosenWith(s, consent, false, g, policy) }
+
+// ChosenWith is Chosen, and with stops also the items that stop a process
+// before they remove its folder. A process alone is approved by its id only.
+func ChosenWith(s Surveyed, consent Consent, stops bool, g Guard, policy Policy) []string {
 	let mut ids = []string{}
 	for c in s.Candidates {
+		if !stops && StopsOf(c).Len() > 0 {
+			continue
+		}
 		match c.How {
 		case Trim:
 			continue

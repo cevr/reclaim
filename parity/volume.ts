@@ -8,11 +8,12 @@
 import { spawnSync } from "node:child_process";
 import { closeSync, fsyncSync, linkSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, statfsSync, statSync, symlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { programs } from "../scripts/programs.ts";
+import { dirname, join } from "node:path";
+import { subject, tools } from "../scripts/programs.ts";
+import { detach, disksOf } from "./detach.ts";
 
 const MiB = 1 << 20;
-const bin = resolve(process.argv[2] ?? join(import.meta.dir, "..", "bin", "reclaim"));
+const bin = subject(process.argv[2]);
 if (process.platform !== "darwin") {
   console.log("volume: not run: it makes an APFS disk image");
   process.exit(0);
@@ -27,12 +28,11 @@ const must = (argv: string[], env?: Record<string, string>) => {
 };
 
 let failed = false;
-let mounted = false;
+let disks: string[] = [];
 try {
   must(["hdiutil", "create", "-quiet", "-size", "2g", "-type", "SPARSE", "-fs", "APFS", "-volname", "reclaim-parity", image]);
   mkdirSync(at);
-  must(["hdiutil", "attach", "-quiet", "-nobrowse", "-noautofsck", "-mountpoint", at, image]);
-  mounted = true;
+  disks = disksOf(must(["hdiutil", "attach", "-nobrowse", "-noautofsck", "-mountpoint", at, image]));
   const home = join(at, "home");
   const scratch = join(home, "scratch");
   const file = (path: string, mib: number) => {
@@ -98,7 +98,7 @@ try {
   overwrite(join(scratch, "split", "2"), 2, 4);
   for (const [name] of cases) utimesSync(join(scratch, name), new Date(Date.now() - 86_400_000), new Date(Date.now() - 86_400_000));
 
-  const env = { PATH: programs(root), HOME: home, TMPDIR: join(home, "tmp"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: join(root, "state") };
+  const env = { PATH: tools, HOME: home, TMPDIR: join(home, "tmp"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: join(root, "state") };
   const free = () => {
     must(["sync"]);
     const s = statfsSync(at);
@@ -128,7 +128,7 @@ try {
   failed ||= !guarded;
   if (!statSync(join(home, "source", "a")).isFile()) failed = true;
 } finally {
-  if (mounted) must(["hdiutil", "detach", "-quiet", "-force", at]);
+  if (disks.length > 0) await detach(disks);
   rmSync(root, { recursive: true, force: true });
 }
 if (failed) process.exit(1);

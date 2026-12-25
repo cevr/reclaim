@@ -1,0 +1,6 @@
+import exec
+
+// listed runs exec.Runner's own laws over the refusing runner.
+let listed = context {
+	exec.Runner: NewOnly(exec.Script{Results: Map[string, exec.Result]{}}),
+}

@@ -4,6 +4,7 @@
 // one folder, and what stands for the shared /private/tmp and for the user's
 // temp and code-signing folders does too.
 import { spawnSync } from "node:child_process";
+import { standIn } from "../scripts/programs.ts";
 import { chmodSync, closeSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, symlinkSync, linkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -112,17 +113,14 @@ export const plant = (root: string, seed: number): Home => {
   // Simulators, Docker, pnpm and df answer from scripts: the two tools read the same words.
   const sims = ["11111111-AAAA-4AAA-8AAA-111111111111", "22222222-BBBB-4BBB-8BBB-222222222222"];
   for (const s of sims) tree(at("Library/Developer/CoreSimulator/Devices", s), 33, 50);
-  const shim = (name: string, script: string) => {
-    writeFileSync(join(shims, name), `#!/bin/sh\n${script}\n`);
-    chmodSync(join(shims, name), 0o755);
-  };
+  const shim = (name: string, script: string) => standIn(shims, name, script);
   shim("xcrun", `case "$*" in
 "simctl list devices unavailable -j") echo '${JSON.stringify({ devices: { "iOS-17": [{ udid: sims[0], name: "Phone" }], "iOS-18": [{ udid: sims[1] }], "iOS-19": [] } })}' ;;
 "simctl runtime list") printf '== Disk Images ==\\n-- iOS --\\niOS 18.1 (22B83) - 33333333 (Ready) (7.0G)\\niOS 17.0 (21A328) - 44444444 (Ready) (6.5G)\\n' ;;
 *) exit 1 ;;
 esac`);
   shim("docker", `[ "$*" = "system df" ] || exit 1
-cat <<'END'
+/bin/cat <<'END'
 TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE
 Images          12        3         21.4GB    ${between(2, 19)}.5GB (70%)
 Containers      3         3         1.2MB     0B (0%)

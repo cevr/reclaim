@@ -5,9 +5,10 @@
 // Usage: bun parity/measure.ts [reclaim-binary] [--files N] [--runs N]
 //   PARITY_DIR, RECLAIM_SKILL   as parity/survey.ts
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, loadavg, tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, join } from "node:path";
+import { bare, itself, standIn, subject, tools } from "../scripts/programs.ts";
 
 const args = process.argv.slice(2);
 const flag = (name: string, otherwise: number) => {
@@ -16,7 +17,7 @@ const flag = (name: string, otherwise: number) => {
 };
 const files = flag("--files", 200_000);
 const runs = flag("--runs", 3);
-const bin = resolve(args[0] ?? join(import.meta.dir, "..", "bin", "reclaim"));
+const bin = subject(args[0]);
 const script = join(process.env.RECLAIM_SKILL ?? join(homedir(), ".claude", "skills", "reclaim"), "scripts", "survey.ts");
 if (process.platform !== "darwin" || !existsSync(script)) {
   console.log("measure: not run: it needs macOS and the reclaim skill");
@@ -28,10 +29,7 @@ try {
   const [tmp, userTmp, shims] = [join(root, "tmp"), join(root, "T"), join(root, "shims")];
   for (const d of [tmp, userTmp, shims, join(home, ".config", "reclaim"), join(home, "Developer")]) mkdirSync(d, { recursive: true });
   writeFileSync(join(home, ".config", "reclaim", "config"), `tmp ${tmp}\n`);
-  for (const name of ["docker", "pnpm", "xcrun"]) {
-    writeFileSync(join(shims, name), "#!/bin/sh\nexit 1\n");
-    chmodSync(join(shims, name), 0o755);
-  }
+  for (const name of ["docker", "pnpm", "xcrun"]) standIn(shims, name, "exit 1");
   symlinkSync(process.execPath, join(shims, "bun"));
   const old = new Date(Date.now() - 40.5 * 86_400_000);
   const body = Buffer.alloc(8192, "x");
@@ -56,8 +54,8 @@ try {
   fill(join(home, ".npm", "_cacache"), Math.floor(files * 0.1));
   fill(join(home, ".gradle", "caches"), Math.floor(files * 0.1));
 
-  const env = { PATH: [shims, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter), HOME: home, TMPDIR: userTmp, XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: join(root, "state"), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", PARITY_TMP: tmp };
-  const time = (argv: string[]) => {
+  const env = { PATH: `${shims}:${tools}`, HOME: home, TMPDIR: userTmp, XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: join(root, "state"), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", PARITY_TMP: tmp };
+  const time = (argv: string[], env: Record<string, string>) => {
     const load = loadavg()[0]!;
     const from = performance.now();
     const r = spawnSync("/usr/bin/time", ["-l", ...argv], { env, cwd: root, encoding: "utf8", maxBuffer: 1 << 28, timeout: 300_000 });
@@ -69,14 +67,14 @@ try {
     return { load, seconds, peak, cpu: Number(cpu[2]) + Number(cpu[3]), items };
   };
   const count = Number(spawnSync("/bin/sh", ["-c", 'find "$1" -type f | wc -l', "x", home], { encoding: "utf8" }).stdout);
-  console.log(`files ${count}, projects ${projects}, binary ${statSync(bin).size} bytes\n`);
+  console.log(`files ${count}, projects ${projects}, binary ${statSync(itself()).size} bytes\n`);
   console.log("| Run | Who | Seconds | CPU seconds | Peak MiB | Items | Load before |\n| --- | --- | --- | --- | --- | --- | --- |");
   for (let i = 0; i <= runs; i++) {
     for (const [who, argv] of [
       ["the skill", [process.execPath, "--preload", join(import.meta.dir, "shared-tmp.ts"), script, "--json"]],
       ["reclaim", [bin, "survey", "--json"]],
     ] as const) {
-      const t = time([...argv]);
+      const t = time([...argv], who === "reclaim" ? env : { ...env, PATH: [shims, bare, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter) });
       console.log(`| ${i === 0 ? "first, not counted" : i} | ${who} | ${t.seconds.toFixed(2)} | ${t.cpu.toFixed(2)} | ${t.peak.toFixed(0)} | ${t.items} | ${t.load.toFixed(1)} |`);
     }
   }

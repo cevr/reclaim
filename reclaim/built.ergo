@@ -1,3 +1,4 @@
+import filepath
 import fs
 import github.com/cevr/reclaim/clones
 import github.com/cevr/reclaim/holds
@@ -356,6 +357,27 @@ law BuildLeftoversWaitTheirAge(over bool, copies bool, mac bool, text string) {
 		lists(s, "build-temp", tmp+"/go-build5") == (copies || over) &&
 		!lists(s, "build-temp", tmp+"/go-build7") && !lists(s, "build-temp", tmp+"/other") &&
 		slices.All(s.Candidates, func(x Candidate) bool { slices.All(PathsOf(x), func(p Path) bool { !Within(store+"/src", p.text) && !Within(p.text, store+"/src") }) })
+}
+
+// AHomeInACheckoutIsStillAHome: what builds leave is listed on either system when
+// the owner keeps the home itself in git, or when it lies below a checkout; a
+// checkout inside the home still keeps what is in it.
+law AHomeInACheckoutIsStillAHome(mac bool, above bool, inside bool, text string) {
+	let base = if mac { "/Users/u" } else { "/home/u" }
+	let cache = base + (if mac { "/Library/Caches" } else { "/.cache" }) + "/ergo/toolchain/go1/views/v/work/gocache-1"
+	let h = (if mac { memory.NewMacHome(base, "/private/tmp", text) } else { memory.NewHome(1, text) }) catch {
+	case memory.Broken:
+		return false
+	}
+	for f in []string{cache + "/00/a-d", base + "/T/go-build5/b/x", (if above { filepath.Dir(base) } else { base }) + "/.git/HEAD"}.Concat(if inside { []string{base + "/T/.git/HEAD"} } else { []string{} }) {
+		memory.Write(h.Disk, f, "x"+text) catch {
+		case memory.Broken:
+			return false
+		}
+	}
+	let plan = if mac { sampleMac(base, "/private/tmp", EmptyConfig(), 0) } else { SamplePlan(EmptyConfig()) }
+	let s = SurveyHome(h, Plan{..plan, Temp: Path{text: base + "/T"}, Now: changedAt(h, base+"/T/go-build5") + 2*tempAge, Only: option.Some[[]string]{Value: []string{"ergo-cache", "build-temp"}}})
+	lists(s, "ergo-cache", cache) && lists(s, "build-temp", base+"/T/go-build5") == !inside
 }
 
 // RowAnswers are git's answers for a finished clone at p; what is odd with it

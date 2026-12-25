@@ -6,8 +6,9 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
-import { programs } from "../scripts/programs.ts";
+import { dirname, join, relative } from "node:path";
+import { ledger, subject, tools } from "../scripts/programs.ts";
+import { noSignals } from "../scripts/wrap.ts";
 
 export const MiB = 1 << 20;
 export const DAY = 86_400_000;
@@ -51,7 +52,7 @@ export const put = (path: string, data: string | Uint8Array, at: number) => {
 
 const args = process.argv.slice(2);
 export const seeds = (args.includes("--seeds") ? args[args.indexOf("--seeds") + 1]! : "42,7").split(",").map(Number);
-export const bin = resolve(args.filter((a, i) => !a.startsWith("--") && args[i - 1] !== "--seeds")[0] ?? join(import.meta.dir, "..", "bin", "reclaim"));
+export const bin = subject(args.filter((a, i) => !a.startsWith("--") && args[i - 1] !== "--seeds")[0]);
 
 /** The skill's script of that name; ends the comparison, saying why, where there is none. */
 export const original = (name: string) => {
@@ -94,12 +95,16 @@ export const check = (ok: boolean, what: string) => {
   }
 };
 
+let boxed = true;
+/** Leaves the wrap around the whole script as the only one: a sandbox of its own keeps the program from the processes planted for it to stop. */
+export const wrapAlone = () => (boxed = false);
+
 /** Runs argv where only root can be written, no network is there and HOME is home. */
 export const inside = (root: string, home: string, argv: string[], extra: Record<string, string> = {}) => {
   const profile = join(root, "closed.sb");
-  writeFileSync(profile, `(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n(allow file-write* (subpath ${JSON.stringify(root)}) (literal "/dev/null"))\n`);
+  writeFileSync(profile, `(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n(allow file-write* (subpath ${JSON.stringify(root)}) (subpath ${JSON.stringify(ledger)}) (literal "/dev/null"))\n${noSignals}`);
   const env = { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: home, TMPDIR: join(home, "T"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: join(root, "state"), BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0", LC_ALL: "en_US.UTF-8", ...extra };
-  const r = spawnSync("/usr/bin/sandbox-exec", ["-f", profile, ...argv], { cwd: root, encoding: "utf8", env, timeout: 120_000, maxBuffer: 1 << 28 });
+  const r = spawnSync(boxed ? "/usr/bin/sandbox-exec" : argv[0]!, boxed ? ["-f", profile, ...argv] : argv.slice(1), { cwd: root, encoding: "utf8", env, timeout: 120_000, maxBuffer: 1 << 28 });
   return { status: r.status, out: r.stdout, err: r.stderr };
 };
 
@@ -109,7 +114,7 @@ export type Applied = { results: Result[]; volumes: { volume: string; before: nu
 
 /** reclaim in home, as an agent calls it: the JSON it prints. */
 export const reclaim = <T>(root: string, home: string, argv: string[], extra: Record<string, string> = {}): T => {
-  const r = inside(root, home, [bin, ...argv, "--json"], { PATH: programs(root), ...extra });
+  const r = inside(root, home, [bin, ...argv, "--json"], { PATH: tools, ...extra });
   if (r.status !== 0) throw new Error(`reclaim ${argv.join(" ")}: exit ${r.status}: ${r.err}`);
   return JSON.parse(r.out) as T;
 };

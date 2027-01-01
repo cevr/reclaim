@@ -115,7 +115,7 @@ func tended(args []string) bool fails os.Exit needs os.Ambient | go.Foreign {
 			case os.Exit as x:
 				return tend.NoHost{Why: strings.TrimPrefix(x.Message, "reclaim: ")}
 			}
-			serviceOf(h, full, plans)
+			serviceOf(h, full, plans, true)
 		}
 		let t = tend.Run(setup.Config.Tend, glance, host, int(clock.Now().UnixSeconds()), ask.DryRun, ask.Free*(1<<30), h.mac) catch {
 		case tend.NoGauge:

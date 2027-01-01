@@ -29,6 +29,7 @@ import github.com/cevr/reclaim/command
 import github.com/cevr/reclaim/cull
 import github.com/cevr/reclaim/darwin
 import github.com/cevr/reclaim/disk
+import github.com/cevr/reclaim/dry
 import github.com/cevr/reclaim/finished
 import github.com/cevr/reclaim/holds
 import github.com/cevr/reclaim/links
@@ -379,9 +380,6 @@ func run(asked Command, r reclaim.Reclaimer) fails os.Exit needs io.Stdout | os.
 			printApplied(applied)
 		}
 	case ProgramsCmd:
-		for name in programs.Names() {
-			io.Stdout.Println(name)
-		}
 	case McpCmd:
 		with context { reclaim.Reclaimer: r } {
 			let _ = mcp.Serve(mcp.Server{Name: "reclaim", Version: "0.2.0", Tools: reclaimmcp.Tools()}, stdio.New())
@@ -400,6 +398,7 @@ func thisHost() hostOf needs os.Ambient | go.Foreign {
 	let mac = darwin.Here()
 	let linux = host.NewHost()
 	let mine = darwin.NewTable(linux)
+	let environment = os.NewHost().Environ()
 	hostOf{
 		mac:    mac,
 		files:  files,
@@ -409,20 +408,18 @@ func thisHost() hostOf needs os.Ambient | go.Foreign {
 		owns:   ownsOf(mac, files),
 		held:   if mac { mine } else { holds.Fixed{All: []holds.Hold{}, Unread: false} },
 		links:  linksOf(mac, files),
-		runner: programs.NewOnly(exec.NewHost().InheritEnv(exec.PathOf(os.NewHost().Environ()))),
-		whole:  programs.NewOnly(exec.NewHost().InheritEnv(os.NewHost().Environ())),
+		runner: programs.NewOnly(exec.NewHost().InheritEnv(exec.PathOf(environment))),
+		whole:  programs.NewOnly(exec.NewHost().InheritEnv(environment)),
 	}
 }
 
 // serviceOf is the tool on h, set up as setup, its plans in the folder plans.
-func serviceOf(h hostOf, setup reclaim.Setup, plans string) service.Service needs os.Ambient | go.Foreign {
+// For a command that removes nothing its remover, stopper and gauge are the dry ones.
+func serviceOf(h hostOf, setup reclaim.Setup, plans string, removes bool) service.Service needs os.Ambient | go.Foreign {
 	let files = h.files
-	let guard = reclaim.PlanOf(setup, reclaim.Usual(), 0).Guard
-	let unlinks = disk.NewRemover(files, files, h.owns, h.held, files, guard)
-	let bin = if h.mac { trash.Bin{Home: reclaim.Text(setup.Home), User: moves.User(), Suffix: moves.LocalClock(int(time.NewHost().Now().UnixSeconds()))} } else { trash.NoBin() }
 	let asks = tools.NewHost(h.runner)
-	let signal = stop.NewSignal(h.table, h.users, h.runner, setup.SelfPid)
-	service.New(setup, service.Providers{
+	let none = dry.NewRemover()
+	let reads = service.Providers{
 		Pages:   files,
 		Owns:    h.owns,
 		Held:    h.held,
@@ -431,6 +428,20 @@ func serviceOf(h hostOf, setup reclaim.Setup, plans string) service.Service need
 		Volumes: h.linux,
 		Links:   h.links,
 		Plans:   planfile.NewStore(files, files, plans),
+		Remover: none,
+		Stopper: none,
+		Gauge:   none,
+		Clock:   time.NewHost(),
+	}
+	if !removes {
+		return service.New(setup, reads)
+	}
+	let guard = reclaim.PlanOf(setup, reclaim.Usual(), 0).Guard
+	let unlinks = disk.NewRemover(files, files, h.owns, h.held, files, guard)
+	let bin = if h.mac { trash.Bin{Home: reclaim.Text(setup.Home), User: moves.User(), Suffix: moves.LocalClock(int(time.NewHost().Now().UnixSeconds()))} } else { trash.NoBin() }
+	let signal = stop.NewSignal(h.table, h.users, h.runner, setup.SelfPid)
+	service.New(setup, service.Providers{
+		..reads,
 		Remover: ways.Remover{
 			Disk:     unlinks,
 			Trash:    trash.NewRemover(files, h.owns, h.held, moves.NewHost(), guard, bin),
@@ -441,7 +452,6 @@ func serviceOf(h hostOf, setup reclaim.Setup, plans string) service.Service need
 		},
 		Stopper: signal,
 		Gauge:   if h.mac { statfs.NewDf(h.runner) } else { statfs.NewGauge(h.linux, h.linux, h.runner) },
-		Clock:   time.NewHost(),
 	})
 }
 
@@ -456,6 +466,19 @@ func main() fails os.Exit needs os.Ambient | go.Foreign {
 		try setupOf(h.mac, true)
 	}
 	with context { io.Stdout: io.NewHost() } {
-		try run(asked, serviceOf(h, setup, plans))
+		let removes = match asked {
+		case ProgramsCmd:
+			for name in programs.Names() {
+				io.Stdout.Println(name)
+			}
+			return
+		case SurveyCmd:
+			false
+		case ApplyCmd as c:
+			!c.Ask.DryRun
+		case McpCmd:
+			true
+		}
+		try run(asked, serviceOf(h, setup, plans, removes))
 	}
 }

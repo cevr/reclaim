@@ -42,15 +42,6 @@ func Wants(plan Plan, rules []string) bool {
 	}
 }
 
-func wantsRule(plan Plan, rule string) bool {
-	match plan.Only {
-	case option.Some[[]string] as only:
-		slices.Contains(only.Value, rule)
-	case option.None:
-		true
-	}
-}
-
 // NewPlan is the plan of a host whose home is home and temp folder tmp,
 // with its config c and the paths sessions keep, surveyed at now.
 func NewPlan(home Path, tmp Path, c Config, kept []Path, selfPid int, processLimit int, now int) Plan {
@@ -163,10 +154,10 @@ func Survey(plan Plan) Surveyed needs fs.Pages | clones.Clones | host.System | h
 	let mut out = EmptySurvey()
 	let mut roots = []rooted{}
 	let mut listed = Map[string, bool]{}
-	let mut cache = holderCache{loaded: false, holders: Holders{Held: []holds.Hold{}, Unread: false}}
+	let mut cache = holderCache{loaded: false, held: []holds.Hold{}, unread: false}
 	surveyBuilt(plan, mounts, &cache, &listed, &out)
 	for r in plan.Rules {
-		if !wantsRule(plan, r.Name) {
+		if !Wants(plan, []string{r.Name}) {
 			continue
 		}
 		let written = RootOf(r, plan.Home) catch {
@@ -181,7 +172,7 @@ func Survey(plan Plan) Surveyed needs fs.Pages | clones.Clones | host.System | h
 		}
 	}
 	for k in plan.Caches {
-		if !wantsRule(plan, k.Rule) {
+		if !Wants(plan, []string{k.Rule}) {
 			continue
 		}
 		let r = match NamedRule(k.Rule) {
@@ -253,7 +244,7 @@ func Survey(plan Plan) Surveyed needs fs.Pages | clones.Clones | host.System | h
 		}
 	}
 	let catalog = if plan.Mac != option.None { MacCatalog() } else { []MacCache{} }
-	let mut needsProcs = plan.Only == option.None || (plan.Mac != option.None && wantsRule(plan, "bun-webview"))
+	let mut needsProcs = plan.Only == option.None || (plan.Mac != option.None && Wants(plan, []string{"bun-webview"}))
 	if !needsProcs && plan.Mac != option.None {
 		for c in catalog {
 			let asks = match c.Running {
@@ -262,7 +253,7 @@ func Survey(plan Plan) Surveyed needs fs.Pages | clones.Clones | host.System | h
 			case Says, Mentions:
 				true
 			}
-			if asks && wantsRule(plan, c.Rule) {
+			if asks && Wants(plan, []string{c.Rule}) {
 				needsProcs = true
 				break
 			}

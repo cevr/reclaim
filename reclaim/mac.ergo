@@ -111,10 +111,10 @@ func surveyMac(plan Plan, m MacPlan, catalog []MacCache, mounts []host.Mount, ca
 	let mut all = pile[found]{items: []found{}}
 	fixedPlaces(plan, catalog, &all)
 	if Wants(plan, []string{"updaters", "code-sign-clone", "big-logs", "claude-versions", "device-support", "bun-webview", "temp-caches", "stale-temp"}) {
-		if wantsRule(plan, "stale-temp") {
+		if Wants(plan, []string{"stale-temp"}) {
 			ensureHolders(cache, out)
 		}
-		staleParts(plan, m, cache.holders.Held, procs, &all)
+		staleParts(plan, m, cache.held, procs, &all)
 	}
 	if Wants(plan, []string{"subagents", "tool-results", "scratchpads", "inlined-images"}) {
 		agentParts(plan, m, &all)
@@ -124,15 +124,15 @@ func surveyMac(plan Plan, m MacPlan, catalog []MacCache, mounts []host.Mount, ca
 		if looks {
 			ensureHolders(cache, out)
 		}
-		codeParts(plan, m, mounts, cache.holders, lines, looks, &all, out)
+		codeParts(plan, m, mounts, cache.held, cache.unread, lines, looks, &all, out)
 	}
 	if Wants(plan, []string{"dead-simulators", "simulator-runtimes", "docker-images", "docker-build-cache", "docker-volumes"}) {
 		toolParts(plan, &all)
 	}
-	if wantsRule(plan, "big-file") {
+	if Wants(plan, []string{"big-file"}) {
 		personalParts(plan, &all)
 	}
-	let items = if plan.Only == option.None { all.items } else { slices.Filter(all.items, func(f found) bool { wantsRule(plan, f.cache.Rule) }) }
+	let items = if plan.Only == option.None { all.items } else { slices.Filter(all.items, func(f found) bool { Wants(plan, []string{f.cache.Rule}) }) }
 	sizeAll(plan, mounts, items, m.Least, m.Jobs, cache, lines, listed, out)
 	let (free, total) = if plan.Only == option.None { dataVolume() } else { (0, 0) }
 	out.FreeBytes = free
@@ -148,7 +148,8 @@ func sizeAll(plan Plan, mounts []host.Mount, items []found, least int, jobs int,
 	if !probe {
 		ensureHolders(cache, out)
 	}
-	let holders = cache.holders
+	let held = cache.held
+	let unread = cache.unread
 	let sized = tasks.Transform(indices(items.Len()), if jobs < 1 { 1 } else { jobs }, func(i int) Surveyed {
 		let f = items[i]
 		match f.cache.How {
@@ -158,7 +159,7 @@ func sizeAll(plan Plan, mounts []host.Mount, items []found, least int, jobs int,
 			}
 		case ByCommand, ByPath, Contents, Trim, ToTrash, Cull, Prune, Unowned, Held:
 		}
-		surveyFound(plan, mounts, f, least, holders, lines)
+		surveyFound(plan, mounts, f, least, held, unread, lines)
 	})
 	if probe && sized[0].Candidates.Len() > 0 && sized[0].Candidates[0].Note.Busy == "" && !ByFile(sized[0].Candidates[0].How) {
 		ensureHolders(cache, out)
@@ -198,7 +199,7 @@ func number(text string) int {
 // surveyFound sizes f and lists it, or says why it does not. What the tool
 // would remove itself passes the whole guard, path by path; what it only
 // names passes the owner's own never lines.
-func surveyFound(plan Plan, mounts []host.Mount, f found, least int, holders Holders, lines []string) Surveyed needs fs.Pages | clones.Clones | Links {
+func surveyFound(plan Plan, mounts []host.Mount, f found, least int, held []holds.Hold, unread bool, lines []string) Surveyed needs fs.Pages | clones.Clones | Links {
 	let mut out = EmptySurvey()
 	let mut paths = []Path{}
 	for p in f.paths {
@@ -277,8 +278,6 @@ func surveyFound(plan Plan, mounts []host.Mount, f found, least int, holders Hol
 		return out
 	}
 	let mut busy = if f.busy != "" { f.busy } else { Runs(f.cache.Running, lines) }
-	let held = holders.Held
-	let unread = holders.Unread
 	for p in if ByFile(f.cache.How) { []Path{} } else { paths } {
 		if busy != "" {
 			break
@@ -590,7 +589,7 @@ func wordByte(b byte) bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
 
 func fixedPlaces(plan Plan, catalog []MacCache, all mut pile[found]) needs fs.Pages | tools.Tools {
 	for c in catalog {
-		if !wantsRule(plan, c.Rule) {
+		if !Wants(plan, []string{c.Rule}) {
 			continue
 		}
 		let mut paths = []Path{}
@@ -1089,16 +1088,16 @@ func tildeOf(home string, p string) string {
 	if Within(p, home) { "~" + strings.TrimPrefix(p, home) } else { p }
 }
 
-func addRepoItem(plan Plan, mounts []host.Mount, f found, least int, holders Holders, lines []string, acc mut Surveyed) needs fs.Pages | clones.Clones | Links {
-	if wantsRule(plan, f.cache.Rule) {
-		let s = surveyFound(plan, mounts, f, least, holders, lines)
+func addRepoItem(plan Plan, mounts []host.Mount, f found, least int, held []holds.Hold, unread bool, lines []string, acc mut Surveyed) needs fs.Pages | clones.Clones | Links {
+	if Wants(plan, []string{f.cache.Rule}) {
+		let s = surveyFound(plan, mounts, f, least, held, unread, lines)
 		acc.Candidates = acc.Candidates.Concat(s.Candidates)
 		acc.Refused = acc.Refused.Concat(s.Refused)
 		acc.Problems = acc.Problems.Concat(s.Problems)
 	}
 }
 
-func surveyRepo(plan Plan, m MacPlan, mounts []host.Mount, holders Holders, lines []string, repo checkout) Surveyed needs fs.Pages | clones.Clones | Links | tools.Tools {
+func surveyRepo(plan Plan, m MacPlan, mounts []host.Mount, held []holds.Hold, unread bool, lines []string, repo checkout) Surveyed needs fs.Pages | clones.Clones | Links | tools.Tools {
 	let build = MacCache{Rule: "", Category: "", What: "", Roots: []string{}, Tier: Regenerable, How: ByPath, Running: NotAsked, Comes: ""}
 	let owners = MacCache{..build, Tier: UserData, Comes: "it does not"}
 	let mut acc = EmptySurvey()
@@ -1107,7 +1106,7 @@ func surveyRepo(plan Plan, m MacPlan, mounts []host.Mount, holders Holders, line
 	let log = if exists(head) { modOf(head) } else { 0 }
 	let changed = newest(repo.path, 4)
 	let idle = daysSince(if log > changed { log } else { changed }, plan.Now)
-	let busy = holds.Of(holders.Held, repo.path, true) != option.None
+	let busy = holds.Of(held, repo.path, true) != option.None
 	if repo.copy {
 		let what = "\(name) (\(gitSays(repo.path)))"
 		let c = if repo.base != "" {
@@ -1117,24 +1116,24 @@ func surveyRepo(plan Plan, m MacPlan, mounts []host.Mount, holders Holders, line
 		} else {
 			MacCache{..owners, Rule: "worktree", Category: "worktrees", What: what, How: ByCommand{Argv: []string{"git", "-C", repo.path, "worktree", "remove", repo.path}, Dir: ""}, Comes: "it does not: name it only once its work is merged; git keeps one with changes"}
 		}
-		addRepoItem(plan, mounts, found{cache: c, paths: []Path{Path{text: repo.path}}, busy: "", idle: idle, given: option.None, min: -1, linked: false}, m.Least, holders, lines, &acc)
+		addRepoItem(plan, mounts, found{cache: c, paths: []Path{Path{text: repo.path}}, busy: "", idle: idle, given: option.None, min: -1, linked: false}, m.Least, held, unread, lines, &acc)
 	} else {
 		if !busy {
-			addRepoItem(plan, mounts, found{cache: MacCache{..build, Rule: "build-output", Category: "build output", What: "\(name): build output idle \(m.BuildDays)+ days", Comes: "the next build makes it again"}, paths: pathsOf(buildFolders(repo.path, m.BuildDays, plan.Now)), busy: "", idle: idle, given: option.None, min: -1, linked: false}, m.Least, holders, lines, &acc)
+			addRepoItem(plan, mounts, found{cache: MacCache{..build, Rule: "build-output", Category: "build output", What: "\(name): build output idle \(m.BuildDays)+ days", Comes: "the next build makes it again"}, paths: pathsOf(buildFolders(repo.path, m.BuildDays, plan.Now)), busy: "", idle: idle, given: option.None, min: -1, linked: false}, m.Least, held, unread, lines, &acc)
 		}
 		for dir in ignoredData(repo.path) {
-			addRepoItem(plan, mounts, found{cache: MacCache{..owners, Rule: "ignored-data", Category: "ignored data", What: "\(tildeOf(plan.Home.text, dir)): ignored by git", How: ToTrash, Comes: "the owner puts it back from the Trash: ask what it is first"}, paths: []Path{Path{text: dir}}, busy: "", idle: daysSince(newest(dir, 2), plan.Now), given: option.None, min: m.LeastLoose, linked: false}, m.Least, holders, lines, &acc)
+			addRepoItem(plan, mounts, found{cache: MacCache{..owners, Rule: "ignored-data", Category: "ignored data", What: "\(tildeOf(plan.Home.text, dir)): ignored by git", How: ToTrash, Comes: "the owner puts it back from the Trash: ask what it is first"}, paths: []Path{Path{text: dir}}, busy: "", idle: daysSince(newest(dir, 2), plan.Now), given: option.None, min: m.LeastLoose, linked: false}, m.Least, held, unread, lines, &acc)
 		}
 		if idle >= m.IdleDays && !busy {
 			let mut dirs = pile[string]{items: []string{}}
 			nodeModules(repo.path, 3, &dirs)
-			addRepoItem(plan, mounts, found{cache: MacCache{..build, Rule: "node-modules", Category: "idle node_modules", What: "\(name): node_modules, project idle \(idle) days", Comes: "reinstall with the lockfile; a warm source for clones loses its install"}, paths: pathsOf(dirs.items), busy: "", idle: idle, given: option.None, min: -1, linked: false}, m.Least, holders, lines, &acc)
+			addRepoItem(plan, mounts, found{cache: MacCache{..build, Rule: "node-modules", Category: "idle node_modules", What: "\(name): node_modules, project idle \(idle) days", Comes: "reinstall with the lockfile; a warm source for clones loses its install"}, paths: pathsOf(dirs.items), busy: "", idle: idle, given: option.None, min: -1, linked: false}, m.Least, held, unread, lines, &acc)
 		}
 	}
 	acc
 }
 
-func codeParts(plan Plan, m MacPlan, mounts []host.Mount, holders Holders, lines []string, looks bool, all mut pile[found], out mut Surveyed) needs fs.Pages | clones.Clones | Links | tools.Tools {
+func codeParts(plan Plan, m MacPlan, mounts []host.Mount, held []holds.Hold, unread bool, lines []string, looks bool, all mut pile[found], out mut Surveyed) needs fs.Pages | clones.Clones | Links | tools.Tools {
 	let owners = MacCache{Rule: "", Category: "", What: "", Roots: []string{}, Tier: UserData, How: ByPath, Running: NotAsked, Comes: "it does not"}
 	let jobs = if m.Jobs < 1 { 1 } else { m.Jobs }
 	let mut repos = []string{}
@@ -1147,7 +1146,7 @@ func codeParts(plan Plan, m MacPlan, mounts []host.Mount, holders Holders, lines
 			repos = repos.Append(repo.path)
 		}
 		let perRepo = tasks.Transform(indices(here.items.Len()), jobs, func(i int) Surveyed {
-			surveyRepo(plan, m, mounts, holders, lines, here.items[i])
+			surveyRepo(plan, m, mounts, held, unread, lines, here.items[i])
 		})
 		for s in perRepo {
 			out.Candidates = out.Candidates.Concat(s.Candidates)
@@ -1168,7 +1167,7 @@ func codeParts(plan Plan, m MacPlan, mounts []host.Mount, holders Holders, lines
 			all.items = all.items.Append(found{cache: c, paths: []Path{Path{text: t.path}}, busy: "", idle: daysSince(modOf(t.path), plan.Now), given: option.None, min: -1, linked: false})
 		}
 	}
-	if wantsRule(plan, "loose-folder") {
+	if Wants(plan, []string{"loose-folder"}) {
 		looseFolders(plan.Home.text, m, repos, owners, plan.Now, all)
 	}
 }
@@ -1202,7 +1201,6 @@ func looseFolders(home string, m MacPlan, repos []string, owners MacCache, now i
 // ── What a tool keeps in its own store ──
 
 func toolParts(plan Plan, all mut pile[found]) needs fs.Pages | tools.Tools {
-	let xcode = MacCache{Rule: "", Category: "xcode", What: "", Roots: []string{}, Tier: Regenerable, How: ByPath, Running: NotAsked, Comes: ""}
 	let mut dead = []string{}
 	match memberOf(json.Literal(tools.Said([]string{"xcrun", "simctl", "list", "devices", "unavailable", "-j"})), "devices") {
 	case json.Object as o:
@@ -1221,7 +1219,7 @@ func toolParts(plan Plan, all mut pile[found]) needs fs.Pages | tools.Tools {
 	case json.Null, json.Boolean, json.Num, json.Str, json.Array:
 	}
 	let there = slices.Filter(dead, func(p string) bool { exists(p) })
-	all.items = all.items.Append(item(MacCache{..xcode, Rule: "dead-simulators", What: "Unavailable simulators (\(dead.Len()))", How: ByCommand{Argv: []string{"xcrun", "simctl", "delete", "unavailable"}, Dir: ""}, Comes: "they do not, with their apps and data"}, pathsOf(there)))
+	all.items = all.items.Append(item(MacCache{Rule: "dead-simulators", Category: "xcode", What: "Unavailable simulators (\(dead.Len()))", Roots: []string{}, Tier: Regenerable, How: ByCommand{Argv: []string{"xcrun", "simctl", "delete", "unavailable"}, Dir: ""}, Running: NotAsked, Comes: "they do not, with their apps and data"}, pathsOf(there)))
 	let mut names = []string{}
 	let mut bytes = 0
 	for l in strings.Split(tools.Said([]string{"xcrun", "simctl", "runtime", "list"}), "\n") {
@@ -1231,19 +1229,29 @@ func toolParts(plan Plan, all mut pile[found]) needs fs.Pages | tools.Tools {
 		}
 	}
 	if names.Len() > 0 {
-		let runtimes = MacCache{..xcode, Rule: "simulator-runtimes", What: "Simulator runtimes: \(strings.Join(names, ", "))", Tier: Costly, How: Held{Reason: "xcrun simctl runtime delete <id>, after deleting its devices"}, Comes: "gigabytes to download again"}
+		let runtimes = MacCache{Rule: "simulator-runtimes", Category: "xcode", What: "Simulator runtimes: \(strings.Join(names, ", "))", Roots: []string{}, Tier: Costly, How: Held{Reason: "xcrun simctl runtime delete <id>, after deleting its devices"}, Running: NotAsked, Comes: "gigabytes to download again"}
 		let ps = if bytes > 0 { []Path{} } else { []Path{Path{text: plan.Home.text + "/Library/Developer/CoreSimulator"}} }
 		let gv option.Option[int] = if bytes > 0 { option.Some[int]{Value: bytes} } else { option.None }
 		all.items = all.items.Append(found{cache: runtimes, paths: ps, busy: "", idle: -1, given: gv, min: 0, linked: false})
 	}
-	let docker = MacCache{..xcode, Category: "docker", Tier: Costly}
 	for l in strings.Split(tools.Said([]string{"docker", "system", "df"}), "\n") {
-		let c = if strings.HasPrefix(l, "Images") {
-			MacCache{..docker, Rule: "docker-images", What: "Docker images no container uses", How: ByCommand{Argv: []string{"docker", "image", "prune", "-f", "-a"}, Dir: ""}, Comes: "pulled or built again on the next run"}
+		let mut c = MacCache{Rule: "", Category: "docker", What: "", Roots: []string{}, Tier: Costly, How: ByPath, Running: NotAsked, Comes: ""}
+		if strings.HasPrefix(l, "Images") {
+			c.Rule = "docker-images"
+			c.What = "Docker images no container uses"
+			c.How = ByCommand{Argv: []string{"docker", "image", "prune", "-f", "-a"}, Dir: ""}
+			c.Comes = "pulled or built again on the next run"
 		} else if strings.HasPrefix(l, "Build Cache") {
-			MacCache{..docker, Rule: "docker-build-cache", What: "Docker build cache", How: ByCommand{Argv: []string{"docker", "builder", "prune", "-f", "-a"}, Dir: ""}, Comes: "the next image build runs cold"}
+			c.Rule = "docker-build-cache"
+			c.What = "Docker build cache"
+			c.How = ByCommand{Argv: []string{"docker", "builder", "prune", "-f", "-a"}, Dir: ""}
+			c.Comes = "the next image build runs cold"
 		} else if strings.HasPrefix(l, "Local Volumes") {
-			MacCache{..docker, Rule: "docker-volumes", What: "Docker volumes no container uses", Tier: UserData, How: ByCommand{Argv: []string{"docker", "volume", "prune", "-f"}, Dir: ""}, Comes: "it does not: a volume can hold a database, ask per volume"}
+			c.Rule = "docker-volumes"
+			c.What = "Docker volumes no container uses"
+			c.Tier = UserData
+			c.How = ByCommand{Argv: []string{"docker", "volume", "prune", "-f"}, Dir: ""}
+			c.Comes = "it does not: a volume can hold a database, ask per volume"
 		} else {
 			continue
 		}

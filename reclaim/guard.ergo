@@ -116,7 +116,7 @@ func MacGuard(home Path, c Config, kept []Path) Guard {
 	}
 	let mut code = []string{}
 	for t in codeTrees {
-		code = code.Append(under(home.text, t))
+		code = code.Append(filepath.Join([]string{home.text, t}))
 	}
 	Guard{..g, trees: trees, names: g.names.Concat(macNames), code: code, mac: home.text}
 }

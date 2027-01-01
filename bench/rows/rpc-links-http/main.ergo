@@ -1,0 +1,6 @@
+// Two strings joined by std/rpc, and no network: the binary still carries net/http and crypto/tls, and
+// runs what they set up at every start. Every server of std/mcp made by `ergo gen mcp` uses rpc.Tagged.
+
+import rpc
+
+func main() needs Console { Console.Println(rpc.Tagged("Row", "{\"a\":1}")) }

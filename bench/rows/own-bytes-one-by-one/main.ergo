@@ -1,0 +1,22 @@
+// The bytes of a folder's files that no other file shares. std reads the folder in one call and then
+// asks for each file; on a Mac that answer is "not measured" besides. The system's getattrlistbulk says
+// both for the whole folder: reclaim carries that call itself (darwin/kernel/folder_darwin.go).
+
+import fs
+
+func main() needs Ambient | Console {
+	let disk = fs.NewHost()
+	let all = disk.ReadDirEntries(".") catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return
+	}
+	let mut own = 0
+	for c in all {
+		let o = disk.ReadOwnership(c.Name) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			continue
+		}
+		own = own + o.Allocated - o.Shared
+	}
+	Console.Println("\(own)")
+}

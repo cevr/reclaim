@@ -198,6 +198,38 @@ the plan, and compares every path, time and byte before and after.
 configs, two at once, killed at 20 points, idle and installed with stand-ins. CI runs
 the gate on Linux and macOS.
 
+## The bench
+
+`bun bench/check.ts` exits 1 when a command of reclaim takes more instructions, peak memory,
+allocations or bytes than its limit in `bench/budgets.json`, or when the binary grew.
+[bench/README.md](bench/README.md) says what each row runs and how it is read. Today, on one
+Apple M4 Pro, 12 cores (`bench/results.json`, least of 40 runs, of 5 for the rows with a note):
+
+| Command | Instructions, M | Peak, MB | Allocations | Allocated, MB | CPU ms, with children | Time, ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| an empty C program | 7.9 | 1.3 |  |  | 1 | 2 |
+| an empty Ergo program | 16 | 2.7 |  |  | 2 | 3 |
+| `start` | 41 | 4.5 | 763 | 16.9 | 4 | 6 |
+| `survey-small` | 284 | 35.2 | 55,444 | 46.7 | 73 | 94 |
+| `survey-clones` | 1662 | 52.8 | 240,109 | 68.8 | 591 | 743 |
+| `survey-100k` | 9473 | 54.8 | 661,400 | 148.1 | 986 | 917 |
+| `apply-dry-run` | 42 | 4.7 | 2,161 | 17.1 | 6 | 9 |
+| `tend-idle` | 49 | 4.6 | 835 | 16.9 | 17 | 28 |
+| `tend` | 725 | 27.7 | 45,483 | 39.4 | 103 | 126 |
+| `survey-small`, this Mac's processes | 415 | 35.7 |  |  | 115 | 144 |
+| `survey-small`, the TypeScript original | 167 | 10.1 |  |  | 348 | 378 |
+| `survey-clones`, this Mac's processes | 1813 | 53.5 |  |  | 705 | 860 |
+| `survey-clones`, the TypeScript original | 253 | 12.9 |  |  | 522 | 446 |
+| `survey-100k`, this Mac's processes | 9629 | 56.1 |  |  | 1038 | 969 |
+| `survey-100k`, the TypeScript original | 346 | 12.1 |  |  | 1717 | 1032 |
+
+Instructions and peak are of the command's own process. The original, the reclaim skill's
+`survey.ts` on Bun, leaves the sizing to `du` and others, which are in its CPU and time alone: compare
+those two, with the row above it, which reads the Mac's own process table as the original does. The
+original has no `apply` and no unattended run. Sizes: `bin/reclaim` 8,921,570 bytes, an empty
+Ergo program 1,642,674, an empty C program 16,840, and Bun, which the original needs,
+88,660,864.
+
 ## Platforms
 
 On Linux the catalog is the caches, trash, temp and scratch folders above. On

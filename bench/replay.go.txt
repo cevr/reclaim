@@ -1,0 +1,88 @@
+package kernel
+
+// The bench's answers in place of the kernel's: one made-up table of 800 processes, so that no number
+// follows what runs on the Mac and no process of its owner is read. Each question is still put to the
+// kernel, about this process itself, so a call costs what a call costs; then the answer is overwritten.
+// bench/build.ts puts this file in a copy of the module and sends sysctl and procInfo here.
+
+import (
+	"encoding/binary"
+	"os"
+	"strconv"
+)
+
+const (
+	madeProcesses = 800
+	madeFiles     = 12
+	entryBytes    = 648
+)
+
+func madeName(pid int) string { return "made-" + strconv.Itoa(pid) }
+
+func sysctl(mib []int32) []byte {
+	if len(mib) == 3 && mib[0] == 1 && mib[1] == 14 {
+		kernelSysctl([]int32{1, 14, 1, int32(os.Getpid())})
+		size := madeProcesses * entryBytes
+		table := make([]byte, size+size/8+4096)[:size]
+		for i := range madeProcesses {
+			// The kernel gives the newest first.
+			pid, p := 1000+madeProcesses-1-i, table[i*entryBytes:]
+			binary.LittleEndian.PutUint64(p, uint64(1700000000+pid))
+			binary.LittleEndian.PutUint32(p[8:], 250000)
+			p[36] = 3
+			binary.LittleEndian.PutUint32(p[40:], uint32(pid))
+			copy(p[243:259], madeName(pid))
+			// Three in four are this user's.
+			user := uint32(os.Getuid())
+			if pid%4 == 0 {
+				user = 0
+			}
+			binary.LittleEndian.PutUint32(p[392:], user)
+			binary.LittleEndian.PutUint32(p[420:], user)
+			binary.LittleEndian.PutUint32(p[560:], 1000)
+		}
+		return table
+	}
+	if len(mib) == 3 && mib[0] == 1 && mib[1] == 49 {
+		kernelSysctl([]int32{1, 49, int32(os.Getpid())})
+		path := "/opt/made/bin/" + madeName(int(mib[2]))
+		args := binary.LittleEndian.AppendUint32(make([]byte, 0, 1024), 4)
+		args = append(args, path+"\x00\x00\x00\x00"+path+"\x00--serve\x00--config\x00/opt/made/etc/config.toml\x00"...)
+		for i := range 20 {
+			args = append(args, "MADE_VARIABLE_"+strconv.Itoa(10+i)+"=made\x00"...)
+		}
+		return args
+	}
+	panic("bench: a sysctl that the replay does not know")
+}
+
+func procInfo(call, pid, flavor, arg int, buf []byte) int {
+	kernelProcInfo(2, os.Getpid(), 4, 0, scratch[:96])
+	clear(buf)
+	switch {
+	case call == 2 && flavor == 4: // proc_taskinfo
+		binary.LittleEndian.PutUint64(buf, 1<<32)
+		binary.LittleEndian.PutUint64(buf[8:], uint64(10+pid%97)<<20)
+		binary.LittleEndian.PutUint64(buf[16:], uint64(pid)*1000)
+		binary.LittleEndian.PutUint64(buf[24:], uint64(pid)*100)
+		binary.LittleEndian.PutUint32(buf[84:], 4)
+		return 96
+	case call == 2 && flavor == 9: // the working folder
+		copy(buf[152:], "/opt/made/work")
+		return len(buf)
+	case call == 2 && flavor == 11: // the program
+		return copy(buf, "/opt/made/bin/"+madeName(pid))
+	case call == 2 && flavor == 1: // the open files, every second one a file on disk
+		for i := range madeFiles {
+			binary.LittleEndian.PutUint32(buf[8*i:], uint32(i))
+			binary.LittleEndian.PutUint32(buf[8*i+4:], uint32(1+i%2))
+		}
+		return 8 * madeFiles
+	case call == 3 && flavor == 2:
+		copy(buf[24+152:], "/opt/made/lib/library-"+strconv.Itoa(arg)+".dylib")
+		return len(buf)
+	}
+	panic("bench: a proc_info that the replay does not know")
+}
+
+var scratch [96]byte

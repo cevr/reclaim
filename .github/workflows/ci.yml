@@ -63,3 +63,8 @@ jobs:
 
       - name: Gate
         run: bun scripts/gate.ts --fixture
+
+      # On a runner the size of the binary is held; the counts are of the Mac named in bench/budgets.json.
+      - name: Bench
+        if: runner.os == 'macOS'
+        run: bun bench/check.ts

@@ -145,14 +145,17 @@ func Table() string {
 	return string(sysctl([]int32{1, 14, 0}))
 }
 
-// Task is the process's struct proc_taskinfo, or nothing when the kernel does
-// not let the caller read it (another user's process) or it has ended.
+// Tasks is each process's struct proc_taskinfo (96 bytes), zeros when the kernel
+// does not let the caller read it (another user's process) or it has ended.
 //
 //ergo:host
 //ergo:wait none
-func Task(pid int) string {
-	var buf [96]byte
-	return string(buf[:procInfo(2, pid, 4, 0, buf[:])])
+func Tasks(pids []int) string {
+	out := make([]byte, 96*len(pids))
+	for i, pid := range pids {
+		procInfo(2, pid, 4, 0, out[96*i:][:96])
+	}
+	return string(out)
 }
 
 // Args is the process's arguments as the kernel keeps them: i32 count, the

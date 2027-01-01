@@ -27,7 +27,7 @@ func Table() string { return "" }
 
 //ergo:host
 //ergo:wait none
-func Task(pid int) string { return "" }
+func Tasks(pids []int) string { return "" }
 
 //ergo:host
 //ergo:wait none

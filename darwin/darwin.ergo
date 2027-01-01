@@ -20,7 +20,7 @@ extern go github.com/cevr/reclaim/darwin/kernel.Owned func rawOwned(path string)
 extern go github.com/cevr/reclaim/darwin/kernel.Folder func rawFolder(path string, watch []string, prefixes []string) string needs go.Foreign
 extern go github.com/cevr/reclaim/darwin/kernel.RealName func rawRealName(path string) string needs go.Foreign
 extern go github.com/cevr/reclaim/darwin/kernel.Table func rawTable() string needs go.Foreign
-extern go github.com/cevr/reclaim/darwin/kernel.Task func rawTask(pid int) string needs go.Foreign
+extern go github.com/cevr/reclaim/darwin/kernel.Tasks func rawTasks(pids []int) string needs go.Foreign
 extern go github.com/cevr/reclaim/darwin/kernel.Args func rawArgs(pid int) string needs go.Foreign
 extern go github.com/cevr/reclaim/darwin/kernel.TickRate func rawTickRate() int needs go.Foreign
 extern go github.com/cevr/reclaim/darwin/kernel.Holding func rawHolding(pid int) string needs go.Foreign
@@ -149,9 +149,11 @@ func Processes(_ Table) []host.Process fails host.Unavailable | host.Malformed n
 		return host.Unavailable{Target: "kern.proc.all", Reason: "the kernel gave no table"}
 	}
 	let rate = rawTickRate()
+	let all = EntriesOf(table)
+	let tasks = rawTasks(slices.Transform(all, func(e Entry) int { e.PID }))
 	let mut out = []host.Process{}
-	for p in EntriesOf(table) {
-		out = out.Append(ProcessOf(p, rawTask(p.PID), rawArgs(p.PID), rate))
+	for i, p in all {
+		out = out.Append(ProcessOf(p, strings.Slice(tasks, i*taskBytes, (i+1)*taskBytes), rawArgs(p.PID), rate))
 	}
 	out
 }
@@ -170,10 +172,12 @@ func Held(_ Table) []holds.Hold fails host.Unavailable needs go.Foreign {
 	}
 	let mut out = []holds.Hold{}
 	for p in EntriesOf(table) {
-		for i, path in strings.Split(rawHolding(p.PID), "\x00") {
-			if path != "" {
-				out = out.Append(holds.Hold{PID: p.PID, Comm: p.Comm, Path: path, Cwd: i == 0})
-			}
+		let held = rawHolding(p.PID)
+		let mut at = 0
+		for at < held.Len() {
+			let path = text(held, at, held.Len()-at)
+			out = out.Append(holds.Hold{PID: p.PID, Comm: p.Comm, Path: path, Cwd: at == 0})
+			at = at + path.Len() + 1
 		}
 	}
 	out
@@ -181,6 +185,9 @@ func Held(_ Table) []holds.Hold fails host.Unavailable needs go.Foreign {
 
 // Entry is what kinfo_proc says of one process.
 type Entry { PID int, PPID int, Real int, Effective int, State string, Comm string, StartTicks int64 }
+
+// taskBytes is the size of struct proc_taskinfo.
+let taskBytes = 96
 
 // entryBytes is the size of struct kinfo_proc on a 64-bit Mac.
 let entryBytes = 648

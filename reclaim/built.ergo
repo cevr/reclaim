@@ -77,7 +77,7 @@ func surveyBuilt(plan Plan, holders mut Holders, out mut Surveyed) []string need
 		for p in f.paths {
 			seen = seen.Append(p.text)
 		}
-		judged(surveyFound(plan, f), holders, out)
+		judged(surveyFound(plan, []host.Mount{}, f), holders, out)
 	}
 	seen
 }
@@ -147,7 +147,7 @@ func ergoCaches(plan Plan, all mut pile[found], out mut Surveyed) needs fs.Pages
 
 func agedCopies(plan Plan, c MacCache, root Path, copies []Path, out mut Surveyed) needs fs.Pages | clones.Clones | host.Volumes {
 	let cutoff = plan.Now - copyAge
-	let exclusive = sharesExtents(root.text)
+	let exclusive = sharesExtents([]host.Mount{}, root.text)
 	let mut paths = []Path{}
 	let mut size = Size{Allocated: 0, Own: 0, Method: if exclusive { Exclusive } else { Blocks }, Files: 0}
 	for p in copies {

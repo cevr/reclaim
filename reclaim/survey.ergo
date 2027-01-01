@@ -395,7 +395,7 @@ let daySeconds = 86400
 // survey, their bytes and count. Its id names the age as a word
 // (go-build:<root>:trim-5d), so an agent picks a trim by id, no flag.
 func goTrims(plan Plan, r Rule, p Path, root fs.Entry, out mut Surveyed) needs fs.Pages | clones.Clones | host.Volumes {
-	let exclusive = sharesExtents(p.text)
+	let exclusive = sharesExtents([]host.Mount{}, p.text)
 	let mut measured = exclusive
 	let mut alloc = []int{0, 0, 0, 0, 0}
 	let mut own = []int{0, 0, 0, 0, 0}
@@ -492,7 +492,7 @@ func surveyTree(plan Plan, r Rule, p Path, out mut Surveyed) needs fs.Pages | cl
 		return
 	case fs.FileEntry, fs.DirEntry:
 	}
-	let m = Measure(plan.Guard, p, sharesExtents(p.text), IsCache(r.Tier)) catch {
+	let m = Measure(plan.Guard, p, sharesExtents([]host.Mount{}, p.text), IsCache(r.Tier)) catch {
 	case fs.NotFound:
 		return
 	case fs.Denied, fs.Failed:
@@ -541,11 +541,16 @@ func IsCache(t Tier) bool {
 	}
 }
 
+func mountOf(mounts []host.Mount, path string) host.Mount fails host.Unavailable | host.NotFound | host.Malformed needs host.Volumes {
+	if mounts.Len() > 0 { try host.ResolveMount(mounts, path) } else { try host.Volumes.MountForPath(path) }
+}
+
 // sharesExtents reports whether the file system holding path can share
 // extents between files; when the mount table cannot say, it answers
-// true, so a survey measures rather than guesses.
-func sharesExtents(path string) bool needs host.Volumes {
-	let m = host.Volumes.MountForPath(path) catch {
+// true, so a survey measures rather than guesses. mounts is that table when it
+// was read already, and empty to ask for path's alone.
+func sharesExtents(mounts []host.Mount, path string) bool needs host.Volumes {
+	let m = mountOf(mounts, path) catch {
 	case host.Unavailable, host.NotFound, host.Malformed:
 		return true
 	}

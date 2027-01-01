@@ -123,9 +123,13 @@ func surveyMac(plan Plan, m MacPlan, holders mut Holders, procs []host.Process, 
 
 // sizeAll sizes items, a few at once, and adds them to out.
 func sizeAll(plan Plan, items []found, m MacPlan, holders mut Holders, out mut Surveyed) needs fs.Pages | clones.Clones | host.Volumes | Links | holds.Holds {
+	let mounts = host.Volumes.Mounts() catch {
+	case host.Unavailable, host.Malformed:
+		[]host.Mount{}
+	}
 	let sized = tasks.Transform(upTo(items.Len()), if m.Jobs < 1 { 1 } else { m.Jobs }, func(i int) Surveyed {
 		let f = items[i]
-		surveyFound(plan, found{..f, min: if f.min < 0 { m.Least } else { f.min }})
+		surveyFound(plan, mounts, found{..f, min: if f.min < 0 { m.Least } else { f.min }})
 	})
 	for s in sized {
 		judged(s, holders, out)
@@ -153,7 +157,8 @@ func number(text string) int {
 // surveyFound sizes f and lists it, or says why it does not. What the tool
 // would remove itself passes the whole guard, path by path; what it only
 // names passes the owner's own never lines. Whether a process holds it, judged asks.
-func surveyFound(plan Plan, f found) Surveyed needs fs.Pages | clones.Clones | host.Volumes | Links {
+// mounts is as sharesExtents takes it.
+func surveyFound(plan Plan, mounts []host.Mount, f found) Surveyed needs fs.Pages | clones.Clones | host.Volumes | Links {
 	let mut out = EmptySurvey()
 	let mut paths = []Path{}
 	for p in f.paths {
@@ -193,7 +198,7 @@ func surveyFound(plan Plan, f found) Surveyed needs fs.Pages | clones.Clones | h
 		size = Size{Allocated: given.Value, Own: given.Value, Method: Blocks, Files: 0}
 	case option.None:
 		for paths.Len() > 0 {
-			let exclusive = sharesExtents(paths[0].text)
+			let exclusive = sharesExtents(mounts, paths[0].text)
 			let m = measureFound(plan.Guard, paths, exclusive, f.cache) catch {
 			case fs.NotFound:
 				let left = slices.Filter(paths, func(p Path) bool { exists(p.text) })

@@ -6,7 +6,8 @@ This is both, joined. The commands are those of [bench/README.md](bench/README.m
 ## One measure for all
 
 Base, both climbs and the joined head: one compiler (the pin), main's bench, one world, by turns. Each number is the least
-of 80 runs, and of 128 for survey-100k, tend-idle and tend. `bench/results.json` is a later sitting of the joined head alone.
+of 80 runs. survey-100k, tend-idle and tend had a second sitting of 48: their instructions and time are from that one, their
+peak and allocations the least of both. `bench/results.json` is a later sitting of the joined head alone.
 
 | command | measure | base | Opus | Neon | joined |
 | --- | --- | ---: | ---: | ---: | ---: |

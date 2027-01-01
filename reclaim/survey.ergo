@@ -139,8 +139,12 @@ func Survey(plan Plan) Surveyed needs fs.Pages | clones.Clones | host.System | h
 	let mut out = EmptySurvey()
 	let mut roots = []rooted{}
 	let mut listed = Map[string, bool]{}
-	let (held, judged) = surveyBuilt(plan, &out)
-	for p in judged {
+	let mut holders = Holders{Held: []holds.Hold{}, Known: false, Unread: false}
+	if plan.Only == option.None {
+		// A whole survey asks for certain: first, while it holds nothing else.
+		learn(&holders)
+	}
+	for p in surveyBuilt(plan, &holders, &out) {
 		listed[p] = true
 	}
 	for r in plan.Rules {
@@ -233,8 +237,11 @@ func Survey(plan Plan) Surveyed needs fs.Pages | clones.Clones | host.System | h
 	let (procs, unread) = processesOf(plan)
 	match plan.Mac {
 	case option.Some[MacPlan] as m:
-		surveyMac(plan, m.Value, held, procs, &out)
+		surveyMac(plan, m.Value, &holders, procs, &out)
 	case option.None:
+	}
+	if holders.Unread {
+		out.Problems = []string{"cannot read what processes hold: every item counts as held"}.Concat(out.Problems)
 	}
 	if plan.Only != option.None {
 		out.Candidates = byOwnDescending(out.Candidates)
@@ -545,10 +552,15 @@ func sharesExtents(path string) bool needs host.Volumes {
 	slices.Contains(sharingFileSystems, m.Info.FSType)
 }
 
+// asksProcesses reports whether a rule of a Mac's plan looks at what runs.
+func asksProcesses(plan Plan) bool {
+	Wants(plan, []string{"bun-webview"}) || slices.Any(MacCatalog(), func(c MacCache) bool { c.Running != NotAsked && Wants(plan, []string{c.Rule}) })
+}
+
 // processesOf is the process table, read once for all that asks of it, and
 // whether it could not be read: none of a plan of a few rules that asks nothing.
 func processesOf(plan Plan) ([]host.Process, bool) needs host.System {
-	if plan.Mac == option.None && plan.Only != option.None {
+	if plan.Only != option.None && (plan.Mac == option.None || !asksProcesses(plan)) {
 		return ([]host.Process{}, false)
 	}
 	let all = host.System.Processes() catch {

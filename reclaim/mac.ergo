@@ -95,8 +95,7 @@ func item(c MacCache, paths []Path) found {
 // surveyMac adds a Mac's items to out, with procs the processes that run:
 // when what processes hold cannot be read, that is a problem of the survey,
 // and no item is said to be free of holders.
-func surveyMac(plan Plan, m MacPlan, holders Holders, procs []host.Process, out mut Surveyed) needs fs.Pages | clones.Clones | host.Volumes | Links | tools.Tools {
-	let held = holders.Held
+func surveyMac(plan Plan, m MacPlan, holders mut Holders, procs []host.Process, out mut Surveyed) needs fs.Pages | clones.Clones | host.Volumes | Links | holds.Holds | tools.Tools {
 	let mut lines = []string{}
 	for p in procs {
 		lines = lines.Append(strings.Join(p.Cmdline, " "))
@@ -104,12 +103,12 @@ func surveyMac(plan Plan, m MacPlan, holders Holders, procs []host.Process, out 
 	let mut all = pile[found]{items: []found{}}
 	fixedPlaces(plan, lines, &all)
 	if Wants(plan, []string{"updaters", "code-sign-clone", "big-logs", "claude-versions", "device-support", "bun-webview", "temp-caches", "stale-temp"}) {
-		staleParts(plan, m, held, procs, &all)
+		staleParts(plan, m, holders, procs, &all)
 	}
 	if Wants(plan, []string{"subagents", "tool-results", "scratchpads", "inlined-images"}) {
 		agentParts(plan, m, &all)
 	}
-	codeParts(plan, m, held, &all)
+	codeParts(plan, m, holders, &all)
 	if Wants(plan, []string{"dead-simulators", "simulator-runtimes", "docker-images", "docker-build-cache", "docker-volumes"}) {
 		toolParts(plan, &all)
 	}
@@ -123,16 +122,13 @@ func surveyMac(plan Plan, m MacPlan, holders Holders, procs []host.Process, out 
 }
 
 // sizeAll sizes items, a few at once, and adds them to out.
-func sizeAll(plan Plan, items []found, m MacPlan, holders Holders, out mut Surveyed) needs fs.Pages | clones.Clones | host.Volumes | Links {
-	let (held, unread) = (holders.Held, holders.Unread)
+func sizeAll(plan Plan, items []found, m MacPlan, holders mut Holders, out mut Surveyed) needs fs.Pages | clones.Clones | host.Volumes | Links | holds.Holds {
 	let sized = tasks.Transform(upTo(items.Len()), if m.Jobs < 1 { 1 } else { m.Jobs }, func(i int) Surveyed {
 		let f = items[i]
-		surveyFound(plan, found{..f, min: if f.min < 0 { m.Least } else { f.min }}, held, unread)
+		surveyFound(plan, found{..f, min: if f.min < 0 { m.Least } else { f.min }})
 	})
 	for s in sized {
-		out.Candidates = out.Candidates.Concat(s.Candidates)
-		out.Refused = out.Refused.Concat(s.Refused)
-		out.Problems = out.Problems.Concat(s.Problems)
+		judged(s, holders, out)
 	}
 }
 
@@ -156,8 +152,8 @@ func number(text string) int {
 
 // surveyFound sizes f and lists it, or says why it does not. What the tool
 // would remove itself passes the whole guard, path by path; what it only
-// names passes the owner's own never lines.
-func surveyFound(plan Plan, f found, held []holds.Hold, unread bool) Surveyed needs fs.Pages | clones.Clones | host.Volumes | Links {
+// names passes the owner's own never lines. Whether a process holds it, judged asks.
+func surveyFound(plan Plan, f found) Surveyed needs fs.Pages | clones.Clones | host.Volumes | Links {
 	let mut out = EmptySurvey()
 	let mut paths = []Path{}
 	for p in f.paths {
@@ -234,13 +230,6 @@ func surveyFound(plan Plan, f found, held []holds.Hold, unread bool) Surveyed ne
 	if size.Own < f.min {
 		return out
 	}
-	let mut busy = f.busy
-	for p in if ByFile(f.cache.How) { []Path{} } else { paths } {
-		if busy != "" {
-			break
-		}
-		busy = if unread { "what processes hold could not be read" } else { HeldBy(held, p) }
-	}
 	out.Candidates = []Candidate{Candidate{
 		ID:     if paths.Len() == 0 { f.cache.Rule } else { "\(f.cache.Rule):\(paths[0].text)" },
 		Rule:   f.cache.Rule,
@@ -248,7 +237,7 @@ func surveyFound(plan Plan, f found, held []holds.Hold, unread bool) Surveyed ne
 		Tier:   f.cache.Tier,
 		How:    f.cache.How,
 		Why:    why,
-		Note:   Note{Category: f.cache.Category, What: f.cache.What, Busy: busy, IdleDays: f.idle, Comes: f.cache.Comes},
+		Note:   Note{Category: f.cache.Category, What: f.cache.What, Busy: f.busy, IdleDays: f.idle, Comes: f.cache.Comes},
 	}}
 	out
 }
@@ -564,7 +553,7 @@ func fixedPlaces(plan Plan, lines []string, all mut pile[found]) needs fs.Pages 
 
 // ── What updates, runs and old versions leave ──
 
-func staleParts(plan Plan, m MacPlan, held []holds.Hold, procs []host.Process, all mut pile[found]) needs fs.Pages | clones.Clones | Links {
+func staleParts(plan Plan, m MacPlan, holders mut Holders, procs []host.Process, all mut pile[found]) needs fs.Pages | clones.Clones | Links | holds.Holds {
 	let stale = MacCache{Rule: "", Category: "stale temp", What: "", Roots: []string{}, Tier: Regenerable, How: ByPath, Running: NotAsked, Comes: "nothing needs it again"}
 	let xcode = MacCache{..stale, Category: "xcode"}
 	let caches = plan.Home.text + "/Library/Caches"
@@ -595,11 +584,12 @@ func staleParts(plan Plan, m MacPlan, held []holds.Hold, procs []host.Process, a
 	webviews(m, plan.Now, procs, stale, &all)
 	let mut tool = []string{}
 	let mut rest = []string{}
+	learn(holders)
 	for c in kids(m.Shared.text) {
 		let p = under(m.Shared.text, c.Name)
 		if TempCache(c.Name) {
 			tool = tool.Append(p)
-		} else if !claudeUser(c.Name) && !strings.HasPrefix(c.Name, ".") && !isLink(c.Entry) && holds.Of(held, p, true) == option.None && !touchedWithin(p, m.TranscriptDays, plan.Now) {
+		} else if !claudeUser(c.Name) && !strings.HasPrefix(c.Name, ".") && !isLink(c.Entry) && holds.Of(holders.Held, p, true) == option.None && !touchedWithin(p, m.TranscriptDays, plan.Now) {
 			rest = rest.Append(p)
 		}
 	}
@@ -1042,7 +1032,7 @@ func gitSays(said string) string {
 	"\(branch), \(dirty) dirty, \(ahead)"
 }
 
-func codeParts(plan Plan, m MacPlan, held []holds.Hold, all mut pile[found]) needs fs.Pages | clones.Clones | tools.Tools {
+func codeParts(plan Plan, m MacPlan, holders mut Holders, all mut pile[found]) needs fs.Pages | clones.Clones | tools.Tools | holds.Holds {
 	let tilde = func(p string) string { if Within(p, plan.Home.text) { "~" + strings.TrimPrefix(p, plan.Home.text) } else { p } }
 	let build = MacCache{Rule: "", Category: "", What: "", Roots: []string{}, Tier: Regenerable, How: ByPath, Running: NotAsked, Comes: ""}
 	let owners = MacCache{..build, Tier: UserData, Comes: "it does not"}
@@ -1063,7 +1053,8 @@ func codeParts(plan Plan, m MacPlan, held []holds.Hold, all mut pile[found]) nee
 			let log = if exists(head) { modOf(head) } else { 0 }
 			let changed = newest(repo.path, 4)
 			let idle = daysSince(if log > changed { log } else { changed }, plan.Now)
-			let busy = holds.Of(held, repo.path, true) != option.None
+			learn(holders)
+			let busy = holds.Of(holders.Held, repo.path, true) != option.None
 			if repo.copy {
 				let what = "\(name) (\(gitSays(said[i])))"
 				let c = if repo.base != "" {

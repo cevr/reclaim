@@ -14,27 +14,51 @@ import tasks
 // Ergo's own caches of its toolchain, the temp folders of builds, and the git
 // clones that are finished.
 
-// Holders is what processes hold; Unread that it could not be read, and then
-// every item counts as held.
-type Holders { Held []holds.Hold, Unread bool }
+// Holders is what processes hold, read once for a survey and only when an item
+// of it asks: Known that it was, Unread that it could not be, and then every item
+// counts as held.
+type Holders { Held []holds.Hold, Known bool, Unread bool }
+
+// learn reads what processes hold, if it was not yet.
+func learn(h mut Holders) needs holds.Holds {
+	if !h.Known {
+		h.Known = true
+		h.Held = holds.Holds.Held() catch {
+		case host.Unavailable:
+			h.Unread = true
+			[]holds.Hold{}
+		}
+	}
+}
+
+// judged adds s to out, each item of it that is not in use said to be when a
+// process holds one of its paths. What takes single files passes over those in use.
+func judged(s Surveyed, h mut Holders, out mut Surveyed) needs holds.Holds {
+	for c in s.Candidates {
+		let mut busy = c.Note.Busy
+		if !ByFile(c.How) {
+			for p in PathsOf(c) {
+				if busy != "" {
+					break
+				}
+				learn(h)
+				busy = if h.Unread { "what processes hold could not be read" } else { HeldBy(h.Held, p) }
+			}
+		}
+		out.Candidates = out.Candidates.Append(Candidate{..c, Note: Note{..c.Note, Busy: busy}})
+	}
+	out.Refused = out.Refused.Concat(s.Refused)
+	out.Problems = out.Problems.Concat(s.Problems)
+}
 
 // tempAge is how long ago, in seconds, a build's temp folder was last changed
 // before it is listed, and copyAge how long an Ergo copy went unwritten.
 let tempAge = 45 * 60
 let copyAge = 2 * daySeconds
 
-// surveyBuilt adds what builds leave to out. It is what processes hold, read
-// once for the whole survey, and the paths it judged, so that no rule of a wider
-// folder lists them again.
-func surveyBuilt(plan Plan, out mut Surveyed) (Holders, []string) needs fs.Pages | clones.Clones | host.Volumes | Links | holds.Holds | tools.Tools {
-	let mut unread = false
-	let held = holds.Holds.Held() catch {
-	case host.Unavailable:
-		unread = true
-		out.Problems = out.Problems.Append("cannot read what processes hold: every item counts as held")
-		[]holds.Hold{}
-	}
-	let holders = Holders{Held: held, Unread: unread}
+// surveyBuilt adds what builds leave to out. It is the paths it judged, so that
+// no rule of a wider folder lists them again.
+func surveyBuilt(plan Plan, holders mut Holders, out mut Surveyed) []string needs fs.Pages | clones.Clones | host.Volumes | Links | holds.Holds | tools.Tools {
 	let mut all = pile[found]{items: []found{}}
 	if Wants(plan, []string{"go-cache"}) && plan.Mac != option.None {
 		macGoTrims(plan, out)
@@ -48,17 +72,14 @@ func surveyBuilt(plan Plan, out mut Surveyed) (Holders, []string) needs fs.Pages
 	if Wants(plan, []string{"row-clone"}) {
 		finishedClones(plan, &all, out)
 	}
-	let mut judged = []string{}
+	let mut seen = []string{}
 	for f in all.items {
 		for p in f.paths {
-			judged = judged.Append(p.text)
+			seen = seen.Append(p.text)
 		}
-		let s = surveyFound(plan, f, held, unread)
-		out.Candidates = out.Candidates.Concat(s.Candidates)
-		out.Refused = out.Refused.Concat(s.Refused)
-		out.Problems = out.Problems.Concat(s.Problems)
+		judged(surveyFound(plan, f), holders, out)
 	}
-	(holders, judged)
+	seen
 }
 
 // macGoTrims lists the trims of a Mac's Go build cache, whose whole goes by

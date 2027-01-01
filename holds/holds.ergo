@@ -25,9 +25,9 @@ func Held(f Fixed) []Hold fails host.Unavailable { if f.Unread { host.Unavailabl
 // Of is the first of all that holds path or something inside it; with cwd
 // only a working folder counts.
 func Of(all []Hold, path string, cwd bool) option.Option[Hold] {
-	let end = path.Len()
+	let below = path + "/"
 	for h in all {
-		if (h.Cwd || !cwd) && strings.HasPrefix(h.Path, path) && (h.Path.Len() == end || h.Path[end] == '/') {
+		if (h.Cwd || !cwd) && (h.Path == path || strings.HasPrefix(h.Path, below)) {
 			return option.Some[Hold]{Value: h}
 		}
 	}

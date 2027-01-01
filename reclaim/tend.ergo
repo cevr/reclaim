@@ -220,6 +220,9 @@ type Grant { Rule string, Whole bool, Stops bool }
 // Granted is what t lets a tend take at free bytes on a Mac or on Linux, one
 // grant for each rule.
 func Granted(t TendConfig, free int, mac bool) []Grant {
+	if t.Lines.Len() == 0 && PressureAt(t, free) == Roomy {
+		return []Grant{}
+	}
 	let short = PressureAt(t, free) == Short
 	let mut out = []Grant{}
 	for k in RulesOn(mac) {

@@ -1,15 +1,15 @@
 {
   "machine": "Apple M4 Pro, 12 cores",
-  "bytes": 8921570,
+  "bytes": 8889314,
   "commands": {
     "start": {
       "instructions": {
-        "measured": 40677211,
-        "limit": 41226685
+        "measured": 40657961,
+        "limit": 40773205
       },
       "peak": {
-        "measured": 4539016,
-        "limit": 4604552
+        "measured": 4489864,
+        "limit": 4555400
       },
       "allocations": {
         "measured": 763,
@@ -22,66 +22,66 @@
     },
     "survey-small": {
       "instructions": {
-        "measured": 292239670,
-        "limit": 324773304
+        "measured": 181089110,
+        "limit": 184521129
       },
       "peak": {
-        "measured": 35144376,
-        "limit": 35373728
+        "measured": 11305632,
+        "limit": 11338376
       },
       "allocations": {
-        "measured": 55444,
-        "limit": 55466
+        "measured": 17114,
+        "limit": 17429
       },
       "allocated": {
-        "measured": 46678536,
-        "limit": 46699672
+        "measured": 24527744,
+        "limit": 24948160
       }
     },
     "survey-clones": {
       "instructions": {
-        "measured": 1676557205,
-        "limit": 1716155848
+        "measured": 863918372,
+        "limit": 909730112
       },
       "peak": {
-        "measured": 52986600,
-        "limit": 64013032
+        "measured": 23249592,
+        "limit": 23691960
       },
       "allocations": {
-        "measured": 240106,
-        "limit": 240125
+        "measured": 42190,
+        "limit": 42255
       },
       "allocated": {
-        "measured": 68704304,
-        "limit": 68895568
+        "measured": 35821312,
+        "limit": 36098544
       }
     },
     "survey-100k": {
       "instructions": {
-        "measured": 9431265741,
-        "limit": 9719865720
+        "measured": 1515755526,
+        "limit": 1549267535
       },
       "peak": {
-        "measured": 54919888,
-        "limit": 55575224
+        "measured": 16040608,
+        "limit": 16073472
       },
       "allocations": {
-        "measured": 661406,
-        "limit": 661425
+        "measured": 34832,
+        "limit": 34844
       },
       "allocated": {
-        "measured": 148095736,
-        "limit": 148119968
+        "measured": 28932368,
+        "limit": 28963816
       }
     },
     "apply-dry-run": {
       "instructions": {
-        "measured": 42115099,
-        "limit": 42575187
+        "measured": 42192058,
+        "limit": 42493143
       },
       "peak": {
-        "measured": 4752008,
-        "limit": 4850312
+        "measured": 4735624,
+        "limit": 4801160
       },
       "allocations": {
         "measured": 2161,
@@ -94,12 +94,12 @@
     },
     "tend-idle": {
       "instructions": {
-        "measured": 49519846,
-        "limit": 51475669
+        "measured": 49552973,
+        "limit": 51000355
       },
       "peak": {
-        "measured": 4604576,
-        "limit": 4670160
+        "measured": 4588192,
+        "limit": 4653776
       },
       "allocations": {
         "measured": 835,
@@ -112,20 +112,20 @@
     },
     "tend": {
       "instructions": {
-        "measured": 733817880,
-        "limit": 755115692
+        "measured": 544609684,
+        "limit": 566781776
       },
       "peak": {
-        "measured": 27755192,
-        "limit": 27820728
+        "measured": 12534456,
+        "limit": 12600016
       },
       "allocations": {
-        "measured": 45483,
-        "limit": 45485
+        "measured": 28567,
+        "limit": 28567
       },
       "allocated": {
-        "measured": 39359600,
-        "limit": 39359760
+        "measured": 25613712,
+        "limit": 25613728
       }
     }
   }

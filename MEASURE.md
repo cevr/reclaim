@@ -28,7 +28,7 @@ then reclaim 1.42 s.
 One read-only run each, on a home whose listed items hold 16.4 million files:
 the skill 3 min 53 s (382 CPU seconds), reclaim 6 min 0 s (859 CPU seconds). The
 runs were not side by side and the load was not the same, so this is no fair
-ratio, but reclaim is not shown to be as fast there as on the generated home. Reading a
-folder's clone data with one `getattrlistbulk` instead of one `getattrlist` a
-file was tried and left out: over nine runs each on the generated home the
-median was 2.27 s with it and 2.00 s without.
+ratio, but reclaim is not shown to be as fast there as on the generated home.
+
+Both tables are of reclaim before it read a folder in one call: [CLIMB.md](CLIMB.md) has what
+each step since was worth, and `bench/results.json` today's numbers.

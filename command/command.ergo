@@ -178,7 +178,7 @@ law AToolRemovesWhatItOwns(text string) {
 					}
 				}
 				let name = if kind == "missing" { "other" } else { strings.Split(want, " ")[0] }
-				let r = NewRemover(fakeTool{disk: h.Disk, name: name, status: if kind == "fails" { 3 } else { 0 }}, h.Disk, clones.NewExtents(h.Disk), h.Held, plan.Guard)
+				let r = NewRemover(fakeTool{disk: h.Disk, name: name, status: if kind == "fails" { 3 } else { 0 }}, h.Disk, clones.NewExtents(h.Disk, h.Disk), h.Held, plan.Guard)
 				let ok = match r.Remove(c) {
 				case reclaim.Ran as x:
 					(kind == "runs" || (kind == "changed" && !change)) && ranOn(h.Disk) == want && strings.Contains(x.Said, "its reason")

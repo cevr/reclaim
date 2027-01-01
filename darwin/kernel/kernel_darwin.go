@@ -5,9 +5,10 @@
 package kernel
 
 import (
+	"bytes"
 	"encoding/binary"
 	"strconv"
-	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -35,6 +36,13 @@ type attrlist struct {
 	count, reserved                    uint16
 	common, volume, dir, file, forkext uint32
 }
+
+// Here is whether this is a Mac, known as the program is built: what only the other system needs is then
+// not linked.
+//
+//ergo:host
+//ergo:wait none
+func Here() bool { return true }
 
 // Owned is a digit-text errno and a space ("0 " when it was read), then
 // getattrlist's record of the file at path itself: u32 length, five u32 of
@@ -86,21 +94,35 @@ func RealName(path string) string {
 	return "0 " + string(buf[from:to])
 }
 
+// argMax is KERN_ARGMAX, the most a process's arguments and environment take. The kernel gives no more of
+// them than it has, and of a shorter buffer fills the end without a word.
+const argMax = 1 << 20
+
+// asks is what one question to the kernel works in. Each of them holds the lock until it has copied its
+// answer, so a table of a thousand processes is read in the memory of one.
+var asks struct {
+	sync.Mutex
+	answer []byte
+	path   [4096]byte
+	files  []byte
+	held   []byte
+}
+
+// sysctl is the kernel's answer, in asks.answer.
 func sysctl(mib []int32) []byte {
+	if asks.answer == nil {
+		asks.answer = make([]byte, argMax)
+	}
 	for range 8 {
-		var size uintptr
-		if _, _, e := syscall.Syscall6(sysSysctl, uintptr(unsafe.Pointer(&mib[0])), uintptr(len(mib)), 0, uintptr(unsafe.Pointer(&size)), 0, 0); e != 0 || size == 0 {
-			return nil
-		}
-		size += size/8 + 4096
-		buf := make([]byte, size)
-		_, _, e := syscall.Syscall6(sysSysctl, uintptr(unsafe.Pointer(&mib[0])), uintptr(len(mib)), uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)), 0, 0)
+		size := uintptr(len(asks.answer))
+		_, _, e := syscall.Syscall6(sysSysctl, uintptr(unsafe.Pointer(&mib[0])), uintptr(len(mib)), uintptr(unsafe.Pointer(&asks.answer[0])), uintptr(unsafe.Pointer(&size)), 0, 0)
 		if e == 0 {
-			return buf[:size]
+			return asks.answer[:size]
 		}
 		if e != syscall.ENOMEM {
 			return nil
 		}
+		asks.answer = make([]byte, 2*len(asks.answer))
 	}
 	return nil
 }
@@ -117,7 +139,11 @@ func procInfo(call, pid, flavor, arg int, buf []byte) int {
 //
 //ergo:host
 //ergo:wait none
-func Table() string { return string(sysctl([]int32{1, 14, 0})) }
+func Table() string {
+	asks.Lock()
+	defer asks.Unlock()
+	return string(sysctl([]int32{1, 14, 0}))
+}
 
 // Task is the process's struct proc_taskinfo, or nothing when the kernel does
 // not let the caller read it (another user's process) or it has ended.
@@ -130,11 +156,31 @@ func Task(pid int) string {
 }
 
 // Args is the process's arguments as the kernel keeps them: i32 count, the
-// program's path, NULs, then each argument ended by a NUL.
+// program's path, NULs, then each argument ended by a NUL. The environment,
+// which the kernel puts after them, stays out.
 //
 //ergo:host
 //ergo:wait none
-func Args(pid int) string { return string(sysctl([]int32{1, 49, int32(pid)})) }
+func Args(pid int) string {
+	asks.Lock()
+	defer asks.Unlock()
+	all := sysctl([]int32{1, 49, int32(pid)})
+	if len(all) < 4 {
+		return ""
+	}
+	end := 4 + max(bytes.IndexByte(all[4:], 0), 0)
+	for end < len(all) && all[end] == 0 {
+		end++
+	}
+	for range binary.LittleEndian.Uint32(all) {
+		i := bytes.IndexByte(all[end:], 0)
+		if i < 0 {
+			return string(all)
+		}
+		end += i + 1
+	}
+	return string(all[:end])
+}
 
 // TickRate is how many of proc_taskinfo's time units are in a second.
 //
@@ -155,32 +201,34 @@ func TickRate() int {
 //ergo:wait none
 func Holding(pid int) string {
 	const vnode, pathAt = 1, 152
-	var out strings.Builder
+	asks.Lock()
+	defer asks.Unlock()
+	asks.held = asks.held[:0]
 	add := func(b []byte) {
-		if i := strings.IndexByte(string(b), 0); i > 0 {
-			out.Write(b[:i+1])
+		if i := bytes.IndexByte(b, 0); i > 0 {
+			asks.held = append(asks.held, b[:i+1]...)
 		}
 	}
-	var cwd [2352]byte
-	if procInfo(2, pid, 9, 0, cwd[:]) == len(cwd) {
+	if cwd := asks.path[:2352]; procInfo(2, pid, 9, 0, cwd) == len(cwd) {
 		add(cwd[pathAt:1176])
 	}
-	var program [4096]byte
-	if procInfo(2, pid, 11, 0, program[:len(program)-1]) >= 0 {
-		add(program[:])
+	asks.path[0], asks.path[len(asks.path)-1] = 0, 0
+	procInfo(2, pid, 11, 0, asks.path[:len(asks.path)-1])
+	add(asks.path[:])
+	if asks.files == nil {
+		asks.files = make([]byte, 8*256)
 	}
-	fds := make([]byte, 8*256)
-	n := procInfo(2, pid, 1, 0, fds)
-	for n == len(fds) && len(fds) < 1<<22 {
-		fds = make([]byte, 4*len(fds))
-		n = procInfo(2, pid, 1, 0, fds)
+	n := procInfo(2, pid, 1, 0, asks.files)
+	for n == len(asks.files) && len(asks.files) < 1<<22 {
+		asks.files = make([]byte, 4*len(asks.files))
+		n = procInfo(2, pid, 1, 0, asks.files)
 	}
-	var file [1200]byte
+	file := asks.path[:1200]
 	for i := 0; i+8 <= n; i += 8 {
-		fd, kind := binary.LittleEndian.Uint32(fds[i:]), binary.LittleEndian.Uint32(fds[i+4:])
-		if kind == vnode && procInfo(3, pid, 2, int(fd), file[:]) == len(file) {
+		fd, kind := binary.LittleEndian.Uint32(asks.files[i:]), binary.LittleEndian.Uint32(asks.files[i+4:])
+		if kind == vnode && procInfo(3, pid, 2, int(fd), file) == len(file) {
 			add(file[24+pathAt:])
 		}
 	}
-	return out.String()
+	return string(asks.held)
 }

@@ -30,8 +30,9 @@ shared bytes, clone family and its size, and `Tally` over a set of folders),
 `darwin.Files` and `darwin/kernel.Owned` name nothing of reclaim. The shape is
 `fs.Owns.ReadOwnership`'s with two fields more, `Family` and `Refs`: without them
 a caller cannot tell a clone whose family is all inside a folder from one that
-is not. The Go body is one `getattrlist` per file (FSOPT_ATTR_CMN_EXTENDED,
-private size, clone id, clone count). Blocks APFS set aside past the end of a
+is not. A file alone is one `getattrlist` (`kernel.Owned`: FSOPT_ATTR_CMN_EXTENDED,
+private size, clone id, clone count), a folder one `getattrlistbulk` (`kernel.Folder`,
+below). Blocks APFS set aside past the end of a
 file it saw growing are neither private nor shared; they are counted as the
 file's. `Unmeasured` is said only when the kernel returns no private size.
 
@@ -183,15 +184,24 @@ reason; `decl` could take a receiver (`A.Put`).
 
 ## Own bytes of a folder in one call on macOS
 
-`darwin.Files` asks `getattrlist` for each file, about 15 microseconds each:
-200,000 files are 3.4 s of CPU, against 0.45 s without it.
-`getattrlistbulk` answers for a folder's entries at once, with the same
-attributes. In std it would be the body of a page read that also gives own bytes.
+std reads a folder in one call and then asks for each file for its own bytes: about
+23,000 instructions a file, listing included (`bench/rows/own-bytes-one-by-one`). Asked for its private size in
+`getattrlistbulk`, the system computes it for every file, which costs as much as the
+calls it saves. Its flags cost nothing: `EF_MAY_SHARE_BLOCKS` is not set on a
+file that shares none, and `EF_SHARES_ALL_BLOCKS` is set on one that has no byte of its
+own, so the private size is asked only of a clone written to since.
+
+**Filled here, ready to lift.** `darwin/kernel.Folder` and `darwin.FolderOf`: the plain
+files of a folder summed, its folders and the files that share blocks one by one.
+`Clones.ReadFolder` is the contract, `clones.Summed` the same answer over `fs.Pages`.
+Two cases ask each file: a compressed one, whose private size follows no flag, and a
+volume with a snapshot, whose blocks are not the file's own and whose files say nothing of it.
 
 ## A page of a macOS folder reads the whole folder
 
 `fs.Pages.ReadDirPage` lists the whole folder for each page there, so reading a
-folder of N entries by pages of P costs N * N / P. `getattrlistbulk` keeps a place in the folder.
+folder of N entries by pages of P costs N * N / P (`bench/rows/folder-by-pages`).
+`getattrlistbulk` keeps a place in the folder.
 
 ## What a process holds, on Linux
 

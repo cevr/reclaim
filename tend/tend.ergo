@@ -163,8 +163,8 @@ func Stop(_ noStop, _ reclaim.Candidate) reclaim.Outcome { reclaim.Skipped{Why: 
 func tendOn(h memory.Home, text string, now int, free int, dryRun bool) Tended fails NoGauge | NoHost {
 	let setup = reclaim.SampleSetup(text)
 	let guard = reclaim.PlanOf(setup, reclaim.Usual(), now).Guard
-	let unlinks = disk.NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk), h.Held, h.Disk, guard)
-	let made = service.New(setup, service.Providers{Pages: h.Disk, Owns: clones.NewExtents(h.Disk), Held: h.Held, Tools: h.Tools, System: h.Table, Volumes: h.Table, Links: reclaim.LinksOf(h), Plans: planfile.NewStore(h.Disk, h.Disk, "/state/plans"), Remover: unlinks, Stopper: noStop, Gauge: noGauge, Clock: time.NewManual(int64(now))})
+	let unlinks = disk.NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk, h.Disk), h.Held, h.Disk, guard)
+	let made = service.New(setup, service.Providers{Pages: h.Disk, Owns: clones.NewExtents(h.Disk, h.Disk), Held: h.Held, Tools: h.Tools, System: h.Table, Volumes: h.Table, Links: reclaim.LinksOf(h), Plans: planfile.NewStore(h.Disk, h.Disk, "/state/plans"), Remover: unlinks, Stopper: noStop, Gauge: noGauge, Clock: time.NewManual(int64(now))})
 	try Run(setup.Config.Tend, sampleGauge{bytes: option.Some[int]{Value: free * (1 << 30)}}, func() service.Service { made }, now, dryRun, 0, false)
 }
 

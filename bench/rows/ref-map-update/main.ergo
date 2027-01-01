@@ -1,0 +1,22 @@
+// A memory shared by tasks: what is not in the map yet is added. The read before each Update makes the
+// map count as shared for good, so each Update copies all of it: n keys cost n * n / 2. Without the read
+// the same Updates are in place.
+
+import option
+import sync
+
+let keys = 8000
+
+func main() needs Console {
+	let seen = sync.NewRef(Map[int, int]{})
+	for i in 0..keys {
+		if seen.Get().Get(i) == option.None {
+			seen.Update(func(m Map[int, int]) Map[int, int] {
+				let mut next = m
+				next[i] = i
+				next
+			})
+		}
+	}
+	Console.Println("\(seen.Get().Len())")
+}

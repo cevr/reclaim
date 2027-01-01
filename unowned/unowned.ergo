@@ -188,7 +188,7 @@ law OnlyTheUnownedStop(text string, kind uint8) {
 	}
 	let table = mortal{base: made, disk: h.Disk, deaf: k == 4}
 	let g = reclaim.SampleMac("/Users/u", "/private/tmp", 0).Guard
-	let own = clones.NewExtents(h.Disk)
+	let own = clones.NewExtents(h.Disk, h.Disk)
 	let path = reclaim.NewPath(dir) catch {
 	case reclaim.BadPath:
 		return false

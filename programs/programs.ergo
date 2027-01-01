@@ -5,7 +5,6 @@ import exec
 import github.com/cevr/reclaim/memory
 import github.com/cevr/reclaim/reclaim
 import slices
-import strings
 
 // asked are the programs the tool asks, waits with, schedules itself by or
 // stops a process with. The tools of the caches come from the catalog.
@@ -21,7 +20,7 @@ func Names() []string {
 			out = out.Append(name)
 		}
 	}
-	slices.SortFunc(out, strings.Compare)
+	slices.Sort(out)
 }
 
 func commandOf(h reclaim.How) string {

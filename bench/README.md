@@ -48,7 +48,9 @@ judged by the best. The widest is the peak of `survey-clones`, 21% over its midd
 limits are all within 1%.
 
 `bun bench/check.ts --set=16` tightens the limits after a gain (about an hour). It never raises one:
-a limit that must rise is deleted by hand, in a commit that says why.
+a limit that must rise is deleted by hand, in a commit that says why. `--quiet` leaves the busy processes
+out, where the Mac must stay quiet; today's limits were set so, and each command
+keeps the tightest instruction limit any of those runs gave, so a loaded Mac may need the extra series.
 
 The counts are of the Mac model that `budgets.json` names. On another, CI's included, the Law holds the
 size alone, and says so; on Linux it does not run.

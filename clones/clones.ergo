@@ -8,8 +8,11 @@
 import filepath
 import fs
 import fstest
+import maps
 import option
+import slices
 import strings
+import sync
 
 // Owned is one file's bytes: Allocated to it, of which Shared are also
 // other files', as Method measured them; the clone family the shared
@@ -23,17 +26,58 @@ type Owned {
 	Refs      int,
 }
 
-// Clones reads, for one path without following a link, what it owns.
+// Clones reads, without following a link, what one path owns, and a whole
+// folder's at once: a folder of plain files costs its sum, not a record a file.
 type Clones {
 	ReadOwned(path string) Owned fails fs.NotFound | fs.Denied | fs.Failed,
+	ReadFolder(path string, ask Ask) Folder fails fs.NotFound | fs.Denied | fs.Failed,
 }
+
+// Ask is what a reading of a folder must say: with Own what each file shares,
+// and by name each child of Watch or that starts with one of Prefixes.
+type Ask { Own bool, Watch []string, Prefixes []string }
+
+// Nothing asks for the folder's own folders and its sums.
+func Nothing() Ask { Ask{Own: false, Watch: []string{}, Prefixes: []string{}} }
+
+// Each asks for every child by name, and with own for what each shares.
+func Each(own bool) Ask { Ask{Own: own, Watch: []string{}, Prefixes: []string{""}} }
+
+// Folder is what one folder holds. Its plain files (one link, no clone
+// family, a name not asked for, on Device) are summed: Files of them,
+// Allocated bytes and the Own ones no other file shares, all of them Measured
+// or not. Kids, as the provider lists them (a Mac by name), are its folders, the children asked for and any on
+// another device; Tied, which have no name here, are the files whose bytes
+// depend on others. Newest and NewestFile are the last change (Unix seconds)
+// of a child that is no folder and of a regular file, NoTime of none.
+type Folder {
+	Kids       []Kid,
+	Tied       []Kid,
+	Files      int,
+	Allocated  int,
+	Own        int,
+	Device     uint64,
+	Measured   bool,
+	Newest     int,
+	NewestFile int,
+}
+
+// NoTime is before every time.
+let NoTime = -4611686018427387904
+
+// Empty is a folder that holds nothing.
+func Empty() Folder { Folder{Kids: []Kid{}, Tied: []Kid{}, Files: 0, Allocated: 0, Own: 0, Device: uint64(0), Measured: true, Newest: NoTime, NewestFile: NoTime} }
+
+// Kid is one child of a folder, Changed in Unix seconds. Owned is ReadOwned's
+// answer of a file when Own was asked for, and else its Allocated bytes.
+type Kid { Name string, Kind fs.EntryKind, Allocated int, Changed int, Links int, ID fs.FileID, Owned Owned }
 
 // Extents is the Clones of a file system std can measure (an extent map):
 // it says how much is shared and not with whom, so every family is of 1.
-type Extents { owns fs.Owns } implements Clones
+type Extents { pages fs.Pages, owns fs.Owns } implements Clones
 
-// NewExtents is the Clones over owns.
-func NewExtents(owns fs.Owns) Extents { Extents{owns: owns} }
+// NewExtents is the Clones of the file system pages lists and owns measures.
+func NewExtents(pages fs.Pages, owns fs.Owns) Extents { Extents{pages: pages, owns: owns} }
 
 // ReadOwned is the path's fs.Ownership, in a family of 1.
 func ReadOwned(x Extents, path string) Owned fails fs.NotFound | fs.Denied | fs.Failed {
@@ -41,18 +85,144 @@ func ReadOwned(x Extents, path string) Owned fails fs.NotFound | fs.Denied | fs.
 	Owned{Allocated: o.Allocated, Shared: o.Shared, Method: o.Method, Family: uint64(0), Refs: 1}
 }
 
+// ReadFolder reads the folder a page at a time.
+func ReadFolder(x Extents, path string, ask Ask) Folder fails fs.NotFound | fs.Denied | fs.Failed {
+	with context { fs.Pages: x.pages, Clones: x } {
+		try Summed(path, ask)
+	}
+}
+
+// pageLimit is how many children of one folder are held at once.
+let pageLimit = 1024
+
+// Summed is ReadFolder by fs.Pages and a ReadOwned of each file.
+func Summed(path string, ask Ask) Folder fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | Clones {
+	let mut out = Empty()
+	let mut from = fs.DirStart()
+	let mut more = true
+	for more {
+		let page = try fs.Pages.ReadDirPage(path, from, pageLimit)
+		for c in page.Children {
+			add(path, c, ask, &out)
+		}
+		match page.Next {
+		case option.Some[fs.DirCursor] as next:
+			from = next.Value
+		case option.None:
+			more = false
+		}
+	}
+	out
+}
+
+func add(dir string, c fs.DirChild, ask Ask, out mut Folder) needs Clones {
+	let e = c.Entry
+	let changed = int(e.ModTime.UnixSeconds())
+	let mut named = slices.Contains(ask.Watch, c.Name) || slices.Any(ask.Prefixes, func(p string) bool { strings.HasPrefix(c.Name, p) })
+	match e.Kind {
+	case fs.DirEntry:
+		named = true
+	case fs.FileEntry:
+		out.Newest = latest(out.Newest, changed)
+		out.NewestFile = latest(out.NewestFile, changed)
+	case fs.SymlinkEntry, fs.OtherEntry:
+		out.Newest = latest(out.Newest, changed)
+	}
+	if !named && out.Files == 0 {
+		out.Device = fs.Dev(e.ID)
+	}
+	let o = ownOf(filepath.Join([]string{dir, c.Name}), e.Kind, e.AllocatedBytes, ask.Own)
+	let kid = Kid{Name: c.Name, Kind: e.Kind, Allocated: e.AllocatedBytes, Changed: changed, Links: e.Nlink, ID: e.ID, Owned: o}
+	if named || fs.Dev(e.ID) != out.Device {
+		out.Kids = out.Kids.Append(kid)
+		return
+	}
+	if e.Nlink > 1 || o.Refs > 1 {
+		out.Tied = out.Tied.Append(Kid{..kid, Name: ""})
+		return
+	}
+	out.Measured = out.Measured && o.Method == fs.Extents
+	out.Files = out.Files + 1
+	out.Allocated = out.Allocated + e.AllocatedBytes
+	out.Own = out.Own + o.Allocated - o.Shared
+}
+
+func latest(a int, b int) int { if b > a { b } else { a } }
+
+// ownOf is what the child at path, of kind kind, owns of its allocated bytes:
+// Unmeasured when it cannot be read, and all of them unless it is a file whose
+// own bytes were asked for.
+func ownOf(path string, kind fs.EntryKind, allocated int, own bool) Owned needs Clones {
+	let whole = Owned{Allocated: allocated, Shared: 0, Method: fs.Extents, Family: uint64(0), Refs: 1}
+	if !own || kind != fs.FileEntry || allocated == 0 {
+		return whole
+	}
+	let o = Clones.ReadOwned(path) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return Owned{..whole, Method: fs.Unmeasured}
+	}
+	match o.Method {
+	case fs.Unmeasured:
+		Owned{..whole, Method: fs.Unmeasured}
+	case fs.Extents:
+		o
+	}
+}
+
+// Remembered answers a folder read before without reading it again. It is for
+// one survey: what it remembers is not the disk's any more once that is over.
+// What it has seen is in shards, by the hash of the path: readers wait for each
+// other less, and a new folder copies no more than its own shard.
+type Remembered { over Clones, all Ask, seen []sync.Ref[Map[string, Folder]] } implements Clones
+
+let shards = 1024
+
+// Remember is over, asked of every folder for Own and for each child of watch
+// and prefixes, so that one reading answers whoever asks for some of them.
+func Remember(over Clones, watch []string, prefixes []string) Remembered {
+	let mut seen = []sync.Ref[Map[string, Folder]]{}
+	for _ in 0..shards {
+		seen = seen.Append(sync.NewRef(Map[string, Folder]{}))
+	}
+	Remembered{over: over, all: Ask{Own: true, Watch: watch, Prefixes: prefixes}, seen: seen}
+}
+
+// ReadOwned is over's, asked each time.
+func ReadOwned(r Remembered, path string) Owned fails fs.NotFound | fs.Denied | fs.Failed { try r.over.ReadOwned(path) }
+
+// ReadFolder is the folder as it was first read, or over's.
+func ReadFolder(r Remembered, path string, ask Ask) Folder fails fs.NotFound | fs.Denied | fs.Failed {
+	if !within(ask.Watch, r.all.Watch) || !within(ask.Prefixes, r.all.Prefixes) {
+		return try r.over.ReadFolder(path, ask)
+	}
+	let shard = r.seen[int(maps.Hash(path)%uint64(shards))]
+	match shard.Get().Get(path) {
+	case option.Some[Folder] as met:
+		met.Value
+	case option.None:
+		let now = try r.over.ReadFolder(path, r.all)
+		shard.Update(func(seen Map[string, Folder]) Map[string, Folder] {
+			let mut next = seen
+			next[path] = now
+			next
+		})
+		now
+	}
+}
+
+func within(some []string, all []string) bool { slices.All(some, func(s string) bool { slices.Contains(all, s) }) }
+
 // Options configures Tally as fs.TallyOptions does fs.TallyTree.
 type Options {
 	Exclusive    bool,
 	Stop         []string,
 	StopPrefixes []string,
 	StopFiles    []string,
-	PageLimit    int,
 }
 
 // Everything measures own bytes and stops nowhere.
 func Everything() Options {
-	Options{Exclusive: true, Stop: []string{}, StopPrefixes: []string{}, StopFiles: []string{}, PageLimit: 1024}
+	Options{Exclusive: true, Stop: []string{}, StopPrefixes: []string{}, StopFiles: []string{}}
 }
 
 // Tallied is what Tally counted: Allocated bytes (a file with several
@@ -79,15 +249,15 @@ type linked { seen int, links int, own int }
 
 type tally { sum Tallied, families Map[uint64, family], links Map[fs.FileID, linked] }
 
-type pending { dir string, dev uint64, from fs.DirCursor }
+type pending { dir string, dev uint64 }
 
 // Tally sums the trees at roots together, each on its own root's file
 // system and never following a link. A clone family's shared bytes count
 // once, and only when every file of it is under the roots; a file's bytes
-// count only when every hard link to it is. It holds one page of children,
+// count only when every hard link to it is. It holds the sums of one folder,
 // the folders still to read, and the families and links met.
 func Tally(roots []string, o Options) Tallied fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | Clones {
-	let limit = if o.PageLimit < 1 { 1 } else { o.PageLimit }
+	let ask = Ask{Own: o.Exclusive, Watch: o.Stop.Concat(o.StopFiles), Prefixes: o.StopPrefixes}
 	let mut t = tally{sum: Tallied{Allocated: 0, Own: 0, Measured: o.Exclusive, Files: 0, Dirs: 0, Unreadable: 0, Stopped: option.None}, families: Map[uint64, family]{}, links: Map[fs.FileID, linked]{}}
 	let mut stack = []pending{}
 	for root in roots {
@@ -96,88 +266,71 @@ func Tally(roots []string, o Options) Tallied fails fs.NotFound | fs.Denied | fs
 		case fs.DirEntry:
 			t.sum.Allocated = t.sum.Allocated + top.AllocatedBytes
 			t.sum.Own = t.sum.Own + top.AllocatedBytes
-			stack = stack.Append(pending{dir: root, dev: fs.Dev(top.ID), from: fs.DirStart()})
+			stack = stack.Append(pending{dir: root, dev: fs.Dev(top.ID)})
 		case fs.FileEntry, fs.SymlinkEntry, fs.OtherEntry:
-			count(root, top, &t)
+			tie(Kid{Name: "", Kind: top.Kind, Allocated: top.AllocatedBytes, Changed: 0, Links: top.Nlink, ID: top.ID, Owned: ownOf(root, top.Kind, top.AllocatedBytes, o.Exclusive)}, &t)
 		}
 	}
 	for stack.Len() > 0 {
 		let at = stack[stack.Len()-1]
 		stack = stack[0 : stack.Len()-1]
-		let page = fs.Pages.ReadDirPage(at.dir, at.from, limit) catch {
+		let here = Clones.ReadFolder(at.dir, ask) catch {
 		case fs.NotFound, fs.Denied, fs.Failed:
 			t.sum.Unreadable = t.sum.Unreadable + 1
 			continue
 		}
-		match page.Next {
-		case option.Some[fs.DirCursor] as next:
-			stack = stack.Append(pending{..at, from: next.Value})
-		case option.None:
+		if here.Files > 0 && here.Device == at.dev {
+			t.sum.Files = t.sum.Files + here.Files
+			t.sum.Allocated = t.sum.Allocated + here.Allocated
+			t.sum.Own = t.sum.Own + here.Own
 		}
-		for c in page.Children {
-			let path = filepath.Join([]string{at.dir, c.Name})
-			if stops(o, c.Name, c.Entry.Kind) {
-				t.sum.Stopped = option.Some[string]{Value: path}
+		t.sum.Measured = t.sum.Measured && here.Measured
+		for f in here.Tied {
+			if fs.Dev(f.ID) == at.dev {
+				tie(f, &t)
+			}
+		}
+		for c in here.Kids {
+			if stops(o, c.Name, c.Kind) {
+				t.sum.Stopped = option.Some[string]{Value: filepath.Join([]string{at.dir, c.Name})}
 				return finished(t)
 			}
-			if fs.Dev(c.Entry.ID) != at.dev {
+			if fs.Dev(c.ID) != at.dev {
 				continue
 			}
-			match c.Entry.Kind {
+			match c.Kind {
 			case fs.DirEntry:
 				t.sum.Dirs = t.sum.Dirs + 1
-				t.sum.Allocated = t.sum.Allocated + c.Entry.AllocatedBytes
-				t.sum.Own = t.sum.Own + c.Entry.AllocatedBytes
-				stack = stack.Append(pending{dir: path, dev: at.dev, from: fs.DirStart()})
+				t.sum.Allocated = t.sum.Allocated + c.Allocated
+				t.sum.Own = t.sum.Own + c.Allocated
+				stack = stack.Append(pending{dir: filepath.Join([]string{at.dir, c.Name}), dev: at.dev})
 			case fs.FileEntry, fs.SymlinkEntry, fs.OtherEntry:
-				count(path, c.Entry, &t)
+				tie(c, &t)
 			}
 		}
 	}
 	finished(t)
 }
 
-// count adds the file at path to t: its own bytes now when it has one link,
-// else once its last link is met.
-func count(path string, e fs.Entry, t mut tally) needs Clones {
-	if e.Nlink > 1 {
-		match t.links.Get(e.ID) {
+// tie adds one file to t: its own bytes now when it has one link, else once its
+// last link is met; the bytes it shares are kept with its family. A file that
+// cannot be measured makes the whole tally unmeasured.
+func tie(f Kid, t mut tally) {
+	let o = f.Owned
+	t.sum.Measured = t.sum.Measured && o.Method == fs.Extents
+	if f.Links > 1 {
+		match t.links.Get(f.ID) {
 		case option.Some[linked] as met:
-			t.links[e.ID] = linked{..met.Value, seen: met.Value.seen + 1}
+			t.links[f.ID] = linked{..met.Value, seen: met.Value.seen + 1}
 			return
 		case option.None:
 		}
+		t.links[f.ID] = linked{seen: 1, links: f.Links, own: o.Allocated - o.Shared}
+	} else {
+		t.sum.Own = t.sum.Own + o.Allocated - o.Shared
 	}
 	t.sum.Files = t.sum.Files + 1
-	t.sum.Allocated = t.sum.Allocated + e.AllocatedBytes
-	let own = match e.Kind {
-	case fs.FileEntry:
-		if t.sum.Measured && e.AllocatedBytes > 0 { ownOf(path, e.AllocatedBytes, t) } else { e.AllocatedBytes }
-	case fs.DirEntry, fs.SymlinkEntry, fs.OtherEntry:
-		e.AllocatedBytes
-	}
-	if e.Nlink > 1 {
-		t.links[e.ID] = linked{seen: 1, links: e.Nlink, own: own}
-	} else {
-		t.sum.Own = t.sum.Own + own
-	}
-}
-
-// ownOf is the bytes of the file at path no other file shares; the ones it
-// shares are kept with its family. A file that cannot be measured makes the
-// whole tally unmeasured.
-func ownOf(path string, allocated int, t mut tally) int needs Clones {
-	let o = Clones.ReadOwned(path) catch {
-	case fs.NotFound, fs.Denied, fs.Failed:
-		t.sum.Measured = false
-		return allocated
-	}
-	match o.Method {
-	case fs.Unmeasured:
-		t.sum.Measured = false
-		return allocated
-	case fs.Extents:
-	}
+	t.sum.Allocated = t.sum.Allocated + f.Allocated
 	if o.Refs > 1 {
 		t.families[o.Family] = match t.families.Get(o.Family) {
 		case option.Some[family] as met:
@@ -186,7 +339,6 @@ func ownOf(path string, allocated int, t mut tally) int needs Clones {
 			family{seen: 1, refs: o.Refs, shared: o.Shared}
 		}
 	}
-	o.Allocated - o.Shared
 }
 
 // finished is t's sum with the shared bytes of every whole family and the
@@ -246,6 +398,62 @@ func ReadOwned(p planted, path string) Owned fails fs.NotFound | fs.Denied | fs.
 	case option.None:
 		Owned{Allocated: e.AllocatedBytes, Shared: 0, Method: fs.Extents, Family: uint64(0), Refs: 1}
 	}
+}
+
+func ReadFolder(p planted, path string, ask Ask) Folder fails fs.NotFound | fs.Denied | fs.Failed {
+	with context { fs.Pages: p.disk, Clones: p } {
+		try Summed(path, ask)
+	}
+}
+
+// RememberedIsWhatWasRead: a remembered folder answers for the same names and
+// for fewer, with what was there when it was first read, and a name it was not
+// told of is asked of the disk.
+law RememberedIsWhatWasRead(text string, hidden bool) {
+	let disk = fstest.NewMemory()
+	disk.MkdirAll("/d/sub") catch {
+	case fs.Denied, fs.Failed:
+		return false
+	}
+	let name = if hidden { ".env.local" } else { "credentials" }
+	for n in []string{"plain", name, "late"} {
+		disk.WriteFile("/d/"+n, text+"x") catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			return false
+		}
+	}
+	let all = Ask{Own: true, Watch: []string{"credentials"}, Prefixes: []string{".env."}}
+	let real = NewExtents(disk, disk)
+	let kept = Remember(real, all.Watch, all.Prefixes)
+	let first = kept.ReadFolder("/d", Nothing()) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return false
+	}
+	let whole = kept.ReadFolder("/d", all) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return false
+	}
+	let want = real.ReadFolder("/d", all) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return false
+	}
+	disk.WriteFile("/d/new", text) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return false
+	}
+	let again = kept.ReadFolder("/d", Nothing()) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return false
+	}
+	let other = kept.ReadFolder("/d", Ask{..Nothing(), Watch: []string{"late"}}) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		return false
+	}
+	let mut names = []string{}
+	for k in other.Kids {
+		names = names.Append(k.Name)
+	}
+	first == want && whole == want && whole.Kids.Len() == 2 && whole.Files == 2 && again == whole && names == []string{"late", "sub"} && other.Files == 3
 }
 
 // FamilyCountsOnceWhenWhole: of a family of refs clones, inside of them in
@@ -308,10 +516,8 @@ law LinkedFileCountsWhenWhole(seen int, outside int, text string) {
 		return false
 	}
 	let mut t = tally{sum: Tallied{Allocated: 0, Own: 0, Measured: true, Files: 0, Dirs: 0, Unreadable: 0, Stopped: option.None}, families: Map[uint64, family]{}, links: Map[fs.FileID, linked]{}}
-	with context { Clones: planted{disk: disk, owned: Map[string, Owned]{}} } {
-		for _ in 0..ins {
-			count("/f", fs.Entry{..e, Nlink: ins + outs}, &t)
-		}
+	for _ in 0..ins {
+		tie(Kid{Name: "f", Kind: e.Kind, Allocated: e.AllocatedBytes, Changed: 0, Links: ins + outs, ID: e.ID, Owned: Owned{Allocated: e.AllocatedBytes, Shared: 0, Method: fs.Extents, Family: uint64(0), Refs: 1}}, &t)
 	}
 	let sum = finished(t)
 	sum.Files == 1 && sum.Allocated == e.AllocatedBytes && sum.Own == (if outs == 0 { e.AllocatedBytes } else { 0 })

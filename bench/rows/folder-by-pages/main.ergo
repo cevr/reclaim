@@ -1,0 +1,25 @@
+// A folder is read by pages of 256: on a Mac each page reads and sorts the whole folder again, so n
+// entries cost n * n / 256. The folder is the working one.
+
+import fs
+import option
+
+func main() needs Ambient | Console {
+	let disk = fs.NewHost()
+	let mut from = fs.DirStart()
+	let mut met = 0
+	for true {
+		let page = disk.ReadDirPage(".", from, 256) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			return
+		}
+		met = met + page.Children.Len()
+		match page.Next {
+		case option.Some[fs.DirCursor] as next:
+			from = next.Value
+		case option.None:
+			break
+		}
+	}
+	Console.Println("\(met)")
+}

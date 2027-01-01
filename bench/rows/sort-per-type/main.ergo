@@ -1,0 +1,13 @@
+// Two lists of two types are sorted: each type links a whole sort of its own.
+
+import slices
+import strings
+
+type One { Name string, At int, Size int, Kind int }
+type Two { Name string, At int, Size int, Kind int, Owner string }
+
+func main() needs Console {
+	let ones = slices.SortFunc([]One{One{Name: "b", At: 1, Size: 1, Kind: 1}, One{Name: "a", At: 2, Size: 1, Kind: 1}}, func(a One, b One) int { strings.Compare(a.Name, b.Name) })
+	let twos = slices.SortFunc([]Two{Two{Name: "b", At: 1, Size: 1, Kind: 1, Owner: "x"}, Two{Name: "a", At: 2, Size: 1, Kind: 1, Owner: "y"}}, func(a Two, b Two) int { strings.Compare(a.Name, b.Name) })
+	Console.Println(ones[0].Name + twos[0].Name)
+}

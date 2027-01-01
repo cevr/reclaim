@@ -210,6 +210,15 @@ func SurveyPlan(setup Setup, ask SurveyAsk, now int) Report fails PlanFailed nee
 	r
 }
 
+// Once is over for one survey of setup's. A folder of a Mac that several rules
+// ask about is then read once, with every name the guard may ask for.
+func Once(setup Setup, over clones.Clones) clones.Clones {
+	if !setup.Mac {
+		return over
+	}
+	clones.Remember(over, PlanOf(setup, Usual(), 0).Guard.names, []string{".env."})
+}
+
 // ApplyPlan applies the saved plan ask names, with the bound Remover and
 // Stopper (the dry ones for a dry run): it never prompts, and fails typed
 // when the ask removes without consent, names an unknown or stale plan,

@@ -5,6 +5,7 @@
 //     --only=COMMAND,...               these commands alone, and no place test
 //   bun bench/check.ts --set=16        measures 16 series, every second one beside 12 busy processes, and
 //                                      tightens budgets.json to them; it raises no limit
+//     --quiet                          beside none, on a Mac whose owner asks for quiet
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { cpus } from "node:os";
 import { join } from "node:path";
@@ -84,11 +85,12 @@ const set = async (times: number, before: Budgets | undefined) => {
   const seen: Record<string, Reading[]> = Object.fromEntries(names.map((n) => [n, []]));
   for (let i = 0; i < times; i++) {
     if (i > 0) b.renew();
-    const rest = i % 2 ? keepBusy(LOAD) : () => {};
+    const loaded = i % 2 === 1 && !process.argv.includes("--quiet");
+    const rest = loaded ? keepBusy(LOAD) : () => {};
     for (const name of names) {
       const r = await series(b, name);
       seen[name]!.push(r);
-      console.log(`${i + 1}/${times}${i % 2 ? " loaded" : ""} ${name}: ${HELD.map((m) => r[m]).join(" ")}`);
+      console.log(`${i + 1}/${times}${loaded ? " loaded" : ""} ${name}: ${HELD.map((m) => r[m]).join(" ")}`);
     }
     rest();
   }

@@ -195,7 +195,7 @@ func Now(c at) time.Time { time.Unix(int64(c.Sec), 0) }
 func Elapsed(c at, t time.Time) duration { c.Now().Sub(t) }
 
 func over(h memory.Home, held holds.Holds, g reclaim.Guard, now int) Remover {
-	NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk), held, h.Disk, moves.Memory{Disk: h.Disk}, g, at{Sec: now})
+	NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk, h.Disk), held, h.Disk, moves.Memory{Disk: h.Disk}, g, at{Sec: now})
 }
 
 func readOf(h memory.Home, path string) string {

@@ -92,15 +92,11 @@ func item(c MacCache, paths []Path) found {
 	found{cache: c, paths: paths, busy: "", idle: -1, given: option.None, min: -1, linked: false}
 }
 
-// surveyMac adds a Mac's items to out. It asks the process tables once:
+// surveyMac adds a Mac's items to out, with procs the processes that run:
 // when what processes hold cannot be read, that is a problem of the survey,
 // and no item is said to be free of holders.
-func surveyMac(plan Plan, m MacPlan, holders Holders, out mut Surveyed) needs fs.Pages | clones.Clones | host.System | host.Volumes | Links | holds.Holds | tools.Tools {
+func surveyMac(plan Plan, m MacPlan, holders Holders, procs []host.Process, out mut Surveyed) needs fs.Pages | clones.Clones | host.Volumes | Links | tools.Tools {
 	let held = holders.Held
-	let procs = host.System.Processes() catch {
-	case host.Unavailable, host.Malformed:
-		[]host.Process{}
-	}
 	let mut lines = []string{}
 	for p in procs {
 		lines = lines.Append(strings.Join(p.Cmdline, " "))
@@ -129,7 +125,10 @@ func surveyMac(plan Plan, m MacPlan, holders Holders, out mut Surveyed) needs fs
 // sizeAll sizes items, a few at once, and adds them to out.
 func sizeAll(plan Plan, items []found, m MacPlan, holders Holders, out mut Surveyed) needs fs.Pages | clones.Clones | host.Volumes | Links {
 	let (held, unread) = (holders.Held, holders.Unread)
-	let sized = tasks.Transform(items, if m.Jobs < 1 { 1 } else { m.Jobs }, func(f found) Surveyed { surveyFound(plan, found{..f, min: if f.min < 0 { m.Least } else { f.min }}, held, unread) })
+	let sized = tasks.Transform(upTo(items.Len()), if m.Jobs < 1 { 1 } else { m.Jobs }, func(i int) Surveyed {
+		let f = items[i]
+		surveyFound(plan, found{..f, min: if f.min < 0 { m.Least } else { f.min }}, held, unread)
+	})
 	for s in sized {
 		out.Candidates = out.Candidates.Concat(s.Candidates)
 		out.Refused = out.Refused.Concat(s.Refused)
@@ -401,14 +400,28 @@ func isLink(e fs.Entry) bool {
 
 func under(dir string, name string) string { if dir == "/" { "/" + name } else { dir + "/" + name } }
 
-func folders(dir string) []string needs fs.Pages {
+// foldersOf is the names of l's folders.
+func foldersOf(l clones.Folder) []string {
 	let mut out = []string{}
-	for c in kids(dir) {
-		if isDir(c.Entry) {
+	for c in l.Kids {
+		if c.Kind == fs.DirEntry {
 			out = out.Append(c.Name)
 		}
 	}
 	out
+}
+
+func folders(dir string) []string needs clones.Clones { foldersOf(look(dir)) }
+
+// look is the folder at dir in one reading, empty when it cannot be read.
+func look(dir string) clones.Folder needs clones.Clones { lookFor(dir, clones.Nothing()) }
+
+// lookFor is look with what ask wants said.
+func lookFor(dir string, ask clones.Ask) clones.Folder needs clones.Clones {
+	clones.Clones.ReadFolder(dir, ask) catch {
+	case fs.NotFound, fs.Denied, fs.Failed:
+		clones.Empty()
+	}
 }
 
 // pathsOf is texts as Paths: each came from a listing below a clean path.
@@ -426,16 +439,15 @@ let heavyNames = []string{"node_modules", ".git", ".turbo", ".next", "dist", "bu
 
 // newest is the last change (Unix seconds) of a file below dir, at most
 // depth folders down.
-func newest(dir string, depth int) int needs fs.Pages {
-	let mut best = 0
-	for c in kids(dir) {
-		let at = if isDir(c.Entry) {
-			if depth > 0 && !slices.Contains(heavyNames, c.Name) { newest(under(dir, c.Name), depth-1) } else { 0 }
-		} else {
-			int(c.Entry.ModTime.UnixSeconds())
-		}
-		if at > best {
-			best = at
+func newest(dir string, depth int) int needs clones.Clones {
+	let here = look(dir)
+	let mut best = if here.Newest > 0 { here.Newest } else { 0 }
+	if depth > 0 {
+		for name in foldersOf(here) {
+			if !slices.Contains(heavyNames, name) {
+				let at = newest(under(dir, name), depth-1)
+				best = if at > best { at } else { best }
+			}
 		}
 	}
 	best
@@ -443,32 +455,32 @@ func newest(dir string, depth int) int needs fs.Pages {
 
 // touchedWithin reports whether path is a file changed less than days days
 // before now, or a folder holding one at any depth.
-func touchedWithin(path string, days int, now int) bool needs fs.Pages {
+func touchedWithin(path string, days int, now int) bool needs fs.Pages | clones.Clones {
 	let top = fs.Pages.ReadEntry(path) catch {
 	case fs.NotFound, fs.Denied, fs.Failed:
 		return false
 	}
-	touched(path, top, now-days*daySeconds)
+	match top.Kind {
+	case fs.FileEntry:
+		int(top.ModTime.UnixSeconds()) > now-days*daySeconds
+	case fs.DirEntry:
+		touchedBelow(path, now-days*daySeconds)
+	case fs.SymlinkEntry, fs.OtherEntry:
+		false
+	}
+}
+
+// touchedBelow reports whether a file below the folder at path changed after since.
+func touchedBelow(path string, since int) bool needs clones.Clones {
+	let here = look(path)
+	here.NewestFile > since || slices.Any(foldersOf(here), func(name string) bool { touchedBelow(under(path, name), since) })
 }
 
 // wroteSince reports whether anything below the folder at path that is no
 // folder, a link too, was written at since (Unix seconds) or later.
-func wroteSince(path string, since int) bool needs fs.Pages {
-	slices.Any(kids(path), func(c fs.DirChild) bool { if isDir(c.Entry) { wroteSince(under(path, c.Name), since) } else { int(c.Entry.ModTime.UnixSeconds()) >= since } })
-}
-
-func touched(path string, e fs.Entry, since int) bool needs fs.Pages {
-	if isFile(e) {
-		return int(e.ModTime.UnixSeconds()) > since
-	}
-	if isDir(e) {
-		for c in kids(path) {
-			if touched(under(path, c.Name), c.Entry, since) {
-				return true
-			}
-		}
-	}
-	false
+func wroteSince(path string, since int) bool needs clones.Clones {
+	let here = look(path)
+	here.Newest >= since || slices.Any(foldersOf(here), func(name string) bool { wroteSince(under(path, name), since) })
 }
 
 func daysSince(at int, now int) int { if at >= now { 0 } else { (now - at) / daySeconds } }
@@ -552,7 +564,7 @@ func fixedPlaces(plan Plan, lines []string, all mut pile[found]) needs fs.Pages 
 
 // ── What updates, runs and old versions leave ──
 
-func staleParts(plan Plan, m MacPlan, held []holds.Hold, procs []host.Process, all mut pile[found]) needs fs.Pages | Links {
+func staleParts(plan Plan, m MacPlan, held []holds.Hold, procs []host.Process, all mut pile[found]) needs fs.Pages | clones.Clones | Links {
 	let stale = MacCache{Rule: "", Category: "stale temp", What: "", Roots: []string{}, Tier: Regenerable, How: ByPath, Running: NotAsked, Comes: "nothing needs it again"}
 	let xcode = MacCache{..stale, Category: "xcode"}
 	let caches = plan.Home.text + "/Library/Caches"
@@ -576,17 +588,9 @@ func staleParts(plan Plan, m MacPlan, held []holds.Hold, procs []host.Process, a
 	let current = filepath.Base(resolved(plan.Home.text + "/.local/bin/claude"))
 	all.items = all.items.Append(item(MacCache{..stale, Rule: "claude-versions", What: "Old Claude Code versions (current \(current))", Comes: "the installer downloads a version again"}, pathsOf(oldVersions(versions, current))))
 	let support = plan.Home.text + "/Library/Developer/Xcode/iOS DeviceSupport"
-	let mut dated = []aged{}
-	for name in folders(support) {
-		dated = dated.Append(aged{path: under(support, name), at: modOf(under(support, name))})
-	}
-	let byAge = slices.SortFunc(dated, func(a aged, b aged) int { if a.at != b.at { a.at - b.at } else { strings.Compare(a.path, b.path) } })
-	let mut old = []string{}
-	for i, d in byAge {
-		if i < byAge.Len()-1 {
-			old = old.Append(d.path)
-		}
-	}
+	let dated = slices.Transform(folders(support), func(name string) string { under(support, name) })
+	let ages = slices.Transform(dated, func(p string) int { modOf(p) })
+	let old = butNewest(dated, func(a int, b int) int { if ages[a] != ages[b] { ages[a] - ages[b] } else { strings.Compare(dated[a], dated[b]) } })
 	all.items = all.items.Append(item(MacCache{..xcode, Rule: "device-support", What: "iOS DeviceSupport, all but the newest", Comes: "Xcode copies the symbols again when that iOS version connects"}, pathsOf(old)))
 	webviews(m, plan.Now, procs, stale, &all)
 	let mut tool = []string{}
@@ -603,7 +607,17 @@ func staleParts(plan Plan, m MacPlan, held []holds.Hold, procs []host.Process, a
 	all.items = all.items.Append(item(MacCache{..stale, Rule: "stale-temp", How: ToTrash, What: "\(m.Shared.text) entries untouched \(m.TranscriptDays)+ days (\(rest.Len()))", Tier: UserData, Comes: "it does not: agents keep work data in temp, ask whoever made it"}, pathsOf(rest)))
 }
 
-type aged { path string, at int }
+// butNewest is paths by age, without the last: older compares two by where they are.
+func butNewest(paths []string, older func(a int, b int) int) []string {
+	let order = ranked(paths.Len(), older)
+	let mut out = []string{}
+	for i, at in order {
+		if i < order.Len()-1 {
+			out = out.Append(paths[at])
+		}
+	}
+	out
+}
 
 // resolved is where the link at path leads, or path.
 func resolved(path string) string needs fs.Pages | Links {
@@ -616,7 +630,8 @@ func resolved(path string) string needs fs.Pages | Links {
 // oldVersions is every version in dir but current and the newest other. A
 // name that is no version is not one to remove.
 func oldVersions(dir string, current string) []string needs fs.Pages {
-	let mut named = []version{}
+	let mut paths = []string{}
+	let mut versions = []semver.Version{}
 	for c in kids(dir) {
 		if c.Name == current {
 			continue
@@ -625,19 +640,11 @@ func oldVersions(dir string, current string) []string needs fs.Pages {
 		case semver.Malformed:
 			continue
 		}
-		named = named.Append(version{path: under(dir, c.Name), is: v})
+		paths = paths.Append(under(dir, c.Name))
+		versions = versions.Append(v)
 	}
-	let sorted = slices.SortFunc(named, func(a version, b version) int { semver.Compare(a.is, b.is) })
-	let mut out = []string{}
-	for i, v in sorted {
-		if i < sorted.Len()-1 {
-			out = out.Append(v.path)
-		}
-	}
-	out
+	butNewest(paths, func(a int, b int) int { semver.Compare(versions[a], versions[b]) })
 }
-
-type version { path string, is semver.Version }
 
 // bigFiles adds the files below dir larger than size bytes to out.
 func bigFiles(dir string, size int, out mut pile[string]) needs fs.Pages {
@@ -742,7 +749,7 @@ func hex(text string) bool {
 
 // ── Agent files ──
 
-func agentParts(plan Plan, m MacPlan, all mut pile[found]) needs fs.Pages {
+func agentParts(plan Plan, m MacPlan, all mut pile[found]) needs fs.Pages | clones.Clones {
 	let left = MacCache{Rule: "", Category: "agent leftovers", What: "", Roots: []string{}, Tier: Regenerable, How: ByPath, Running: NotAsked, Comes: "it does not; the session's own transcript stays, so it still resumes"}
 	let aged = plan.Now - m.TranscriptDays*daySeconds
 	let cutoff = if m.KeepSince > 0 && m.KeepSince < aged { m.KeepSince } else { aged }
@@ -877,7 +884,7 @@ let afterMerge = "it does not: name it only once its work is merged; it moves to
 let riftTrash = ".trash"
 let workTrash = ".work-trash"
 
-func checkouts(dir string, depth int, hidden bool, out mut pile[checkout]) needs fs.Pages {
+func checkouts(dir string, depth int, hidden bool, out mut pile[checkout]) needs fs.Pages | clones.Clones {
 	for name in folders(dir) {
 		if slices.Contains([]string{"node_modules", ".git", riftTrash, workTrash}, name) {
 			continue
@@ -926,7 +933,7 @@ func workBase(p string) string needs fs.Pages {
 // storeTrash is a store's trash and whether work keeps it.
 type storeTrash { path string, work bool }
 
-func trashes(dir string, depth int, out mut pile[storeTrash]) needs fs.Pages {
+func trashes(dir string, depth int, out mut pile[storeTrash]) needs fs.Pages | clones.Clones {
 	for name in folders(dir) {
 		if name == "node_modules" || name == ".git" {
 			continue
@@ -951,7 +958,7 @@ func trashes(dir string, depth int, out mut pile[storeTrash]) needs fs.Pages {
 
 // buildFolders is the build output of repo that git ignores and nothing
 // wrote to for days days.
-func buildFolders(repo string, days int, now int) []string needs fs.Pages | tools.Tools {
+func buildFolders(repo string, days int, now int) []string needs fs.Pages | clones.Clones | tools.Tools {
 	let mut seen = pile[string]{items: []string{}}
 	buildBelow(repo, 6, &seen)
 	if seen.items.Len() == 0 {
@@ -966,7 +973,7 @@ func buildFolders(repo string, days int, now int) []string needs fs.Pages | tool
 	slices.Filter(seen.items, func(p string) bool { slices.Contains(said, p) && !touchedWithin(p, days, now) })
 }
 
-func buildBelow(dir string, depth int, out mut pile[string]) needs fs.Pages {
+func buildBelow(dir string, depth int, out mut pile[string]) needs fs.Pages | clones.Clones {
 	for name in folders(dir) {
 		let p = under(dir, name)
 		if slices.Contains(buildNames, name) && (name != "target" || exists(dir+"/Cargo.toml")) {
@@ -977,7 +984,7 @@ func buildBelow(dir string, depth int, out mut pile[string]) needs fs.Pages {
 	}
 }
 
-func nodeModules(dir string, depth int, out mut pile[string]) needs fs.Pages {
+func nodeModules(dir string, depth int, out mut pile[string]) needs clones.Clones {
 	for name in folders(dir) {
 		if name == "node_modules" {
 			out.items = out.items.Append(under(dir, name))
@@ -987,11 +994,21 @@ func nodeModules(dir string, depth int, out mut pile[string]) needs fs.Pages {
 	}
 }
 
-// ignoredData is the folders git ignores in repo that are neither
+// gitQuestion is what git is asked of a checkout: how a copy stands, or what a
+// project ignores. Without the first flag `git status` writes the index it refreshed.
+func gitQuestion(at checkout) []string {
+	if at.copy {
+		[]string{"git", "--no-optional-locks", "-C", at.path, "status", "--porcelain=v2", "--branch"}
+	} else {
+		[]string{"git", "-C", at.path, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"}
+	}
+}
+
+// ignoredData is, of what git said, the folders it ignores in repo that are neither
 // dependencies nor build output: renders, bundles, scratch.
-func ignoredData(repo string) []string needs tools.Tools {
+func ignoredData(repo string, said string) []string {
 	let mut out = []string{}
-	for p in strings.Split(tools.Said([]string{"git", "-C", repo, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"}), "\x00") {
+	for p in strings.Split(said, "\x00") {
 		if !strings.HasSuffix(p, "/") {
 			continue
 		}
@@ -1008,21 +1025,24 @@ func ignoredData(repo string) []string needs tools.Tools {
 
 // gitSays is a copy's branch, how many files are uncommitted and how many
 // commits its upstream lacks, for its item's text.
-func gitSays(repo string) string needs tools.Tools {
-	// Without this `git status` writes the index it refreshed.
-	let git = []string{"git", "--no-optional-locks", "-C", repo}
+func gitSays(said string) string {
 	let mut dirty = 0
-	for l in strings.Split(tools.Said(git.Concat([]string{"status", "--porcelain"})), "\n") {
-		if strings.TrimSpace(l) != "" {
+	let mut branch = "detached"
+	let mut ahead = "no upstream"
+	for l in strings.Split(said, "\n") {
+		if strings.HasPrefix(l, "# branch.head ") {
+			let name = strings.TrimPrefix(l, "# branch.head ")
+			branch = if name == "(detached)" { branch } else { name }
+		} else if strings.HasPrefix(l, "# branch.ab +") {
+			ahead = strings.Split(strings.TrimPrefix(l, "# branch.ab +"), " ")[0] + " unpushed"
+		} else if l != "" && !strings.HasPrefix(l, "# ") {
 			dirty = dirty + 1
 		}
 	}
-	let ahead = strings.TrimSpace(tools.Said(git.Concat([]string{"rev-list", "--count", "@{u}..HEAD"})))
-	let branch = strings.TrimSpace(tools.Said(git.Concat([]string{"branch", "--show-current"})))
-	"\(if branch == "" { "detached" } else { branch }), \(dirty) dirty, \(if ahead == "" { "no upstream" } else { ahead + " unpushed" })"
+	"\(branch), \(dirty) dirty, \(ahead)"
 }
 
-func codeParts(plan Plan, m MacPlan, held []holds.Hold, all mut pile[found]) needs fs.Pages | tools.Tools {
+func codeParts(plan Plan, m MacPlan, held []holds.Hold, all mut pile[found]) needs fs.Pages | clones.Clones | tools.Tools {
 	let tilde = func(p string) string { if Within(p, plan.Home.text) { "~" + strings.TrimPrefix(p, plan.Home.text) } else { p } }
 	let build = MacCache{Rule: "", Category: "", What: "", Roots: []string{}, Tier: Regenerable, How: ByPath, Running: NotAsked, Comes: ""}
 	let owners = MacCache{..build, Tier: UserData, Comes: "it does not"}
@@ -1035,6 +1055,9 @@ func codeParts(plan Plan, m MacPlan, held []holds.Hold, all mut pile[found]) nee
 		}
 		for repo in here.items {
 			repos = repos.Append(repo.path)
+		}
+		let said = atOnce(here.items.Len(), m.Jobs, func(i int) string { tools.Said(gitQuestion(here.items[i])) })
+		for i, repo in here.items {
 			let name = tilde(repo.path)
 			let head = repo.path + "/.git/logs/HEAD"
 			let log = if exists(head) { modOf(head) } else { 0 }
@@ -1042,7 +1065,7 @@ func codeParts(plan Plan, m MacPlan, held []holds.Hold, all mut pile[found]) nee
 			let idle = daysSince(if log > changed { log } else { changed }, plan.Now)
 			let busy = holds.Of(held, repo.path, true) != option.None
 			if repo.copy {
-				let what = "\(name) (\(gitSays(repo.path)))"
+				let what = "\(name) (\(gitSays(said[i])))"
 				let c = if repo.base != "" {
 					MacCache{..owners, Rule: "work-workspace", Category: "rifts", What: what, How: ByCommand{Argv: []string{"work", "rm", filepath.Base(repo.path)}, Dir: repo.base}, Comes: afterMerge + "work gc"}
 				} else if repo.rift {
@@ -1056,7 +1079,7 @@ func codeParts(plan Plan, m MacPlan, held []holds.Hold, all mut pile[found]) nee
 			if !busy {
 				all.items = all.items.Append(found{..item(MacCache{..build, Rule: "build-output", Category: "build output", What: "\(name): build output idle \(m.BuildDays)+ days", Comes: "the next build makes it again"}, pathsOf(buildFolders(repo.path, m.BuildDays, plan.Now))), idle: idle})
 			}
-			for dir in ignoredData(repo.path) {
+			for dir in ignoredData(repo.path, said[i]) {
 				all.items = all.items.Append(found{..item(MacCache{..owners, Rule: "ignored-data", Category: "ignored data", What: "\(tilde(dir)): ignored by git", How: ToTrash, Comes: "the owner puts it back from the Trash: ask what it is first"}, pathsOf([]string{dir})), idle: daysSince(newest(dir, 2), plan.Now), min: m.LeastLoose})
 			}
 			if idle >= m.IdleDays && !busy {
@@ -1085,7 +1108,7 @@ func codeParts(plan Plan, m MacPlan, held []holds.Hold, all mut pile[found]) nee
 }
 
 // looseFolders lists the folders beside the checkouts that hold none.
-func looseFolders(m MacPlan, repos []string, owners MacCache, tilde func(p string) string, now int, all mut pile[found]) needs fs.Pages {
+func looseFolders(m MacPlan, repos []string, owners MacCache, tilde func(p string) string, now int, all mut pile[found]) needs fs.Pages | clones.Clones {
 	for root in m.Roots {
 		let mut groups = []string{root.text}
 		for name in folders(root.text) {

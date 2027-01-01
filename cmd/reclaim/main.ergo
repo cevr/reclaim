@@ -283,7 +283,7 @@ func configDirs(mac bool, home string) []string needs os.Ambient {
 }
 
 // ownsOf is what reads the bytes a file of this host shares with no other.
-func ownsOf(mac bool, files fs.Host) clones.Clones needs go.Foreign { if mac { darwin.NewFiles() } else { clones.NewExtents(files) } }
+func ownsOf(mac bool, files fs.Host) clones.Clones needs go.Foreign { if mac { darwin.NewFiles() } else { clones.NewExtents(files, files) } }
 
 // linksOf is what follows this host's links.
 func linksOf(mac bool, files fs.Host) reclaim.Links needs go.Foreign { if mac { links.NewMac() } else { links.NewHost(files) } }
@@ -397,7 +397,7 @@ type hostOf { mac bool, files fs.Host, linux host.Host, table host.System, users
 
 func thisHost() hostOf needs os.Ambient | go.Foreign {
 	let files = fs.NewHost()
-	let mac = os.Current().OS == "darwin"
+	let mac = darwin.Here()
 	let linux = host.NewHost()
 	let mine = darwin.NewTable(linux)
 	hostOf{
@@ -437,7 +437,7 @@ func serviceOf(h hostOf, setup reclaim.Setup, plans string) service.Service need
 			Command:  command.NewRemover(h.whole, files, h.owns, h.held, guard),
 			Agents:   cull.NewRemover(files, files, h.owns, h.held, files, moves.NewHost(), guard, time.NewHost()),
 			Unowned:  unowned.NewRemover(h.table, signal, h.runner, files, h.owns, guard, unlinks),
-			Finished: finished.NewRemover(asks, files, guard, unlinks),
+			Finished: finished.NewRemover(asks, h.owns, guard, unlinks),
 		},
 		Stopper: signal,
 		Gauge:   if h.mac { statfs.NewDf(h.runner) } else { statfs.NewGauge(h.linux, h.linux, h.runner) },

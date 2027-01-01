@@ -51,13 +51,13 @@ func ReadFolder(_ Files, path string, ask clones.Ask) clones.Folder fails fs.Not
 func FolderOf(answer string) clones.Folder {
 	let (named, ties) = (i64(answer, 64), i64(answer, 72))
 	let mut word = 80 + 88*(named+ties)
-	let mut kids = []clones.Kid{}
+	let mut kids = slices.WithCapacity[clones.Kid](named)
 	for i in 0..named {
 		let name = text(answer, word, answer.Len()-word)
 		kids = kids.Append(kidOf(name, answer, 80+88*i))
 		word = word + name.Len() + 1
 	}
-	let mut tied = []clones.Kid{}
+	let mut tied = slices.WithCapacity[clones.Kid](ties)
 	for i in named..named+ties {
 		tied = tied.Append(kidOf("", answer, 80+88*i))
 	}

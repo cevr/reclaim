@@ -1,6 +1,7 @@
 import fs
 import github.com/cevr/reclaim/memory
 import strconv
+import slices
 import strings
 
 // Item is one candidate as an agent reads it (JSON, MCP) and as a plan
@@ -58,41 +59,72 @@ type BadPlan { Plan string, Why string }
 
 // ItemOf is c as an Item.
 func ItemOf(c Candidate) Item {
-	let base = Item{ID: c.ID, Rule: c.Rule, Kind: "", Path: "", Tier: TierName(c.Tier), How: "", Argv: []string{}, Dir: "", Part: "", Lost: []Lost{}, Action: ActionOf(c), Removable: Removable(c) && c.Note.Busy == "", Why: c.Why, Allocated: 0, Own: 0, Method: "", Files: 0, Dev: 0, Ino: 0, ModUnix: 0, Pid: 0, StartTicks: 0, Comm: "", RSS: 0, CPUTicks: 0, Cutoff: 0, Paths: []string{}, Stamp: "", Category: c.Note.Category, What: c.Note.What, Busy: c.Note.Busy, IdleDays: c.Note.IdleDays, Comes: c.Note.Comes}
-	let how = match c.How {
+	let mut it = Item{ID: c.ID, Rule: c.Rule, Kind: "", Path: "", Tier: TierName(c.Tier), How: "", Argv: []string{}, Dir: "", Part: "", Lost: []Lost{}, Action: ActionOf(c), Removable: Removable(c) && c.Note.Busy == "", Why: c.Why, Allocated: 0, Own: 0, Method: "", Files: 0, Dev: 0, Ino: 0, ModUnix: 0, Pid: 0, StartTicks: 0, Comm: "", RSS: 0, CPUTicks: 0, Cutoff: 0, Paths: []string{}, Stamp: "", Category: c.Note.Category, What: c.Note.What, Busy: c.Note.Busy, IdleDays: c.Note.IdleDays, Comes: c.Note.Comes}
+	match c.How {
 	case ByCommand as b:
-		Item{..base, How: "command", Argv: b.Argv, Dir: b.Dir}
+		it.How = "command"
+		it.Argv = b.Argv
+		it.Dir = b.Dir
 	case ByPath:
-		Item{..base, How: "path"}
+		it.How = "path"
 	case Contents:
-		Item{..base, How: "contents"}
+		it.How = "contents"
 	case Trim as t:
-		Item{..base, How: "trim", Cutoff: t.Cutoff}
+		it.How = "trim"
+		it.Cutoff = t.Cutoff
 	case ToTrash:
-		Item{..base, How: "trash"}
+		it.How = "trash"
 	case Cull as c2:
-		Item{..base, How: "cull", Cutoff: c2.Cutoff}
+		it.How = "cull"
+		it.Cutoff = c2.Cutoff
 	case Prune as p:
-		Item{..base, How: "prune", Part: p.Part, Cutoff: p.Cutoff}
+		it.How = "prune"
+		it.Part = p.Part
+		it.Cutoff = p.Cutoff
 	case Unowned as u:
-		Item{..base, How: "unowned", Lost: u.Lost}
+		it.How = "unowned"
+		it.Lost = u.Lost
 	case Finished as x:
-		Item{..base, How: "finished", Cutoff: x.Cutoff}
+		it.How = "finished"
+		it.Cutoff = x.Cutoff
 	case Held as h:
-		Item{..base, How: "held", Action: h.Reason}
+		it.How = "held"
+		it.Action = h.Reason
 	}
 	match c.Target {
 	case Tree as t:
-		Item{..how, Kind: "tree", Path: t.Path.text, Allocated: t.Size.Allocated, Own: t.Size.Own, Method: MethodName(t.Size.Method), Files: t.Size.Files, Dev: int(fs.Dev(t.Identity.ID)), Ino: int(fs.Ino(t.Identity.ID)), ModUnix: int(t.Identity.ModUnix)}
+		it.Kind = "tree"
+		it.Path = t.Path.text
+		it.Allocated = t.Size.Allocated
+		it.Own = t.Size.Own
+		it.Method = MethodName(t.Size.Method)
+		it.Files = t.Size.Files
+		it.Dev = int(fs.Dev(t.Identity.ID))
+		it.Ino = int(fs.Ino(t.Identity.ID))
+		it.ModUnix = int(t.Identity.ModUnix)
 	case Trees as t:
-		let mut paths = []string{}
+		let mut paths = slices.WithCapacity[string](t.Paths.Len())
 		for p in t.Paths {
 			paths = paths.Append(p.text)
 		}
-		Item{..how, Kind: "trees", Path: if paths.Len() == 0 { "" } else { paths[0] }, Paths: paths, Allocated: t.Size.Allocated, Own: t.Size.Own, Method: MethodName(t.Size.Method), Files: t.Size.Files, Stamp: t.Stamp}
+		it.Kind = "trees"
+		it.Path = if paths.Len() == 0 { "" } else { paths[0] }
+		it.Paths = paths
+		it.Allocated = t.Size.Allocated
+		it.Own = t.Size.Own
+		it.Method = MethodName(t.Size.Method)
+		it.Files = t.Size.Files
+		it.Stamp = t.Stamp
 	case Proc as p:
-		Item{..how, Kind: "process", Path: p.Cmdline, Pid: p.Pid, StartTicks: int(p.StartTicks), Comm: p.Comm, RSS: int(p.RSSBytes), CPUTicks: int(p.CPUTicks)}
+		it.Kind = "process"
+		it.Path = p.Cmdline
+		it.Pid = p.Pid
+		it.StartTicks = int(p.StartTicks)
+		it.Comm = p.Comm
+		it.RSS = int(p.RSSBytes)
+		it.CPUTicks = int(p.CPUTicks)
 	}
+	it
 }
 
 // MethodName is m's name as items print it.
@@ -107,15 +139,18 @@ func MethodName(m Method) string {
 
 // ReportOf is s as a Report.
 func ReportOf(s Surveyed) Report {
-	let mut items = []Item{}
+	let mut items = slices.WithCapacity[Item](s.Candidates.Len())
+	let mut parts = slices.WithCapacity[string](s.Candidates.Len())
 	for c in s.Candidates {
-		items = items.Append(ItemOf(c))
+		let it = ItemOf(c)
+		items = items.Append(it)
+		parts = parts.Append(stateOf(it))
 	}
 	let mut refused = []string{}
 	for r in s.Refused {
 		refused = refused.Append("\(r.Path): \(r.Why)")
 	}
-	Report{Plan: PlanID(s), Items: items, Refused: refused, NotCaches: s.NotCaches, Problems: s.Problems, FreeBytes: s.FreeBytes, TotalBytes: s.TotalBytes}
+	Report{Plan: "p" + Digest(parts), Items: items, Refused: refused, NotCaches: s.NotCaches, Problems: s.Problems, FreeBytes: s.FreeBytes, TotalBytes: s.TotalBytes}
 }
 
 // Restore is the survey a plan file holds: its candidates as the survey
@@ -168,14 +203,14 @@ func candidateOf(id string, it Item) Candidate fails BadPlan {
 	case _:
 		return BadPlan{Plan: id, Why: "item \(it.ID): how \(it.How)"}
 	}
+	let size = Size{Allocated: it.Allocated, Own: it.Own, Method: if it.Method == "exclusive" { Exclusive } else { Blocks }, Files: it.Files}
 	let target = match it.Kind {
 	case "tree":
 		let p = NewPath(it.Path) catch {
 		case BadPath as b:
 			return BadPlan{Plan: id, Why: "item \(it.ID): \(b.Reason)"}
 		}
-		let method = if it.Method == "exclusive" { Exclusive } else { Blocks }
-		Tree{Path: p, Size: Size{Allocated: it.Allocated, Own: it.Own, Method: method, Files: it.Files}, Identity: Identity{ID: fs.NewFileID(uint64(it.Dev), uint64(it.Ino)), ModUnix: int64(it.ModUnix)}}
+		Tree{Path: p, Size: size, Identity: Identity{ID: fs.NewFileID(uint64(it.Dev), uint64(it.Ino)), ModUnix: int64(it.ModUnix)}}
 	case "trees":
 		let mut paths = []Path{}
 		for text in it.Paths {
@@ -185,7 +220,7 @@ func candidateOf(id string, it Item) Candidate fails BadPlan {
 			}
 			paths = paths.Append(p)
 		}
-		Trees{Paths: paths, Size: Size{Allocated: it.Allocated, Own: it.Own, Method: if it.Method == "exclusive" { Exclusive } else { Blocks }, Files: it.Files}, Stamp: it.Stamp}
+		Trees{Paths: paths, Size: size, Stamp: it.Stamp}
 	case "process":
 		Proc{Pid: it.Pid, StartTicks: int64(it.StartTicks), Comm: it.Comm, Cmdline: it.Path, RSSBytes: int64(it.RSS), CPUTicks: int64(it.CPUTicks)}
 	case _:

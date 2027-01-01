@@ -13,20 +13,24 @@ func RealName(path string) string { return "78 " }
 
 //ergo:host
 //ergo:wait none
-func Table() string { return "" }
+func Mine(pid int, me int) bool { return false }
 
 //ergo:host
 //ergo:wait none
-func Task(pid int) string { return "" }
+func AllProcesses() string { return "" }
 
 //ergo:host
 //ergo:wait none
-func Args(pid int) string { return "" }
+func AllHeld() string { return "" }
 
 //ergo:host
 //ergo:wait none
-func TickRate() int { return 0 }
+func TallyTrees(spec string, exclusive bool) string { return "" }
 
 //ergo:host
 //ergo:wait none
-func Holding(pid int) string { return "" }
+func HasNewer(path string, since int, filesOnly bool) int { return -1 }
+
+//ergo:host
+//ergo:wait none
+func DirOwned(dir string, exclusive bool) string { return "" }

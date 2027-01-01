@@ -66,9 +66,10 @@ let secretNames = []string{".env", ".envrc", "credentials", "id_rsa", "id_ed2551
 // their keep files), added.
 func NewGuard(home Path, c Config, kept []Path) Guard {
 	let exact = []string{"/", "/home", "/Users", "/tmp", home.text}
-	let mut trees = systemTrees
+	let mut trees = slices.WithCapacity[string](systemTrees.Len() + homeTrees.Len())
+	trees = trees.Concat(systemTrees)
 	for t in homeTrees {
-		trees = trees.Append(filepath.Join([]string{home.text, t}))
+		trees = trees.Append(under(home.text, t))
 	}
 	let mut nevers = []string{}
 	for t in c.Never {
@@ -104,18 +105,18 @@ let codeTrees = []string{"Developer", "Documents"}
 // folders that hold source, build output and node_modules are open.
 func MacGuard(home Path, c Config, kept []Path) Guard {
 	let g = NewGuard(home, c, kept)
-	let mut trees = []string{}
+	let mut trees = slices.WithCapacity[string](g.trees.Len() + macHomeTrees.Len())
 	for t in g.trees {
 		if t != "/private" && t != "/var" {
 			trees = trees.Append(t)
 		}
 	}
 	for t in macHomeTrees {
-		trees = trees.Append(filepath.Join([]string{home.text, t}))
+		trees = trees.Append(under(home.text, t))
 	}
 	let mut code = []string{}
 	for t in codeTrees {
-		code = code.Append(filepath.Join([]string{home.text, t}))
+		code = code.Append(under(home.text, t))
 	}
 	Guard{..g, trees: trees, names: g.names.Concat(macNames), code: code, mac: home.text}
 }

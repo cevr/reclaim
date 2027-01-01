@@ -82,18 +82,24 @@ func strip(v node) (node, int) {
 		(list{Items: items}, taken)
 	case object as o:
 		let kind = textAt(v, "type")
-		let source = at(v, "source")
-		let data = textAt(source, "data")
-		if (kind == "\"image\"" || kind == "\"document\"") && textAt(source, "type") == "\"base64\"" && data != "" {
-			return (said("text"), units(data))
-		}
-		let copy = textAt(at(v, "file"), "base64")
-		if kind == "\"image\"" && units(copy) > 0 {
-			return (having(v, "file", having(at(v, "file"), "base64", atom{Text: "\"\""})), units(copy))
-		}
-		let address = textAt(v, "image_url")
-		if kind == "\"input_image\"" && strings.HasPrefix(address, "\"data:") {
-			return (said("input_text"), units(address))
+		if kind == "\"image\"" || kind == "\"document\"" {
+			let source = at(v, "source")
+			let data = textAt(source, "data")
+			if (kind == "\"image\"" || kind == "\"document\"") && textAt(source, "type") == "\"base64\"" && data != "" {
+				return (said("text"), units(data))
+			}
+			if kind == "\"image\"" {
+				let file = at(v, "file")
+				let copy = textAt(file, "base64")
+				if units(copy) > 0 {
+					return (having(v, "file", having(file, "base64", atom{Text: "\"\""})), units(copy))
+				}
+			}
+		} else if kind == "\"input_image\"" {
+			let address = textAt(v, "image_url")
+			if strings.HasPrefix(address, "\"data:") {
+				return (said("input_text"), units(address))
+			}
 		}
 		let mut members = []member{}
 		let mut taken = 0

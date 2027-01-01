@@ -54,7 +54,7 @@ func Join(p Path, name string) Path fails BadPath {
 
 // Within reports whether the clean absolute path q is root or below it.
 func Within(q string, root string) bool {
-	root == "/" || q == root || strings.HasPrefix(q, root+"/")
+	root == "/" || q == root || (q.Len() > root.Len() && q[root.Len()] == '/' && strings.HasPrefix(q, root))
 }
 
 // PathsAreAbsoluteAndClean: NewPath refuses empty, relative and unclean

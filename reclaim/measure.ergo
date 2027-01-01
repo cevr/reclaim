@@ -34,7 +34,7 @@ func MeasureAll(g Guard, roots []Path, exclusive bool, cache bool) Measured fail
 // MeasureNamed is MeasureAll of trees the tool only names and never
 // removes: a protected name inside them does not stop it.
 func MeasureNamed(roots []Path, exclusive bool) Measured fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | clones.Clones {
-	try measured(roots, clones.Options{..clones.Everything(), Exclusive: exclusive})
+	try measured(roots, clones.Options{Exclusive: exclusive, Stop: []string{}, StopPrefixes: []string{}, StopFiles: []string{}, PageLimit: pageLimit})
 }
 
 func measured(roots []Path, o clones.Options) Measured fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | clones.Clones {

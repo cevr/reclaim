@@ -23,9 +23,24 @@ type Owned {
 	Refs      int,
 }
 
-// Clones reads, for one path without following a link, what it owns.
+// DirFile is one regular file of a folder, with its modification time,
+// allocated bytes and own bytes.
+type DirFile {
+	Name      string,
+	ModUnix   int,
+	Allocated int,
+	Own       int,
+	Measured  bool,
+}
+
+// Clones reads, for one path without following a link, what it owns, and
+// may tally trees, test modification times, or list a folder's files with
+// own bytes in bulk when it owns the host's file system.
 type Clones {
 	ReadOwned(path string) Owned fails fs.NotFound | fs.Denied | fs.Failed,
+	TallyTrees(roots []string, o Options) option.Option[Tallied] fails fs.NotFound | fs.Denied | fs.Failed,
+	HasNewer(path string, since int, filesOnly bool) option.Option[bool],
+	ReadDirOwned(dir string, exclusive bool) option.Option[[]DirFile],
 }
 
 // Extents is the Clones of a file system std can measure (an extent map):
@@ -40,6 +55,15 @@ func ReadOwned(x Extents, path string) Owned fails fs.NotFound | fs.Denied | fs.
 	let o = try x.owns.ReadOwnership(path)
 	Owned{Allocated: o.Allocated, Shared: o.Shared, Method: o.Method, Family: uint64(0), Refs: 1}
 }
+
+// TallyTrees defers to Tally's portable walk over fs.Pages.
+func TallyTrees(_ Extents, _ []string, _ Options) option.Option[Tallied] fails fs.NotFound | fs.Denied | fs.Failed {
+	option.None
+}
+
+func HasNewer(_ Extents, _ string, _ int, _ bool) option.Option[bool] { option.None }
+
+func ReadDirOwned(_ Extents, _ string, _ bool) option.Option[[]DirFile] { option.None }
 
 // Options configures Tally as fs.TallyOptions does fs.TallyTree.
 type Options {
@@ -87,6 +111,11 @@ type pending { dir string, dev uint64, from fs.DirCursor }
 // count only when every hard link to it is. It holds one page of children,
 // the folders still to read, and the families and links met.
 func Tally(roots []string, o Options) Tallied fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | Clones {
+	match try Clones.TallyTrees(roots, o) {
+	case option.Some[Tallied] as got:
+		return got.Value
+	case option.None:
+	}
 	let limit = if o.PageLimit < 1 { 1 } else { o.PageLimit }
 	let mut t = tally{sum: Tallied{Allocated: 0, Own: 0, Measured: o.Exclusive, Files: 0, Dirs: 0, Unreadable: 0, Stopped: option.None}, families: Map[uint64, family]{}, links: Map[fs.FileID, linked]{}}
 	let mut stack = []pending{}
@@ -247,6 +276,14 @@ func ReadOwned(p planted, path string) Owned fails fs.NotFound | fs.Denied | fs.
 		Owned{Allocated: e.AllocatedBytes, Shared: 0, Method: fs.Extents, Family: uint64(0), Refs: 1}
 	}
 }
+
+func TallyTrees(_ planted, _ []string, _ Options) option.Option[Tallied] fails fs.NotFound | fs.Denied | fs.Failed {
+	option.None
+}
+
+func HasNewer(_ planted, _ string, _ int, _ bool) option.Option[bool] { option.None }
+
+func ReadDirOwned(_ planted, _ string, _ bool) option.Option[[]DirFile] { option.None }
 
 // FamilyCountsOnceWhenWhole: of a family of refs clones, inside of them in
 // one tree and the rest in another, the tree's own bytes are its files'

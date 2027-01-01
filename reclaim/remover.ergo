@@ -95,16 +95,13 @@ func Apply(a Approved, g Guard, measure bool) Receipt needs Remover | Stopper | 
 	let mut allocated = Map[string, int]{}
 	let mut after = Map[string, string]{}
 	for c in a.picks {
-		let r = Result{ID: c.ID, Rule: c.Rule, Outcome: Skipped{Why: "not applied"}, Expected: 0}
-		let paths = PathsOf(c)
 		let mut blocked = false
-		for p in paths {
+		for p in PathsOf(c) {
 			match Blocking(g, c.How, p) {
 			case option.Some[Refusal] as hit:
-				if !blocked {
-					results = results.Append(Result{..r, Outcome: Blocked{Refusal: hit.Value}})
-				}
+				results = results.Append(Result{ID: c.ID, Rule: c.Rule, Outcome: Blocked{Refusal: hit.Value}, Expected: 0})
 				blocked = true
+				break
 			case option.None:
 			}
 		}
@@ -115,26 +112,22 @@ func Apply(a Approved, g Guard, measure bool) Receipt needs Remover | Stopper | 
 		case Tree, Trees:
 			let outcome = Remover.Remove(c)
 			let place = placeOf(g, c)
-			match outcome {
-			case Trashed, Ran:
-				match at.Get(place) {
-				case option.Some[string] as v:
+			match at.Get(place) {
+			case option.Some[string] as v:
+				match outcome {
+				case Trashed, Ran:
 					after[v.Value] = place
-				case option.None:
-				}
-			case Removed as x:
-				match at.Get(place) {
-				case option.Some[string] as v:
+				case Removed as x:
 					removed[v.Value] = maps0(removed, v.Value) + x.Own
 					allocated[v.Value] = maps0(allocated, v.Value) + x.Allocated
 					after[v.Value] = place
-				case option.None:
+				case WouldRemove, Stale, Blocked, Skipped, Broke, NoTrash, NoTool, Spared:
 				}
-			case WouldRemove, Stale, Blocked, Skipped, Broke, NoTrash, NoTool, Spared:
+			case option.None:
 			}
-			results = results.Append(Result{..r, Outcome: outcome, Expected: if c.How == ToTrash { 0 } else { ownOf(c) }})
+			results = results.Append(Result{ID: c.ID, Rule: c.Rule, Outcome: outcome, Expected: if c.How == ToTrash { 0 } else { ownOf(c) }})
 		case Proc:
-			results = results.Append(Result{..r, Outcome: Stopper.Stop(c)})
+			results = results.Append(Result{ID: c.ID, Rule: c.Rule, Outcome: Stopper.Stop(c), Expected: 0})
 		}
 	}
 	let mut gains = []VolumeGain{}

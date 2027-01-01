@@ -10,17 +10,19 @@ import github.com/cevr/reclaim/clones
 import github.com/cevr/reclaim/holds
 import github.com/cevr/reclaim/moves
 import github.com/cevr/reclaim/users
+import option
 import os/host
 import slices
 import strings
 
 extern go github.com/cevr/reclaim/darwin/kernel.Owned func rawOwned(path string) string needs go.Foreign
 extern go github.com/cevr/reclaim/darwin/kernel.RealName func rawRealName(path string) string needs go.Foreign
-extern go github.com/cevr/reclaim/darwin/kernel.Table func rawTable() string needs go.Foreign
-extern go github.com/cevr/reclaim/darwin/kernel.Task func rawTask(pid int) string needs go.Foreign
-extern go github.com/cevr/reclaim/darwin/kernel.Args func rawArgs(pid int) string needs go.Foreign
-extern go github.com/cevr/reclaim/darwin/kernel.TickRate func rawTickRate() int needs go.Foreign
-extern go github.com/cevr/reclaim/darwin/kernel.Holding func rawHolding(pid int) string needs go.Foreign
+extern go github.com/cevr/reclaim/darwin/kernel.Mine func rawMine(pid int, me int) bool needs go.Foreign
+extern go github.com/cevr/reclaim/darwin/kernel.AllProcesses func rawAllProcesses() string needs go.Foreign
+extern go github.com/cevr/reclaim/darwin/kernel.AllHeld func rawAllHeld() string needs go.Foreign
+extern go github.com/cevr/reclaim/darwin/kernel.TallyTrees func rawTallyTrees(spec string, exclusive bool) string needs go.Foreign
+extern go github.com/cevr/reclaim/darwin/kernel.HasNewer func rawHasNewer(path string, since int, filesOnly bool) int needs go.Foreign
+extern go github.com/cevr/reclaim/darwin/kernel.DirOwned func rawDirOwned(dir string, exclusive bool) string needs go.Foreign
 
 // Files reads what a file of this Mac owns.
 type Files { made bool } implements clones.Clones
@@ -35,6 +37,72 @@ func ReadOwned(_ Files, path string) clones.Owned fails fs.NotFound | fs.Denied 
 	OwnedOf(try recordOf(path, rawOwned(path)))
 }
 
+// TallyTrees tallies roots on APFS with one getattrlistbulk pass per folder.
+func TallyTrees(_ Files, roots []string, o clones.Options) option.Option[clones.Tallied] fails fs.NotFound | fs.Denied | fs.Failed needs go.Foreign {
+	let spec = strings.Join(roots, "\x00") + "\x01" + strings.Join(o.Stop, "\x00") + "\x01" + strings.Join(o.StopPrefixes, "\x00") + "\x01" + strings.Join(o.StopFiles, "\x00")
+	let ans = rawTallyTrees(spec, o.Exclusive)
+	if ans == "" {
+		return option.None
+	}
+	if ans[0] == 'E' && ans.Len() >= 5 {
+		let errno = leInt(ans, 1, 4)
+		let path = strings.Slice(ans, 5, ans.Len())
+		match errno {
+		case 2, 20:
+			return fs.NotFound{Path: path}
+		case 1, 13:
+			return fs.Denied{Path: path}
+		case _:
+			return fs.Failed{Path: path, Reason: "lstat: errno \(errno)"}
+		}
+	}
+	if ans[0] != 'O' || ans.Len() < 42 {
+		return option.None
+	}
+	let stopped = if ans.Len() > 42 { option.Some[string]{Value: strings.Slice(ans, 42, ans.Len())} } else { option.None }
+	option.Some[clones.Tallied]{Value: clones.Tallied{
+		Allocated:  leInt(ans, 1, 8),
+		Own:        leInt(ans, 9, 8),
+		Measured:   ans[17] != 0,
+		Files:      leInt(ans, 18, 8),
+		Dirs:       leInt(ans, 26, 8),
+		Unreadable: leInt(ans, 34, 8),
+		Stopped:    stopped,
+	}}
+}
+
+// HasNewer tests whether any entry at or below path has ModTime > since.
+func HasNewer(_ Files, path string, since int, filesOnly bool) option.Option[bool] needs go.Foreign {
+	let r = rawHasNewer(path, since, filesOnly)
+	if r < 0 { option.None } else { option.Some[bool]{Value: r != 0} }
+}
+
+// ReadDirOwned reads dir's regular files with modtimes and own bytes in one call.
+func ReadDirOwned(_ Files, dir string, exclusive bool) option.Option[[]clones.DirFile] needs go.Foreign {
+	let ans = rawDirOwned(dir, exclusive)
+	if ans == "" {
+		return option.None
+	}
+	if ans[0] != 'O' || ans.Len() < 5 {
+		return option.Some[[]clones.DirFile]{Value: []clones.DirFile{}}
+	}
+	let mut out = slices.WithCapacity[clones.DirFile](leInt(ans, 1, 4))
+	let mut at = 5
+	let total = ans.Len()
+	for at+27 <= total {
+		let mod = leInt(ans, at, 8)
+		let alloc = leInt(ans, at+8, 8)
+		let own = leInt(ans, at+16, 8)
+		let meas = ans[at+24] != 0
+		let nlen = leInt(ans, at+25, 2)
+		at = at + 27
+		let name = strings.Slice(ans, at, at+nlen)
+		at = at + nlen
+		out = out.Append(clones.DirFile{Name: name, ModUnix: mod, Allocated: alloc, Own: own, Measured: meas})
+	}
+	option.Some[[]clones.DirFile]{Value: out}
+}
+
 // RealName is the name the kernel has for what path leads to: links
 // followed, and each part as the volume spells it (a Mac's volumes usually
 // take a name in any case, and an accented letter in either Unicode form).
@@ -42,10 +110,12 @@ func RealName(path string) string fails fs.NotFound | fs.Denied | fs.Failed need
 
 // recordOf is what follows the errno in a getattrlist answer about path.
 func recordOf(path string, answer string) string fails fs.NotFound | fs.Denied | fs.Failed {
-	let errno = strings.Split(answer, " ")[0]
+	if strings.HasPrefix(answer, "0 ") {
+		return strings.Slice(answer, 2, answer.Len())
+	}
+	let sp = strings.Index(answer, " ")
+	let errno = if sp < 0 { answer } else { strings.Slice(answer, 0, sp) }
 	match errno {
-	case "0":
-		strings.Slice(answer, 2, answer.Len())
 	case "2", "20":
 		fs.NotFound{Path: path}
 	case "1", "13":
@@ -90,37 +160,77 @@ func Status(t Table, volumes []string) host.Status fails host.Unavailable | host
 // another user's process the kernel gives its pid, parent, start and name
 // only: its times and memory are 0.
 func Processes(_ Table) []host.Process fails host.Unavailable | host.Malformed needs go.Foreign {
-	let table = rawTable()
-	if table == "" {
+	let packed = rawAllProcesses()
+	if packed.Len() < 5 {
 		return host.Unavailable{Target: "kern.proc.all", Reason: "the kernel gave no table"}
 	}
-	let rate = rawTickRate()
-	let mut out = []host.Process{}
-	for p in EntriesOf(table) {
-		out = out.Append(ProcessOf(p, rawTask(p.PID), rawArgs(p.PID), rate))
+	let mut out = slices.WithCapacity[host.Process](leInt(packed, 1, 4))
+	let mut at = 5
+	let total = packed.Len()
+	for at+55 <= total {
+		let pid = leInt(packed, at, 4)
+		let ppid = leInt(packed, at+4, 4)
+		let state = strings.Slice(packed, at+8, at+9)
+		let threads = leInt(packed, at+9, 4)
+		let start = int64(leInt(packed, at+13, 8))
+		let user = int64(leInt(packed, at+21, 8))
+		let sys = int64(leInt(packed, at+29, 8))
+		let rss = int64(leInt(packed, at+37, 8))
+		let vsize = int64(leInt(packed, at+45, 8))
+		let clen = leInt(packed, at+53, 2)
+		at = at + 55
+		let comm = strings.Slice(packed, at, at+clen)
+		at = at + clen
+		let argBytes = leInt(packed, at, 4)
+		at = at + 4
+		let cmd = if argBytes == 0 {
+			[]string{}
+		} else {
+			let body = strings.Slice(packed, at, at+argBytes-1)
+			at = at + argBytes - 1
+			strings.Split(body, "\x00")
+		}
+		out = out.Append(host.Process{
+			PID:        pid,
+			PPID:       ppid,
+			State:      state,
+			Comm:       comm,
+			Cmdline:    cmd,
+			UserTicks:  user,
+			SysTicks:   sys,
+			StartTicks: start,
+			RSSBytes:   rss,
+			VSizeBytes: vsize,
+			Threads:    threads,
+		})
 	}
 	out
 }
 
 // Mine is whether pid runs as this user, by its real and its effective number.
-func Mine(_ Table, pid int) bool needs go.Foreign {
-	let me = moves.User()
-	slices.Any(EntriesOf(rawTable()), func(e Entry) bool { e.PID == pid && e.Real == me && e.Effective == me })
-}
+func Mine(_ Table, pid int) bool needs go.Foreign { rawMine(pid, moves.User()) }
 
 // Held is every path each process of this user holds.
 func Held(_ Table) []holds.Hold fails host.Unavailable needs go.Foreign {
-	let table = rawTable()
-	if table == "" {
+	let packed = rawAllHeld()
+	if packed.Len() < 5 {
 		return host.Unavailable{Target: "kern.proc.all", Reason: "the kernel gave no table"}
 	}
-	let mut out = []holds.Hold{}
-	for p in EntriesOf(table) {
-		for i, path in strings.Split(rawHolding(p.PID), "\x00") {
-			if path != "" {
-				out = out.Append(holds.Hold{PID: p.PID, Comm: p.Comm, Path: path, Cwd: i == 0})
-			}
-		}
+	let mut out = slices.WithCapacity[holds.Hold](leInt(packed, 1, 4))
+	let mut at = 5
+	let total = packed.Len()
+	for at+7 <= total {
+		let pid = leInt(packed, at, 4)
+		let cwd = packed[at+4] != 0
+		let clen = leInt(packed, at+5, 2)
+		at = at + 7
+		let comm = strings.Slice(packed, at, at+clen)
+		at = at + clen
+		let plen = leInt(packed, at, 4)
+		at = at + 4
+		let path = strings.Slice(packed, at, at+plen)
+		at = at + plen
+		out = out.Append(holds.Hold{PID: pid, Comm: comm, Path: path, Cwd: cwd})
 	}
 	out
 }
@@ -224,6 +334,16 @@ func u32(t string, at int) int {
 func u64(t string, at int) uint64 { uint64(u32(t, at)) | (uint64(u32(t, at+4)) << 32) }
 
 func i64(t string, at int) int { int(bits.Signed64(u64(t, at))) }
+
+func leInt(t string, at int, width int) int {
+	let mut v = 0
+	let mut i = width - 1
+	for i >= 0 {
+		v = (v << 8) | int(t[at+i])
+		i = i - 1
+	}
+	v
+}
 
 // le is n as width little-endian bytes.
 func le(n int, width int) string {

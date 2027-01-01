@@ -220,6 +220,9 @@ type Grant { Rule string, Whole bool, Stops bool }
 // Granted is what t lets a tend take at free bytes on a Mac or on Linux, one
 // grant for each rule.
 func Granted(t TendConfig, free int, mac bool) []Grant {
+	if t.Lines.Len() == 0 && free >= trimUnder*gibibyte {
+		return []Grant{}
+	}
 	let short = PressureAt(t, free) == Short
 	let mut out = []Grant{}
 	for k in RulesOn(mac) {
@@ -249,19 +252,25 @@ func Granted(t TendConfig, free int, mac bool) []Grant {
 // and once Whole its caches whole; the trim of a cache that cannot be taken
 // whole (a process holds it) is taken instead.
 func Taken(s Surveyed, grants []Grant, g Guard) []string {
+	let mut ready = []Candidate{}
+	for c in s.Candidates {
+		if takable(c, g) {
+			ready = ready.Append(c)
+		}
+	}
 	let mut ids = []string{}
 	for grant in grants {
 		let end = trimEnd(grant.Rule)
 		let mut gone = []Path{}
-		for c in s.Candidates {
-			if c.Rule != grant.Rule || !grant.Whole || isTrim(c) || (!grant.Stops && StopsOf(c).Len() > 0) || !takable(c, g) {
+		for c in ready {
+			if c.Rule != grant.Rule || !grant.Whole || isTrim(c) || (!grant.Stops && StopsOf(c).Len() > 0) {
 				continue
 			}
 			ids = ids.Append(c.ID)
 			gone = gone.Concat(PathsOf(c))
 		}
-		for c in s.Candidates {
-			if c.Rule == grant.Rule && isTrim(c) && end != "" && strings.HasSuffix(c.ID, end) && takable(c, g) && !slices.All(PathsOf(c), func(p Path) bool { slices.Contains(gone, p) }) {
+		for c in ready {
+			if c.Rule == grant.Rule && isTrim(c) && end != "" && strings.HasSuffix(c.ID, end) && !slices.All(PathsOf(c), func(p Path) bool { slices.Contains(gone, p) }) {
 				ids = ids.Append(c.ID)
 			}
 		}

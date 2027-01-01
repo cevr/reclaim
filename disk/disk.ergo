@@ -192,6 +192,27 @@ func trimmed(r Remover, root string, cutoff int) reclaim.Outcome {
 	let mut failed = 0
 	for name in reclaim.GoEntryDirs() {
 		let dir = root + "/" + name
+		match r.owns.ReadDirOwned(dir, true) {
+		case option.Some[[]clones.DirFile] as bulk:
+			for ch in bulk.Value {
+				if !reclaim.GoEntry(ch.Name) || ch.ModUnix >= cutoff {
+					continue
+				}
+				let p = dir + "/" + ch.Name
+				r.writes.Remove(p) catch {
+				case fs.NotFound:
+					continue
+				case fs.Denied, fs.Failed:
+					failed = failed + 1
+					continue
+				}
+				own = own + (if ch.Measured { ch.Own } else { ch.Allocated })
+				allocated = allocated + ch.Allocated
+				files = files + 1
+			}
+			continue
+		case option.None:
+		}
 		let children = r.pages.ReadDirEntries(dir) catch {
 		case fs.NotFound, fs.Denied, fs.Failed:
 			continue

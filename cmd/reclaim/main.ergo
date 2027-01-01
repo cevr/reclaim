@@ -29,6 +29,7 @@ import github.com/cevr/reclaim/command
 import github.com/cevr/reclaim/cull
 import github.com/cevr/reclaim/darwin
 import github.com/cevr/reclaim/disk
+import github.com/cevr/reclaim/dry
 import github.com/cevr/reclaim/finished
 import github.com/cevr/reclaim/holds
 import github.com/cevr/reclaim/links
@@ -379,9 +380,6 @@ func run(asked Command, r reclaim.Reclaimer) fails os.Exit needs io.Stdout | os.
 			printApplied(applied)
 		}
 	case ProgramsCmd:
-		for name in programs.Names() {
-			io.Stdout.Println(name)
-		}
 	case McpCmd:
 		with context { reclaim.Reclaimer: r } {
 			let _ = mcp.Serve(mcp.Server{Name: "reclaim", Version: "0.2.0", Tools: reclaimmcp.Tools()}, stdio.New())
@@ -395,11 +393,19 @@ func run(asked Command, r reclaim.Reclaimer) fails os.Exit needs io.Stdout | os.
 // environment (whole).
 type hostOf { mac bool, files fs.Host, linux host.Host, table host.System, users users.Users, owns clones.Clones, held holds.Holds, links reclaim.Links, runner exec.Runner, whole exec.Runner }
 
-func thisHost() hostOf needs os.Ambient | go.Foreign {
+func thisHost(needEnv bool) hostOf needs os.Ambient | go.Foreign {
 	let files = fs.NewHost()
 	let mac = os.Current().OS == "darwin"
 	let linux = host.NewHost()
 	let mine = darwin.NewTable(linux)
+	let baseExec = exec.NewHost()
+	let (runner, whole) = if needEnv {
+		let env = os.NewHost().Environ()
+		(programs.NewOnly(baseExec.InheritEnv(exec.PathOf(env))), programs.NewOnly(baseExec.InheritEnv(env)))
+	} else {
+		let raw = programs.NewOnly(baseExec)
+		(raw, raw)
+	}
 	hostOf{
 		mac:    mac,
 		files:  files,
@@ -409,20 +415,19 @@ func thisHost() hostOf needs os.Ambient | go.Foreign {
 		owns:   ownsOf(mac, files),
 		held:   if mac { mine } else { holds.Fixed{All: []holds.Hold{}, Unread: false} },
 		links:  linksOf(mac, files),
-		runner: programs.NewOnly(exec.NewHost().InheritEnv(exec.PathOf(os.NewHost().Environ()))),
-		whole:  programs.NewOnly(exec.NewHost().InheritEnv(os.NewHost().Environ())),
+		runner: runner,
+		whole:  whole,
 	}
 }
 
 // serviceOf is the tool on h, set up as setup, its plans in the folder plans.
-func serviceOf(h hostOf, setup reclaim.Setup, plans string) service.Service needs os.Ambient | go.Foreign {
+func serviceOf(h hostOf, setup reclaim.Setup, plans string, dryRun bool) service.Service needs os.Ambient | go.Foreign {
 	let files = h.files
-	let guard = reclaim.PlanOf(setup, reclaim.Usual(), 0).Guard
-	let unlinks = disk.NewRemover(files, files, h.owns, h.held, files, guard)
-	let bin = if h.mac { trash.Bin{Home: reclaim.Text(setup.Home), User: moves.User(), Suffix: moves.LocalClock(int(time.NewHost().Now().UnixSeconds()))} } else { trash.NoBin() }
+	let store = planfile.NewStore(files, files, plans)
 	let asks = tools.NewHost(h.runner)
-	let signal = stop.NewSignal(h.table, h.users, h.runner, setup.SelfPid)
-	service.New(setup, service.Providers{
+	let clock = time.NewHost()
+	let d = dry.NewRemover()
+	let mut p = service.Providers{
 		Pages:   files,
 		Owns:    h.owns,
 		Held:    h.held,
@@ -430,19 +435,29 @@ func serviceOf(h hostOf, setup reclaim.Setup, plans string) service.Service need
 		System:  h.table,
 		Volumes: h.linux,
 		Links:   h.links,
-		Plans:   planfile.NewStore(files, files, plans),
-		Remover: ways.Remover{
+		Plans:   store,
+		Remover: d,
+		Stopper: d,
+		Gauge:   d,
+		Clock:   clock,
+	}
+	if !dryRun {
+		let guard = reclaim.PlanOf(setup, reclaim.Usual(), 0).Guard
+		let unlinks = disk.NewRemover(files, files, h.owns, h.held, files, guard)
+		let bin = if h.mac { trash.Bin{Home: reclaim.Text(setup.Home), User: moves.User(), Suffix: moves.LocalClock(int(clock.Now().UnixSeconds()))} } else { trash.NoBin() }
+		let signal = stop.NewSignal(h.table, h.users, h.runner, setup.SelfPid)
+		p.Remover = ways.Remover{
 			Disk:     unlinks,
 			Trash:    trash.NewRemover(files, h.owns, h.held, moves.NewHost(), guard, bin),
 			Command:  command.NewRemover(h.whole, files, h.owns, h.held, guard),
-			Agents:   cull.NewRemover(files, files, h.owns, h.held, files, moves.NewHost(), guard, time.NewHost()),
+			Agents:   cull.NewRemover(files, files, h.owns, h.held, files, moves.NewHost(), guard, clock),
 			Unowned:  unowned.NewRemover(h.table, signal, h.runner, files, h.owns, guard, unlinks),
-			Finished: finished.NewRemover(asks, files, guard, unlinks),
-		},
-		Stopper: signal,
-		Gauge:   if h.mac { statfs.NewDf(h.runner) } else { statfs.NewGauge(h.linux, h.linux, h.runner) },
-		Clock:   time.NewHost(),
-	})
+			Finished: finished.NewRemover(asks, files, h.owns, guard, unlinks),
+		}
+		p.Stopper = signal
+		p.Gauge = if h.mac { statfs.NewDf(h.runner) } else { statfs.NewGauge(h.linux, h.linux, h.runner) }
+	}
+	service.New(setup, p)
 }
 
 func main() fails os.Exit needs os.Ambient | go.Foreign {
@@ -451,11 +466,26 @@ func main() fails os.Exit needs os.Ambient | go.Foreign {
 		return
 	}
 	let asked = try Parse(args)
-	let h = thisHost()
+	let (noRemove, needEnv) = match asked {
+	case ProgramsCmd:
+		with context { io.Stdout: io.NewHost() } {
+			for name in programs.Names() {
+				io.Stdout.Println(name)
+			}
+		}
+		return
+	case ApplyCmd as c:
+		(c.Ask.DryRun, !c.Ask.DryRun)
+	case SurveyCmd:
+		(true, true)
+	case McpCmd:
+		(false, true)
+	}
+	let h = thisHost(needEnv)
 	let (setup, plans) = with context { fs.Files: h.files, reclaim.Links: h.links } {
 		try setupOf(h.mac, true)
 	}
 	with context { io.Stdout: io.NewHost() } {
-		try run(asked, serviceOf(h, setup, plans))
+		try run(asked, serviceOf(h, setup, plans, noRemove))
 	}
 }

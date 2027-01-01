@@ -1,131 +1,131 @@
 {
   "machine": "Apple M4 Pro, 12 cores",
-  "bytes": 8921570,
+  "bytes": 8905394,
   "commands": {
     "start": {
       "instructions": {
-        "measured": 40677211,
-        "limit": 41226685
+        "measured": 39778565,
+        "limit": 41100268
       },
       "peak": {
-        "measured": 4539016,
-        "limit": 4604552
+        "measured": 4391560,
+        "limit": 4496103
       },
       "allocations": {
-        "measured": 763,
-        "limit": 763
+        "measured": 549,
+        "limit": 549
       },
       "allocated": {
-        "measured": 16905216,
-        "limit": 16905216
+        "measured": 16881344,
+        "limit": 16881344
       }
     },
     "survey-small": {
       "instructions": {
-        "measured": 292239670,
-        "limit": 324773304
+        "measured": 194802359,
+        "limit": 208042732
       },
       "peak": {
-        "measured": 35144376,
-        "limit": 35373728
+        "measured": 13370064,
+        "limit": 13721000
       },
       "allocations": {
-        "measured": 55444,
-        "limit": 55466
+        "measured": 13018,
+        "limit": 13028
       },
       "allocated": {
-        "measured": 46678536,
-        "limit": 46699672
+        "measured": 25386872,
+        "limit": 25398088
       }
     },
     "survey-clones": {
       "instructions": {
-        "measured": 1676557205,
-        "limit": 1716155848
+        "measured": 1247037725,
+        "limit": 1525487735
       },
       "peak": {
-        "measured": 52986600,
-        "limit": 64013032
+        "measured": 16188088,
+        "limit": 16595409
       },
       "allocations": {
-        "measured": 240106,
-        "limit": 240125
+        "measured": 20886,
+        "limit": 20898
       },
       "allocated": {
-        "measured": 68704304,
-        "limit": 68895568
+        "measured": 27977896,
+        "limit": 28116424
       }
     },
     "survey-100k": {
       "instructions": {
-        "measured": 9431265741,
-        "limit": 9719865720
+        "measured": 2091524126,
+        "limit": 3478335226
       },
       "peak": {
-        "measured": 54919888,
-        "limit": 55575224
+        "measured": 14287520,
+        "limit": 14589983
       },
       "allocations": {
-        "measured": 661406,
-        "limit": 661425
+        "measured": 17138,
+        "limit": 17143
       },
       "allocated": {
-        "measured": 148095736,
-        "limit": 148119968
+        "measured": 26147528,
+        "limit": 26218392
       }
     },
     "apply-dry-run": {
       "instructions": {
-        "measured": 42115099,
+        "measured": 41338356,
         "limit": 42575187
       },
       "peak": {
-        "measured": 4752008,
-        "limit": 4850312
+        "measured": 4670088,
+        "limit": 4780202
       },
       "allocations": {
-        "measured": 2161,
-        "limit": 2161
+        "measured": 1365,
+        "limit": 1365
       },
       "allocated": {
-        "measured": 17093696,
-        "limit": 17093712
+        "measured": 17023872,
+        "limit": 17023872
       }
     },
     "tend-idle": {
       "instructions": {
-        "measured": 49519846,
-        "limit": 51475669
+        "measured": 49033726,
+        "limit": 50704920
       },
       "peak": {
-        "measured": 4604576,
-        "limit": 4670160
+        "measured": 4571784,
+        "limit": 4663245
       },
       "allocations": {
-        "measured": 835,
-        "limit": 841
+        "measured": 778,
+        "limit": 783
       },
       "allocated": {
-        "measured": 16927408,
-        "limit": 16932728
+        "measured": 16911784,
+        "limit": 16916944
       }
     },
     "tend": {
       "instructions": {
-        "measured": 733817880,
-        "limit": 755115692
+        "measured": 418733103,
+        "limit": 438235676
       },
       "peak": {
-        "measured": 27755192,
-        "limit": 27820728
+        "measured": 5423776,
+        "limit": 5532252
       },
       "allocations": {
-        "measured": 45483,
-        "limit": 45485
+        "measured": 6655,
+        "limit": 6663
       },
       "allocated": {
-        "measured": 39359600,
-        "limit": 39359760
+        "measured": 17639256,
+        "limit": 17644688
       }
     }
   }

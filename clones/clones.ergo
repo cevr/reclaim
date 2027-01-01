@@ -8,7 +8,6 @@
 import filepath
 import fs
 import fstest
-import maps
 import option
 import slices
 import strings
@@ -171,20 +170,12 @@ func ownOf(path string, kind fs.EntryKind, allocated int, own bool) Owned needs 
 
 // Remembered answers a folder read before without reading it again. It is for
 // one survey: what it remembers is not the disk's any more once that is over.
-// What it has seen is in shards, by the hash of the path: readers wait for each
-// other less, and a new folder copies no more than its own shard.
-type Remembered { over Clones, all Ask, seen []sync.Ref[Map[string, Folder]] } implements Clones
-
-let shards = 1024
+type Remembered { over Clones, all Ask, seen sync.Ref[Map[string, Folder]] } implements Clones
 
 // Remember is over, asked of every folder for Own and for each child of watch
 // and prefixes, so that one reading answers whoever asks for some of them.
 func Remember(over Clones, watch []string, prefixes []string) Remembered {
-	let mut seen = []sync.Ref[Map[string, Folder]]{}
-	for _ in 0..shards {
-		seen = seen.Append(sync.NewRef(Map[string, Folder]{}))
-	}
-	Remembered{over: over, all: Ask{Own: true, Watch: watch, Prefixes: prefixes}, seen: seen}
+	Remembered{over: over, all: Ask{Own: true, Watch: watch, Prefixes: prefixes}, seen: sync.NewRef(Map[string, Folder]{})}
 }
 
 // ReadOwned is over's, asked each time.
@@ -195,16 +186,16 @@ func ReadFolder(r Remembered, path string, ask Ask) Folder fails fs.NotFound | f
 	if !within(ask.Watch, r.all.Watch) || !within(ask.Prefixes, r.all.Prefixes) {
 		return try r.over.ReadFolder(path, ask)
 	}
-	let shard = r.seen[int(maps.Hash(path)%uint64(shards))]
-	match shard.Get().Get(path) {
+	match sync.Modify(r.seen, func(seen Map[string, Folder]) (option.Option[Folder], Map[string, Folder]) { (seen.Get(path), seen) }) {
 	case option.Some[Folder] as met:
 		met.Value
 	case option.None:
 		let now = try r.over.ReadFolder(path, r.all)
-		shard.Update(func(seen Map[string, Folder]) Map[string, Folder] {
+		// By Modify, as the read above: after a Get of the whole map every write would copy it.
+		let _ = sync.Modify(r.seen, func(seen Map[string, Folder]) (bool, Map[string, Folder]) {
 			let mut next = seen
 			next[path] = now
-			next
+			(true, next)
 		})
 		now
 	}

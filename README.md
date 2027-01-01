@@ -66,6 +66,49 @@ only those entries; no consent flag takes a trim.
 
 Plans live in `$XDG_STATE_HOME/reclaim/plans` (else `~/.local/state`).
 
+## Install
+
+```
+bun run install-reclaim                       # ~/.local/bin/reclaim, for this user
+ERGO=/path/to/ergo bun run install-reclaim    # with a compiler at the pin that is already built
+```
+
+It builds the commit checked out (a change not committed is left out, and it says
+so) with the compiler pinned in `ergo-toolchain.json`, which it builds in a scratch
+folder when `ERGO` is not set: that takes [Bun](https://bun.sh), `git`, `go` and the
+network. Put `~/.local/bin` on your `PATH`. `--prefix DIR` and `--bin DIR` install elsewhere.
+
+| Path | What it is |
+| --- | --- |
+| `~/.local/bin/reclaim` | a link to the next |
+| `~/.local/share/reclaim/bin/reclaim` | the program in use |
+| `~/.local/share/reclaim/bin/built.json` | the commits of reclaim and of the compiler it was built from |
+| `~/.local/share/reclaim/bin/reclaim.previous` | the program it replaced |
+
+**To go back**, run the line after `way back:` in what the install printed; it is also
+`back` in `built.json`. It makes the previous install the one in use, its record with
+it; after a first install it takes the command away. An install killed at any point
+leaves the old one or the new one. The one in use and the one before it are kept, and
+older ones go at an install made an hour or more after them. A `reclaim` in
+`~/.local/bin` that this did not make is refused, not replaced.
+
+**To have it run unattended** (off until you turn it on), from a shell where `go` and
+`git` are found:
+
+```
+reclaim tend --dry-run             # what it would take now
+reclaim tend --dry-run --free 10   # what it would take with 10 GiB free
+reclaim tend --install             # turn it on: every 2 minutes, and on a Mac at once
+reclaim tend --status              # is it on, and what the last run did
+reclaim tend --uninstall           # turn it off
+```
+
+It needs no config and no root. With none it acts only below 25 GiB free, and only on
+what [the table below](#the-unattended-run) lists. On a Mac the agent runs
+`~/.local/bin/reclaim`, so it follows each install and each way back; on Linux it
+names the program itself, so run `reclaim tend --install` again after either. Turn it
+off before you take the command away.
+
 ## Safety
 
 What it stops, always with SIGTERM and never with SIGKILL, is a process that an
@@ -179,7 +222,7 @@ apply ([GAPS.md](GAPS.md)): there the ages alone keep what is in use.
 ## Build and gate
 
 The compiler is the one pinned in `ergo-toolchain.json`; the scripts run on
-[Bun](https://bun.sh) and install nothing.
+[Bun](https://bun.sh) and, but for `install-reclaim`, install nothing.
 
 ```
 go mod download                    # once: Ergo reads modules from the cache and fetches none
@@ -195,7 +238,9 @@ the plan, and compares every path, time and byte before and after.
 `scripts/wrap-holds.ts` proves the wrap on two processes, and
 `scripts/no-host-tool.ts` that no script reached a program of the host.
 `scripts/tend-live.ts` runs `tend` on generated homes under generated
-configs, two at once, killed at 20 points, idle and installed with stand-ins. CI runs
+configs, two at once, killed at 20 points, idle and installed with stand-ins.
+`scripts/install-law.ts` installs into scratch folders, goes back, and kills an install
+while it builds and after each change it makes to the disk. CI runs
 the gate on Linux and macOS.
 
 ## The bench

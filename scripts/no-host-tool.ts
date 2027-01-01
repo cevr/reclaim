@@ -44,8 +44,8 @@ try {
   check(stopped === calls.length && violations().length === calls.length, "a signal to a process that was not planted, pkill, killall and a git that writes are each refused and written down");
   forgive();
 
-  // The binary is found in one place.
-  const own = ["programs.ts", "build.ts", "gate.ts"];
+  // The binary is found in one place. install.ts puts it in its folder and never runs it.
+  const own = ["programs.ts", "build.ts", "gate.ts", "install.ts"];
   for (const dir of ["scripts", "parity"])
     for (const f of readdirSync(join(repo, dir)).filter((f) => f.endsWith(".ts") && !own.includes(f))) {
       const text = readFileSync(join(repo, dir, f), "utf8");

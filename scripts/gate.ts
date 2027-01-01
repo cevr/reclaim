@@ -46,6 +46,7 @@ const steps: [string, string[]][] = [
   ["smoke", ["bun", "scripts/smoke.ts"]],
   ["what it stops", ["bun", "scripts/stops.ts", "bin/reclaim"]],
   ["the unattended run", ["bun", "scripts/tend-live.ts", "bin/reclaim"]],
+  ["the install", ["bun", "scripts/install-law.ts"]],
   ["mutants", [ergo, "verify", "mutants", "."]],
 ];
 
@@ -54,7 +55,7 @@ const audit = join(audits, "audit");
 process.on("exit", () => rmSync(audits, { recursive: true, force: true }));
 /** What runs the binary, by the name of its script: each in the wrap, each held to its audit at the end. */
 const audited: string[] = [];
-const own = ["scripts/build.ts", "scripts/wrap-holds.ts"];
+const own = ["scripts/build.ts", "scripts/wrap-holds.ts", "scripts/install-law.ts"];
 
 /** No step waits longer: one that does fails here, by name, before a CI job's own limit hides which it was. */
 const limit = 20 * 60_000;

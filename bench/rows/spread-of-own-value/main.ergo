@@ -1,0 +1,13 @@
+// A value is made from the last one, which is not read again: each turn copies its lists, at the
+// first of its two spreads. Setting the fields of one `let mut` value copies nothing.
+
+type Row { Name string, At int, Tags []string, Paths []string }
+
+func main() needs Console {
+	let mut row = Row{Name: "", At: 0, Tags: []string{"a", "b"}, Paths: []string{"/x"}}
+	for i in 0..1000 {
+		let named = Row{..row, Name: "n"}
+		row = Row{..named, At: i}
+	}
+	Console.Println("\(row.At)\(row.Tags.Len())")
+}

@@ -1,6 +1,6 @@
 // A memory shared by tasks: what is not in the map yet is added. The read before each Update makes the
 // map count as shared for good, so each Update copies all of it: n keys cost n * n / 2. Without the read
-// the same Updates are in place.
+// the same Updates are in place; so is a sync.Modify that both reads and writes.
 
 import option
 import sync

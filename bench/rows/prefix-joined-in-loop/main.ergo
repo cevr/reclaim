@@ -1,0 +1,18 @@
+// Is a path below a folder? `folder + "/"` makes a new string at each question, only to compare it.
+// A short one stays on the stack; one of more than 32 bytes is allocated each time.
+
+import strings
+
+func main() needs Console {
+	let path = "/Users/u/Library/Caches/go-build/00/entry"
+	let roots = []string{"/System", "/usr", "/bin", "/Library", "/Users/u/.ssh/keys/of/a/long/name", "/Users/u/Documents"}
+	let mut met = 0
+	for _ in 0..4000 {
+		for r in roots {
+			if strings.HasPrefix(path, r+"/") {
+				met = met + 1
+			}
+		}
+	}
+	Console.Println("\(met)")
+}

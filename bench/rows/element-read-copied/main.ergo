@@ -1,0 +1,16 @@
+// One element of a list is taken to be read, and it holds a list: that list is copied, though the element
+// is written over next. The appends then copy nothing.
+
+type Bucket { Items []int }
+
+func main() needs Console {
+	let mut all = []Bucket{}
+	for i in 0..20 {
+		all = all.Append(Bucket{Items: []int{i}})
+	}
+	for i in 0..1000 {
+		let at = all[i%20]
+		all[i%20] = Bucket{Items: at.Items.Append(i)}
+	}
+	Console.Println("\(all[0].Items.Len())")
+}

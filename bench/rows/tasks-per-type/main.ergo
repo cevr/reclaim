@@ -1,0 +1,12 @@
+// Two lists of two types are worked through by std/tasks: each pair of types links a whole pool of its own.
+
+import tasks
+
+type One { Name string, Size int }
+type Two { Path string, Count int, Tags []string }
+
+func main() needs Console {
+	let ones = tasks.Transform([]One{One{Name: "a", Size: 1}}, 2, func(x One) int { x.Size })
+	let twos = tasks.Transform([]Two{Two{Path: "/b", Count: 2, Tags: []string{}}}, 2, func(x Two) string { x.Path })
+	Console.Println("\(ones[0])\(twos[0])")
+}

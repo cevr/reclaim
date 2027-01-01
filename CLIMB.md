@@ -1,74 +1,126 @@
 # The climb
 
-Every step tried to make reclaim cheaper, on the seven commands of [bench/README.md](bench/README.md):
-what it was worth, whether it stayed, and whose cost it was: reclaim's (program), std's, the compiler's or the system's.
+Two climbs made reclaim cheaper from the same start, without seeing each other: one by Opus, one by Neon.
+This is both, joined. The commands are those of [bench/README.md](bench/README.md).
 
-| command | instructions, millions | peak, MB | allocations | allocated, MB | wall, ms |
-| --- | --- | --- | --- | --- | --- |
-| start | 40.6 → 40.7 | 4.5 → 4.6 | 763 → 762 | 16.9 → 16.9 | 6.2 → 7.4 |
-| survey-small | 284.2 → 180.9 | 35.2 → 11.4 | 55,444 → 17,106 | 46.7 → 24.5 | 93.7 → 69.0 |
-| survey-clones | 1661.9 → 877.6 | 52.8 → 23.4 | 240,109 → 42,229 | 68.8 → 35.9 | 742.7 → 272.1 |
-| survey-100k | 9472.7 → 1511.1 | 54.8 → 16.1 | 661,400 → 34,832 | 148.1 → 28.9 | 916.8 → 338.2 |
-| apply-dry-run | 42.0 → 42.1 | 4.7 → 4.8 | 2,161 → 2,160 | 17.1 → 17.1 | 8.6 → 6.3 |
-| tend-idle | 49.1 → 48.4 | 4.6 → 4.6 | 835 → 835 | 16.9 → 16.9 | 27.7 → 18.3 |
-| tend | 725.1 → 537.4 | 27.7 → 12.6 | 45,483 → 28,566 | 39.4 → 25.6 | 125.7 → 93.0 |
+## One measure for all
 
-The binary: 8,921,570 → 8,889,330 bytes. Each column is the least of 40 runs, before and after measured in two sittings
-(the "before" is `bench/results.json` at f359a52). Wall time follows the load of the Mac.
+Base, both climbs and the joined head: one compiler (the pin), main's bench, one world, by turns. Each number is the least
+of 80 runs, and of 128 for survey-100k, tend-idle and tend. `bench/results.json` is a later sitting of the joined head alone.
 
-The TypeScript original, in the same sitting as "after": small 386 ms, clones 441 ms, 100k 786 ms.
+| command | measure | base | Opus | Neon | joined |
+| --- | --- | ---: | ---: | ---: | ---: |
+| start | instructions, M | 40.6 | 40.7 | 39.8 | 40.3 |
+|  | peak, MB | 4.54 | 4.52 | 4.46 | 4.46 |
+|  | allocations | 763 | 762 | 549 | 629 |
+|  | allocated, MB | 16.91 | 16.91 | 16.88 | 16.89 |
+|  | wall, ms (not held) | 5.1 | 4.9 | 4.4 | 5.1 |
+| survey-small | instructions, M | 281.6 | 181.0 | 191.6 | 179.3 |
+|  | peak, MB | 35.16 | 11.34 | 13.35 | 10.93 |
+|  | allocations | 55,444 | 17,107 | 13,011 | 12,873 |
+|  | allocated, MB | 46.68 | 24.53 | 25.39 | 24.15 |
+|  | wall, ms (not held) | 71.6 | 60.4 | 62.2 | 65.0 |
+| survey-clones | instructions, M | 1663.2 | 875.1 | 1089.1 | 853.0 |
+|  | peak, MB | 53.40 | 23.30 | 16.34 | 19.50 |
+|  | allocations | 240,099 | 42,196 | 20,884 | 33,950 |
+|  | allocated, MB | 68.69 | 35.79 | 27.98 | 32.24 |
+|  | wall, ms (not held) | 584.9 | 234.1 | 265.2 | 228.7 |
+| survey-100k | instructions, M | 9245.9 | 1489.0 | 1535.4 | 1501.3 |
+|  | peak, MB | 54.97 | 16.01 | 14.32 | 13.47 |
+|  | allocations | 661,400 | 34,826 | 17,137 | 26,195 |
+|  | allocated, MB | 148.09 | 28.91 | 26.08 | 26.49 |
+|  | wall, ms (not held) | 718.1 | 246.9 | 149.8 | 252.1 |
+| apply-dry-run | instructions, M | 42.2 | 42.2 | 41.6 | 42.1 |
+|  | peak, MB | 4.77 | 4.75 | 4.75 | 4.75 |
+|  | allocations | 2,161 | 2,160 | 1,365 | 2,030 |
+|  | allocated, MB | 17.09 | 17.09 | 17.02 | 17.08 |
+|  | wall, ms (not held) | 5.5 | 5.5 | 5.5 | 5.6 |
+| tend-idle | instructions, M | 48.5 | 49.0 | 48.1 | 49.5 |
+|  | peak, MB | 4.59 | 4.60 | 4.59 | 4.51 |
+|  | allocations | 835 | 829 | 773 | 772 |
+|  | allocated, MB | 16.93 | 16.92 | 16.91 | 16.91 |
+|  | wall, ms (not held) | 16.4 | 17.3 | 17.4 | 16.6 |
+| tend | instructions, M | 721.9 | 535.5 | 419.4 | 434.5 |
+|  | peak, MB | 27.76 | 12.57 | 5.47 | 6.44 |
+|  | allocations | 45,483 | 28,566 | 6,655 | 13,735 |
+|  | allocated, MB | 39.36 | 25.61 | 17.64 | 18.54 |
+|  | wall, ms (not held) | 91.1 | 79.6 | 70.7 | 69.1 |
+| binary | bytes | 8,921,570 | 8,905,842 | 8,905,394 | 8,906,098 |
 
-## The top costs
+Of the 28 numbers held, Neon has 22 lower, Opus 5, and 1 are equal. The joined head still starts from Opus: much of
+Neon's lead is its walk in Go, which does not stay (below), and without it the folder reading would have to be written again.
+What that leaves behind: survey-clones' peak, the allocations of five commands, and tend are lower in Neon's own head.
 
-CPU profiles of a profiling build of the same Go text; where a cost was found by taking it away instead, it says so.
+survey-100k costs twice its instructions or more when macOS has no room to keep 100,000 files known between runs. The first
+sitting of this table hit that, so these are from the second.
 
-| command | the top cost | class |
+## Every step
+
+Numbers are of the step alone, measured while joining, unless they say "its own log".
+
+### From the Opus climb
+
+| its step | here | why |
 | --- | --- | --- |
-| survey-100k | system calls: one question a file for its own bytes (four fifths of its instructions went with them in the first step); after it, reading folders is still 73% of the samples and nearly all of that is the kernel's | std |
-| survey-clones | the same questions, then memory (the second step's map, 120 of 156 MB) and git, four questions a clone | std, compiler, program |
-| survey-small | the process table, read twice a survey with each process's whole environment; found by reading it once | program |
-| tend | system calls, 90% of the samples: folders, processes and git's answers | program |
-| start, apply-dry-run, tend-idle | net/http and crypto/tls, linked and set up through std/rpc; found by cutting them out | std |
+| A folder read in one `getattrlistbulk`, own bytes included | taken | its largest gain: survey-100k 9,612 → 1,899 M instructions in its own log |
+| The process table read once, arguments cut before the environment, folders remembered for a survey | taken | small: peak 35.1 → 11.7 MB in its own log |
+| The remembered folders in 1,024 small maps | replaced | a trick around row `ref-map-update`. One map, read and written by `sync.Modify`: survey-clones peak 23.27 → 22.46 MB, survey-100k 16.07 → 15.21 MB, instructions the same |
+| One `git status` for two calls, a few clones asked at once | taken | |
+| Lists sorted by shared orderings, and only where the order is read | taken | the binary stays under main's by it; see the judgments |
+| The system is a constant of the build | taken | |
+| A finished clone checked again by one reader | taken | |
+| The private size asked of every file; appends in a helper; a loop for the concurrent survey; the MCP server without `std/rpc` | dropped | its own log dropped them: no gain, a slower survey, or Ergo's to mend (row `rpc-links-http`) |
 
-## Steps
+### From the Neon climb
 
-Each step was measured alone: the least of five runs of a command, instructions in millions, peak and allocated in MB.
-The Mac was shared, so wall times of two steps do not compare; the table above has those of the whole climb.
+| its step | here | why |
+| --- | --- | --- |
+| 1. Processes and holds read in one call | in part | The fixed-size task records come in one call, and held paths are read without a list a process: survey-small 14,446 → 12,887 allocations. All held paths in one answer saved 800 more but cost 0.9 MB of peak: dropped. Arguments stay one call a process |
+| 2. Only what a command needs is set up | taken | a survey and a dry run build no remover: start 762 → 629 allocations. Two parts are not here: `programs` still refuses a broken config as on main (Neon's skips that check), and a dry run still reads the environment (11 allocations) |
+| 2. Holds and processes read only when a rule asks; no grants worked out on a roomy disk | taken | its second gain: tend 535 → 437 M instructions, peak 12.3 → 6.7 MB, 26,006 → 14,769 allocations |
+| 2. The mount table read once | taken | survey-small 14,905 → 14,449 allocations, peak 11.19 → 10.95 MB |
+| 2. The catalog built once | not measured | survey-small already allocates less than Neon's |
+| 3. The whole tally in Go (`TallyTrees`, `HasNewer`, `DirOwned`) | dropped | about 1,100 lines that move what reclaim decides (families, links, stop names) out of Ergo and away from its laws and mutants; see the judgments. The folder reading above does the same work within 3% of its instructions on survey-100k |
+| 3b. An equal file and clone id taken to mean "not shared" | dropped | its own log found it wrong |
+| 4. Clones and projects surveyed at once | already there | the Opus tree asks git of several at once |
+| 4b. One type pair for `tasks.Transform` | already there | row `tasks-per-type` |
+| 5. Escapes in the Go walk; 8. `openat` and an arena | dropped | parts of the walk of step 3 |
+| 6. A quick refusal by length and byte in `holds.Of` | replaced | `path + "/"` is made once before the loop |
+| 7. `Within` by length and byte | dropped | a hand-written form of a plain prefix test: row `prefix-joined-in-loop`. It is most of why a dry run allocates 2,030 times here and 1,365 there (inferred) |
+| 9. An item's fields set, not spread | taken | 16,592 bytes of binary |
+| 9. An item written out once a report | dropped | no gain, and 16,560 bytes more |
+| 9. The remover stops at the first refusal | dropped | no change in apply-dry-run or tend |
+| 9. Whole `found` values written out | dropped, not measured | the copies it was to avoid are not there: an `append` of a value just made copies nothing |
+| 9. `hasDir`, the transcripts' checks by kind | dropped, not measured | the folder is remembered anyway; no command of the bench reads a transcript's images |
+| Names of build folders skipped in `nodeModules` | dropped | it changes what is found |
+| 10. Its reverted size experiments | dropped | its own log: each made the binary larger |
 
-| step | class | commands: before → after | binary, bytes | |
-| --- | --- | --- | --- | --- |
-| A folder is read in one `getattrlistbulk`, own bytes included (`darwin/kernel/folder_darwin.go`). Its flags tell which files share no block, so only a clone written to since is asked alone. | std, filled in `darwin` to be lifted | 100k: 9,612 → 1,899 instructions, 661,414 → 123,076 allocations, 147.9 → 53.8 allocated, peak 55.6 → 42.7. clones: 1,711 → 1,309, 240,094 → 185,391. tend: 782 → 682 | 8,921,570 → 9,006,034 | kept |
-| The process table is read once a survey, into one buffer, and a process's arguments are cut off before its environment. A folder read once is remembered for that survey. | program | small: 281 → 190 instructions, peak 35.1 → 11.7, 55,084 → 15,855 allocations. clones: 1,309 → 1,092, but 62.1 → 156.2 allocated. 100k: 1,899 → 1,630, but 53.8 → 155.3 | 9,023,330 | kept, its memory mended by the next |
-| The remembered folders are kept in many small maps, not one: std copies a whole map for each folder added (row `ref-map-update`). | compiler | clones: 156.2 → 34.7 allocated, peak 62.6 → 22.4. 100k: 155.3 → 29.6, peak 59.0 → 16.9. tend: peak 19.8 → 13.0 | 9,160,290 | kept |
-| Git names what is changed, untracked and ignored in one `status`, not two calls, and a few clones are asked at once. | program | clones: 1,086 → 917 instructions. tend: 666 → 564, 30,373 → 26,523 allocations | 9,160,194 | kept |
-| Lists are sorted by shared orderings and only where the order is read; the kernel reader and the adapter trimmed. | program, for the compiler's cost (row `sort-per-type`) | no command's instructions; 100k: peak 16.9 → 16.1. small: 15,899 → 17,116 allocations | 9,160,194 → 8,923,074 | kept |
-| The system the binary is for is a constant when it is built, so the linker leaves the other one's out. | program | binary alone | 8,923,074 → 8,889,314 | kept |
-| A finished clone is checked again by one folder reader, not two. | program | start: 763 → 762 allocations, 16,905,216 → 16,905,192 bytes allocated | 8,889,314 → 8,889,330 | kept |
-| The private size asked of every file in `getattrlistbulk`. | system | as dear as one call a file: the system computes it for each | | not taken |
-| The repeated appends of items folded into one helper. | program | binary alone | +16,608 | reverted |
-| A plain loop in place of the concurrent survey of items. | program | binary alone: -51,504, for a slower survey | | not taken |
-| The MCP server without std/rpc's transport. | std | start: 41 → 23.3 instructions, peak 4.9 → 3.7 | about -4,049,000 | not taken: row `rpc-links-http` |
+### Found while joining
 
-## For Ergo
+| step | result |
+| --- | --- |
+| A folder's children listed at their known number | kept: survey-clones peak 21.73 → 19.32 MB, 35,241 → 33,952 allocations; row `append-in-counted-loop` |
+| `std/cache` for the remembered folders | dropped: 69,000 bytes more binary |
 
-Each is the smallest program of a cost that a plain program pays. reclaim fills the first two in its own macOS adapter, to be
-lifted into std, and keeps the third's map in parts; it works around no other. Instructions and peak are the least of six runs; `nothing` is an empty program.
+## Where the line was drawn
 
-| bench/rows | class | instructions | peak, bytes | binary, bytes | what should be the default |
-| --- | --- | --- | --- | --- | --- |
-| nothing | the floor | 18,744,021 | 3,211,864 | 1,642,674 | |
-| own-bytes-one-by-one, 2,000 files | std | 64,887,250 | 5,489,240 | 1,777,410 | own bytes come with the folder's listing |
-| the same, 4,000 files | | 110,527,284 | 8,471,104 | | |
-| folder-by-pages, 2,000 files | std | 456,623,148 | 6,423,104 | 1,777,410 | a page goes on where the last one ended; twice the files cost four times as much today |
-| the same, 4,000 files | | 1,736,162,387 | 12,911,192 | | |
-| ref-map-update, 8,000 keys | compiler | 891,295,027 | 54,723,208 | 1,659,922 | an Update is in place after a Get; 4,000 keys cost 259,713,860 |
-| rpc-links-http | std | 37,783,337 | 4,555,400 | 5,804,274 | joining two strings links no network |
-| sort-per-type | compiler | 18,965,899 | 3,162,712 | 1,693,314 | a second list type costs 16,928 bytes: one sort serves all |
-| codec-encode-only | compiler | 19,091,957 | 3,277,376 | 1,877,906 | a type that is only encoded links no reader: five are linked today |
+A gain that is a special way of writing Ergo is a row, not program code, unless it sits in reclaim's macOS adapter
+(`darwin` and `darwin/kernel`: the kernel's records are handed back as they are and decoded in Ergo).
+
+1. `kernel.Folder` and `kernel.Tasks` stay: system calls std lacks, in the adapter.
+2. Neon's walk is out, though in the adapter: it also decides, which is the program's part.
+3. The remembered folders are read by `sync.Modify`, not `Get`: a plain call of std, but chosen for row `ref-map-update`.
+   Once an Update after a Get is in place, `Get` and `Update` can come back.
+4. The shared orderings are kept. They are ordinary sorts, but there are few of them because each type's sort costs 17 KB
+   (row `sort-per-type`). Without them the binary would be over main's size.
+5. An item's fields are set on one value: ordinary Ergo, and it saves what row `spread-of-own-value` costs.
+6. `slices.WithCapacity` is used in the adapter's decoder alone.
+7. `Within` and `holds.Of` are plain prefix tests again.
 
 ## Where the floor is
 
 A hundred times less is not there on this path. macOS itself spends 10,000 to 11,800 instructions on each entry of a folder it
-lists, asked for a name alone by a C program: about 1,100 million of the 1,516 million of survey-100k. Only a survey that does not list
-every folder (an index kept from the last one) goes below that, and it would measure what was there, not what is. Of the 40.7 million
-of a start, an empty Ergo program is 15.8 to 18.7 and net/http's setup most of the rest.
+lists, asked for a name alone by a C program: about 1,100 of the 1,500 million of survey-100k. Only a survey that does not list
+every folder (an index kept from the last one) goes below that, and it would say what was there, not what is. Of the 40 million of a
+start, an empty Ergo program is about 16 and net/http's setup, linked by `std/rpc`, most of the rest. Those are Ergo's:
+[bench/rows](bench/rows/README.md).

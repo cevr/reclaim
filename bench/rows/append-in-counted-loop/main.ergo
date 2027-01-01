@@ -1,0 +1,13 @@
+// A loop over a known range appends one item a turn: the list grows by doubling, each time a new copy.
+// slices.WithCapacity avoids it by hand.
+
+type Kid { Name string, Size int, Own int, Links int, At int }
+
+func main() needs Console {
+	let n = 20000
+	let mut all = []Kid{}
+	for i in 0..n {
+		all = all.Append(Kid{Name: "k", Size: i, Own: i, Links: 1, At: i})
+	}
+	Console.Println("\(all.Len())")
+}

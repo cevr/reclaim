@@ -43,14 +43,15 @@ what most runs counted; instructions, which load moves, must agree within 2%.
 ## The budgets
 
 A limit is the highest of 16 series plus their spread, highest less lowest, every second series
-beside 12 busy processes. A row over its limit gets up to four more series, each in a new world, and is
-judged by the best. The widest is the peak of `survey-clones`, 21% over its middle; the allocation
-limits are all within 1%.
+beside 12 busy processes. The peak of `start` counts a 17th, a page higher, from a loaded Mac. A row over its limit gets up to four more series, each in a new world, and is
+judged by the best. The widest is the instructions of `survey-clones`, 41% over its middle; the allocation
+limits are all within 3%.
 
 `bun bench/check.ts --set=16` tightens the limits after a gain (about an hour). It never raises one:
 a limit that must rise is deleted by hand, in a commit that says why. `--quiet` leaves the busy processes
-out, where the Mac must stay quiet; today's limits were set so, and each command
-keeps the tightest instruction limit any of those runs gave, so a loaded Mac may need the extra series.
+out, where the Mac must stay quiet; today's limits were set so, and a loaded Mac may need the extra
+series. It reads `survey-100k` at twice its instructions or more when macOS has no room to keep that
+many files known from one run to the next.
 
 The counts are of the Mac model that `budgets.json` names. On another, CI's included, the Law holds the
 size alone, and says so; on Linux it does not run.

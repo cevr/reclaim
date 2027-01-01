@@ -1,0 +1,11 @@
+// A Mac's mount table alone is asked for: std/os/host links its Linux readers of /proc as well.
+
+import os/host
+
+func main() needs Ambient | Console {
+	let mounts = host.NewHost().Mounts() catch {
+	case host.Unavailable, host.Malformed:
+		[]host.Mount{}
+	}
+	Console.Println("\(mounts.Len() > 0)")
+}

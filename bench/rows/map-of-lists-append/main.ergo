@@ -1,0 +1,18 @@
+// A list kept in a map gets one more item: the whole list is copied each time, so n items cost n * n.
+
+import option
+
+let items = 2000
+
+func main() needs Console {
+	let mut all = Map[string, []int]{}
+	for i in 0..items {
+		all["a"] = (match all.Get("a") {
+		case option.Some[[]int] as met:
+			met.Value
+		case option.None:
+			[]int{}
+		}).Append(i)
+	}
+	Console.Println("\(all.Len())")
+}

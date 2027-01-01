@@ -1,0 +1,44 @@
+import io
+import os
+
+type Big {
+	A     string,
+	B     string,
+	C     string,
+	D     string,
+	E     string,
+	F     string,
+	G     string,
+	H     string,
+	I     string,
+	J     string,
+	K     string,
+	L     string,
+	M     int,
+	N     int,
+	O     int,
+	P     int,
+	Tags  []string,
+	Paths []string,
+}
+
+func build(n int) Big {
+	let base = Big{A: "", B: "", C: "", D: "", E: "", F: "", G: "", H: "", I: "", J: "", K: "", L: "", M: 0, N: 0, O: 0, P: 0, Tags: []string{"a", "b"}, Paths: []string{"/x"}}
+	let mut cur = base
+	for i in 0..n {
+		let s1 = Big{..cur, A: "a", M: i}
+		let s2 = Big{..s1, B: "b", N: i + 1}
+		let s3 = Big{..s2, C: "c", O: i + 2}
+		let s4 = Big{..s3, D: "d", P: i + 3}
+		cur = Big{..s4, E: "e", F: "f"}
+	}
+	cur
+}
+
+func main() needs os.Ambient {
+	let n = 1000 + os.NewHost().Args().Len()
+	let b = build(n)
+	with context { io.Stdout: io.NewHost() } {
+		io.Stdout.Println("\(b.M)")
+	}
+}

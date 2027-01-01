@@ -1,0 +1,13 @@
+import io
+import os
+import os/host
+
+func main() needs os.Ambient {
+	let mounts = host.NewHost().Mounts() catch {
+	case host.Unavailable, host.Malformed:
+		[]host.Mount{}
+	}
+	with context { io.Stdout: io.NewHost() } {
+		io.Stdout.Println("\(mounts.Len())")
+	}
+}

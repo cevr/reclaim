@@ -1,0 +1,23 @@
+import io
+import os
+
+type Way = ByPath{} | ByCommand{Argv []string, Dir string} | Trim{Cutoff int}
+type Entry { Rule string, Paths []string, How Way, Tags []string }
+
+func collect(n int) []Entry {
+	let mut out = []Entry{}
+	for i in 0..n {
+		out = out.Append(Entry{Rule: "r1", Paths: []string{"/a", "/b"}, How: ByCommand{Argv: []string{"go", "clean"}, Dir: ""}, Tags: []string{"cache"}})
+		out = out.Append(Entry{Rule: "r2", Paths: []string{"/c"}, How: Trim{Cutoff: i}, Tags: []string{"trim"}})
+		out = out.Append(Entry{Rule: "r3", Paths: []string{"/d"}, How: ByPath, Tags: []string{"path"}})
+	}
+	out
+}
+
+func main() needs os.Ambient {
+	let n = 2000 + os.NewHost().Args().Len()
+	let all = collect(n)
+	with context { io.Stdout: io.NewHost() } {
+		io.Stdout.Println("\(all.Len())")
+	}
+}

@@ -1,0 +1,29 @@
+import io
+import os
+
+type Bucket { Key string, Items []string }
+
+func fill(n int) int {
+	let mut buckets = []Bucket{}
+	for i in 0..20 {
+		buckets = buckets.Append(Bucket{Key: "k\(i)", Items: []string{}})
+	}
+	for i in 0..n {
+		let idx = i % 20
+		let cur = buckets[idx]
+		buckets[idx] = Bucket{Key: cur.Key, Items: cur.Items.Append("v\(i)")}
+	}
+	let mut total = 0
+	for b in buckets {
+		total = total + b.Items.Len()
+	}
+	total
+}
+
+func main() needs os.Ambient {
+	let n = 1000 + os.NewHost().Args().Len()
+	let total = fill(n)
+	with context { io.Stdout: io.NewHost() } {
+		io.Stdout.Println("\(total)")
+	}
+}

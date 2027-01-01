@@ -1,0 +1,29 @@
+import io
+import os
+import strings
+
+func countWithin(paths []string, roots []string) int {
+	let mut hits = 0
+	for p in paths {
+		for r in roots {
+			if p == r || strings.HasPrefix(p, r+"/") {
+				hits = hits + 1
+				break
+			}
+		}
+	}
+	hits
+}
+
+func main() needs os.Ambient {
+	let n = 2000 + os.NewHost().Args().Len()
+	let roots = []string{"/System", "/usr", "/bin", "/sbin", "/Library", "/Applications", "/Users/u/.ssh", "/Users/u/.gnupg", "/Users/u/.aws", "/Users/u/Documents"}
+	let mut paths = []string{}
+	for i in 0..n {
+		paths = paths.Append("/Users/u/Library/Caches/go-build/00/entry-\(i)")
+	}
+	let hits = countWithin(paths, roots)
+	with context { io.Stdout: io.NewHost() } {
+		io.Stdout.Println("\(hits)")
+	}
+}

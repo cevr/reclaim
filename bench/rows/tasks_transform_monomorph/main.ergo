@@ -1,0 +1,23 @@
+import io
+import os
+import slices
+import tasks
+
+type JobA { Name string, Paths []string, Flags []string, Score int }
+type JobB { Path string, Label string, Count int }
+type OutA { ID string, Total int, Notes []string }
+type OutB { Key string, Bytes int, Tags []string }
+
+func main() needs os.Ambient {
+	let a = tasks.Transform([]JobA{JobA{Name: "a", Paths: []string{"/a"}, Flags: []string{}, Score: 1}}, 2, func(j JobA) OutA {
+		OutA{ID: j.Name, Total: j.Score, Notes: j.Paths}
+	})
+	let b = tasks.Transform([]JobB{JobB{Path: "/b", Label: "b", Count: 2}}, 2, func(j JobB) OutB {
+		OutB{Key: j.Label, Bytes: j.Count, Tags: []string{j.Path}}
+	})
+	let sa = slices.SortFunc(a, func(x OutA, y OutA) int { y.Total - x.Total })
+	let sb = slices.SortFunc(b, func(x OutB, y OutB) int { y.Bytes - x.Bytes })
+	with context { io.Stdout: io.NewHost() } {
+		io.Stdout.Println("\(sa.Len() + sb.Len())")
+	}
+}

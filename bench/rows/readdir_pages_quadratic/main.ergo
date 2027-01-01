@@ -1,0 +1,33 @@
+import fs
+import io
+import option
+import os
+
+func countDir(dir string) int needs fs.Pages {
+	let mut from = fs.DirStart()
+	let mut more = true
+	let mut n = 0
+	for more {
+		let page = fs.Pages.ReadDirPage(dir, from, 256) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			break
+		}
+		n = n + page.Children.Len()
+		match page.Next {
+		case option.Some[fs.DirCursor] as next:
+			from = next.Value
+		case option.None:
+			more = false
+		}
+	}
+	n
+}
+
+func main() needs os.Ambient {
+	let args = os.NewHost().Args()
+	let dir = if args.Len() > 0 { args[0] } else { "." }
+	let n = with context { fs.Pages: fs.NewHost() } { countDir(dir) }
+	with context { io.Stdout: io.NewHost() } {
+		io.Stdout.Println("\(n)")
+	}
+}

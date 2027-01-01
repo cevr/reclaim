@@ -1,0 +1,36 @@
+import io
+import json
+import os
+
+type Record {
+	ID       string,
+	Kind     string,
+	Rule     string,
+	Path     string,
+	Category string,
+	What     string,
+	Why      string,
+	Comes    string,
+	Own      int,
+	Alloc    int,
+	Files    int,
+	Tags     []string,
+}
+
+type Report {
+	Plan  string,
+	Items []Record,
+}
+
+func main() needs os.Ambient {
+	let r = Report{
+		Plan:  "p0",
+		Items: []Record{
+			Record{ID: "a", Kind: "tree", Rule: "cache", Path: "/tmp/a", Category: "caches", What: "cache", Why: "old", Comes: "rebuilt", Own: 1024, Alloc: 1024, Files: 1, Tags: []string{"x"}},
+		},
+	}
+	let text = json.Encode(json.Codec[Report]{MaxBytes: 0, MaxDepth: 0}, r)
+	with context { io.Stdout: io.NewHost() } {
+		io.Stdout.Println(text)
+	}
+}

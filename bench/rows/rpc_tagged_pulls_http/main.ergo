@@ -1,0 +1,11 @@
+import io
+import os
+import rpc
+
+func main() needs os.Ambient {
+	let args = os.NewHost().Args()
+	let out = if args.Len() > 0 && args[0] == "tag" { rpc.Tagged("Ping", "{}") } else { "ok" }
+	with context { io.Stdout: io.NewHost() } {
+		io.Stdout.Println(out)
+	}
+}

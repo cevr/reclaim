@@ -1,0 +1,34 @@
+import io
+import option
+import os
+
+func group(n int) int {
+	let mut m = Map[string, []int]{}
+	for i in 0..n {
+		let k = "k\(i % 10)"
+		let cur = match m.Get(k) {
+		case option.Some[[]int] as found:
+			found.Value
+		case option.None:
+			[]int{}
+		}
+		m[k] = cur.Append(i)
+	}
+	let mut total = 0
+	for i in 0..10 {
+		match m.Get("k\(i)") {
+		case option.Some[[]int] as found:
+			total = total + found.Value.Len()
+		case option.None:
+		}
+	}
+	total
+}
+
+func main() needs os.Ambient {
+	let n = 2000 + os.NewHost().Args().Len()
+	let total = group(n)
+	with context { io.Stdout: io.NewHost() } {
+		io.Stdout.Println("\(total)")
+	}
+}

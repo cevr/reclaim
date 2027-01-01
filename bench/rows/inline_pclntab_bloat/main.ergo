@@ -1,0 +1,24 @@
+import io
+import os
+import strings
+
+func wrap(a string, b string) string {
+	if strings.HasPrefix(a, "/") { a + "/" + b } else { b }
+}
+
+func check(p string) bool {
+	strings.HasPrefix(p, "/a/") || strings.HasPrefix(p, "/b/") || strings.HasPrefix(p, "/c/")
+}
+
+func main() needs os.Ambient {
+	let mut n = 0
+	for x in []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+		if check(wrap("/a", x)) { n = n + 1 }
+		if check(wrap("/b", x)) { n = n + 1 }
+		if check(wrap("/c", x)) { n = n + 1 }
+		if check(wrap("/d", x)) { n = n + 1 }
+	}
+	with context { io.Stdout: io.NewHost() } {
+		io.Stdout.Println("\(n)")
+	}
+}

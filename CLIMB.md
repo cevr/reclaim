@@ -5,18 +5,18 @@ what it was worth, whether it stayed, and whose cost it was: reclaim's (program)
 
 | command | instructions, millions | peak, MB | allocations | allocated, MB | wall, ms |
 | --- | --- | --- | --- | --- | --- |
-| start | 40.6 → 40.7 | 4.5 → 4.5 | 763 → 763 | 16.9 → 16.9 | 6.2 → 5.3 |
-| survey-small | 284.2 → 181.1 | 35.2 → 11.3 | 55,444 → 17,112 | 46.7 → 24.5 | 93.7 → 82.2 |
-| survey-clones | 1661.9 → 863.5 | 52.8 → 23.4 | 240,109 → 42,208 | 68.8 → 35.9 | 742.7 → 260.0 |
-| survey-100k | 9472.7 → 1509.0 | 54.8 → 16.1 | 661,400 → 34,810 | 148.1 → 28.9 | 916.8 → 276.0 |
-| apply-dry-run | 42.0 → 42.2 | 4.7 → 4.8 | 2,161 → 2,161 | 17.1 → 17.1 | 8.6 → 6.8 |
-| tend-idle | 49.1 → 49.5 | 4.6 → 4.6 | 835 → 835 | 16.9 → 16.9 | 27.7 → 25.2 |
-| tend | 725.1 → 538.3 | 27.7 → 12.5 | 45,483 → 28,568 | 39.4 → 25.6 | 125.7 → 99.4 |
+| start | 40.6 → 40.7 | 4.5 → 4.6 | 763 → 762 | 16.9 → 16.9 | 6.2 → 7.4 |
+| survey-small | 284.2 → 180.9 | 35.2 → 11.4 | 55,444 → 17,106 | 46.7 → 24.5 | 93.7 → 69.0 |
+| survey-clones | 1661.9 → 877.6 | 52.8 → 23.4 | 240,109 → 42,229 | 68.8 → 35.9 | 742.7 → 272.1 |
+| survey-100k | 9472.7 → 1511.1 | 54.8 → 16.1 | 661,400 → 34,832 | 148.1 → 28.9 | 916.8 → 338.2 |
+| apply-dry-run | 42.0 → 42.1 | 4.7 → 4.8 | 2,161 → 2,160 | 17.1 → 17.1 | 8.6 → 6.3 |
+| tend-idle | 49.1 → 48.4 | 4.6 → 4.6 | 835 → 835 | 16.9 → 16.9 | 27.7 → 18.3 |
+| tend | 725.1 → 537.4 | 27.7 → 12.6 | 45,483 → 28,566 | 39.4 → 25.6 | 125.7 → 93.0 |
 
-The binary: 8,921,570 → 8,889,314 bytes. Each column is the least of 40 runs, before and after measured in two sittings
+The binary: 8,921,570 → 8,889,330 bytes. Each column is the least of 40 runs, before and after measured in two sittings
 (the "before" is `bench/results.json` at f359a52). Wall time follows the load of the Mac.
 
-The TypeScript original, in the same sitting as "after": small 414 ms, clones 578 ms, 100k 1081 ms.
+The TypeScript original, in the same sitting as "after": small 386 ms, clones 441 ms, 100k 786 ms.
 
 ## The top costs
 
@@ -43,6 +43,7 @@ The Mac was shared, so wall times of two steps do not compare; the table above h
 | Git names what is changed, untracked and ignored in one `status`, not two calls, and a few clones are asked at once. | program | clones: 1,086 → 917 instructions. tend: 666 → 564, 30,373 → 26,523 allocations | 9,160,194 | kept |
 | Lists are sorted by shared orderings and only where the order is read; the kernel reader and the adapter trimmed. | program, for the compiler's cost (row `sort-per-type`) | no command's instructions; 100k: peak 16.9 → 16.1. small: 15,899 → 17,116 allocations | 9,160,194 → 8,923,074 | kept |
 | The system the binary is for is a constant when it is built, so the linker leaves the other one's out. | program | binary alone | 8,923,074 → 8,889,314 | kept |
+| A finished clone is checked again by one folder reader, not two. | program | start: 763 → 762 allocations, 16,905,216 → 16,905,192 bytes allocated | 8,889,314 → 8,889,330 | kept |
 | The private size asked of every file in `getattrlistbulk`. | system | as dear as one call a file: the system computes it for each | | not taken |
 | The repeated appends of items folded into one helper. | program | binary alone | +16,608 | reverted |
 | A plain loop in place of the concurrent survey of items. | program | binary alone: -51,504, for a slower survey | | not taken |

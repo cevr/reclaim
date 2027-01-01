@@ -4,145 +4,145 @@
   "go": "go1.27.4",
   "bun": "1.4.4",
   "bytes": {
-    "bin/reclaim": 8889314,
+    "bin/reclaim": 8889330,
     "Bun, for the original": 88660864
   },
   "rows": {
     "an empty C program": {
       "bytes": 16840,
-      "instructions": 7939667,
-      "peak": 1278360,
-      "own_cpu_us": 801,
-      "cpu_us": 801,
-      "rss": 1703936,
-      "wall_us": 1283
+      "instructions": 7945073,
+      "peak": 1294744,
+      "own_cpu_us": 1109,
+      "cpu_us": 1109,
+      "rss": 1720320,
+      "wall_us": 2108
     },
     "an empty Ergo program": {
       "bytes": 1642674,
-      "instructions": 15770633,
-      "peak": 2703912,
-      "own_cpu_us": 1525,
-      "cpu_us": 1530,
-      "rss": 4161536,
-      "wall_us": 2073
+      "instructions": 15769523,
+      "peak": 2720296,
+      "own_cpu_us": 1917,
+      "cpu_us": 1981,
+      "rss": 4177920,
+      "wall_us": 2839
     },
     "start": {
-      "instructions": 40694239,
-      "peak": 4506248,
-      "own_cpu_us": 3850,
-      "cpu_us": 4066,
+      "instructions": 40720800,
+      "peak": 4555400,
+      "own_cpu_us": 4681,
+      "cpu_us": 4689,
       "rss": 11763712,
-      "wall_us": 5264,
-      "allocations": 763,
-      "allocated": 16905248
+      "wall_us": 7414,
+      "allocations": 762,
+      "allocated": 16905192
     },
     "survey-small": {
-      "instructions": 181121319,
-      "peak": 11338448,
-      "own_cpu_us": 18076,
-      "cpu_us": 52039,
-      "rss": 19447808,
-      "wall_us": 82162,
-      "allocations": 17112,
-      "allocated": 24527632
+      "instructions": 180920911,
+      "peak": 11371168,
+      "own_cpu_us": 18600,
+      "cpu_us": 50917,
+      "rss": 19464192,
+      "wall_us": 68956,
+      "allocations": 17106,
+      "allocated": 24526280
     },
     "survey-clones": {
-      "instructions": 863465836,
-      "peak": 23380688,
-      "own_cpu_us": 92127,
-      "cpu_us": 384108,
-      "rss": 31522816,
-      "wall_us": 259952,
-      "allocations": 42208,
-      "allocated": 35947000
+      "instructions": 877557832,
+      "peak": 23397048,
+      "own_cpu_us": 98553,
+      "cpu_us": 399613,
+      "rss": 31555584,
+      "wall_us": 272116,
+      "allocations": 42229,
+      "allocated": 35943512
     },
     "survey-100k": {
-      "instructions": 1509048680,
-      "peak": 16057016,
-      "own_cpu_us": 183092,
-      "cpu_us": 324664,
+      "instructions": 1511065288,
+      "peak": 16056992,
+      "own_cpu_us": 203821,
+      "cpu_us": 387836,
       "rss": 24166400,
-      "wall_us": 276015,
-      "allocations": 34810,
-      "allocated": 28899000
+      "wall_us": 338155,
+      "allocations": 34832,
+      "allocated": 28935376
     },
     "apply-dry-run": {
-      "instructions": 42165195,
+      "instructions": 42111447,
       "peak": 4752008,
-      "own_cpu_us": 4440,
-      "cpu_us": 4668,
-      "rss": 12238848,
-      "wall_us": 6824,
-      "allocations": 2161,
-      "allocated": 17093728
+      "own_cpu_us": 4487,
+      "cpu_us": 4493,
+      "rss": 12222464,
+      "wall_us": 6266,
+      "allocations": 2160,
+      "allocated": 17093672
     },
     "tend-idle": {
-      "instructions": 49499174,
-      "peak": 4588216,
-      "own_cpu_us": 6030,
-      "cpu_us": 10475,
-      "rss": 12042240,
-      "wall_us": 25204,
+      "instructions": 48412121,
+      "peak": 4620960,
+      "own_cpu_us": 5951,
+      "cpu_us": 10463,
+      "rss": 12058624,
+      "wall_us": 18335,
       "allocations": 835,
       "allocated": 16927408
     },
     "tend": {
-      "instructions": 538284044,
-      "peak": 12534456,
-      "own_cpu_us": 48727,
-      "cpu_us": 72485,
+      "instructions": 537375530,
+      "peak": 12550840,
+      "own_cpu_us": 48873,
+      "cpu_us": 72516,
       "rss": 20512768,
-      "wall_us": 99442,
-      "allocations": 28568,
-      "allocated": 25613856
+      "wall_us": 92983,
+      "allocations": 28566,
+      "allocated": 25613640
     },
     "survey-small, this Mac's processes": {
-      "instructions": 387066609,
-      "peak": 14959312,
-      "own_cpu_us": 48275,
-      "cpu_us": 89279,
-      "rss": 23035904,
-      "wall_us": 120341
+      "instructions": 370111430,
+      "peak": 14533328,
+      "own_cpu_us": 45550,
+      "cpu_us": 90832,
+      "rss": 22609920,
+      "wall_us": 126216
     },
     "survey-small, the TypeScript original": {
-      "instructions": 179977917,
-      "peak": 10093264,
-      "own_cpu_us": 25166,
-      "cpu_us": 362528,
-      "rss": 25542656,
-      "wall_us": 413909
+      "instructions": 172769103,
+      "peak": 10338976,
+      "own_cpu_us": 28597,
+      "cpu_us": 332695,
+      "rss": 25149440,
+      "wall_us": 385980
     },
     "survey-clones, this Mac's processes": {
-      "instructions": 1283614587,
-      "peak": 27214520,
-      "own_cpu_us": 194567,
-      "cpu_us": 560311,
-      "rss": 35373056,
-      "wall_us": 376321
+      "instructions": 1078100841,
+      "peak": 26346168,
+      "own_cpu_us": 136756,
+      "cpu_us": 452422,
+      "rss": 34488320,
+      "wall_us": 295646
     },
     "survey-clones, the TypeScript original": {
-      "instructions": 262404709,
-      "peak": 13189864,
-      "own_cpu_us": 39627,
-      "cpu_us": 587925,
-      "rss": 29179904,
-      "wall_us": 577934
+      "instructions": 262762769,
+      "peak": 13091512,
+      "own_cpu_us": 36227,
+      "cpu_us": 503428,
+      "rss": 29327360,
+      "wall_us": 441445
     },
     "survey-100k, this Mac's processes": {
-      "instructions": 2203683958,
-      "peak": 19825336,
-      "own_cpu_us": 347305,
-      "cpu_us": 490110,
-      "rss": 27918336,
-      "wall_us": 372647
+      "instructions": 1711341184,
+      "peak": 19235512,
+      "own_cpu_us": 220564,
+      "cpu_us": 356162,
+      "rss": 27328512,
+      "wall_us": 263503
     },
     "survey-100k, the TypeScript original": {
-      "instructions": 366835389,
-      "peak": 12436176,
-      "own_cpu_us": 52749,
-      "cpu_us": 1948168,
-      "rss": 29409280,
-      "wall_us": 1081108
+      "instructions": 343688726,
+      "peak": 11649768,
+      "own_cpu_us": 42750,
+      "cpu_us": 1460201,
+      "rss": 28196864,
+      "wall_us": 786054
     }
   }
 }

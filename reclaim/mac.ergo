@@ -414,8 +414,11 @@ func foldersOf(l clones.Folder) []string {
 func folders(dir string) []string needs clones.Clones { foldersOf(look(dir)) }
 
 // look is the folder at dir in one reading, empty when it cannot be read.
-func look(dir string) clones.Folder needs clones.Clones {
-	clones.Clones.ReadFolder(dir, clones.Nothing()) catch {
+func look(dir string) clones.Folder needs clones.Clones { lookFor(dir, clones.Nothing()) }
+
+// lookFor is look with what ask wants said.
+func lookFor(dir string, ask clones.Ask) clones.Folder needs clones.Clones {
+	clones.Clones.ReadFolder(dir, ask) catch {
 	case fs.NotFound, fs.Denied, fs.Failed:
 		clones.Empty()
 	}

@@ -437,7 +437,7 @@ func serviceOf(h hostOf, setup reclaim.Setup, plans string) service.Service need
 			Command:  command.NewRemover(h.whole, files, h.owns, h.held, guard),
 			Agents:   cull.NewRemover(files, files, h.owns, h.held, files, moves.NewHost(), guard, time.NewHost()),
 			Unowned:  unowned.NewRemover(h.table, signal, h.runner, files, h.owns, guard, unlinks),
-			Finished: finished.NewRemover(asks, files, h.owns, guard, unlinks),
+			Finished: finished.NewRemover(asks, h.owns, guard, unlinks),
 		},
 		Stopper: signal,
 		Gauge:   if h.mac { statfs.NewDf(h.runner) } else { statfs.NewGauge(h.linux, h.linux, h.runner) },

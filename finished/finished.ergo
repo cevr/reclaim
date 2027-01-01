@@ -13,14 +13,13 @@ import slices
 // Remover hands a clone that is still finished to then.
 type Remover {
 	tools tools.Tools,
-	pages fs.Pages,
 	owned clones.Clones,
 	guard reclaim.Guard,
 	then  reclaim.Remover,
 } implements reclaim.Remover
 
 // NewRemover is the remover over the given capabilities.
-func NewRemover(asks tools.Tools, pages fs.Pages, owned clones.Clones, guard reclaim.Guard, then reclaim.Remover) Remover { Remover{tools: asks, pages: pages, owned: owned, guard: guard, then: then} }
+func NewRemover(asks tools.Tools, owned clones.Clones, guard reclaim.Guard, then reclaim.Remover) Remover { Remover{tools: asks, owned: owned, guard: guard, then: then} }
 
 // Remove removes c's clone, or is Stale with what it holds now.
 func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
@@ -30,7 +29,7 @@ func Remove(r Remover, c reclaim.Candidate) reclaim.Outcome {
 	case reclaim.ByCommand, reclaim.ByPath, reclaim.Contents, reclaim.Trim, reclaim.ToTrash, reclaim.Cull, reclaim.Prune, reclaim.Unowned, reclaim.Held:
 		return reclaim.Skipped{Why: "this remover only takes finished clones"}
 	}
-	let why = with context { fs.Pages: r.pages, clones.Clones: r.owned, tools.Tools: r.tools } { reclaim.Unfinished(r.guard, reclaim.PathsOf(c), cutoff) }
+	let why = with context { clones.Clones: r.owned, tools.Tools: r.tools } { reclaim.Unfinished(r.guard, reclaim.PathsOf(c), cutoff) }
 	if why == "" { r.then.Remove(c) } else { reclaim.Stale{Why: why} }
 }
 
@@ -72,7 +71,7 @@ law AskedAgainBeforeItGoes(since uint8, text string) {
 	}
 	let before = memory.Snapshot(h.Disk)
 	let now = tools.Fixed{Answers: reclaim.RowAnswers(row, if what == 1 { 0 } else if what == 2 { 1 } else { 9 })}
-	let did = NewRemover(now, h.Disk, clones.NewExtents(h.Disk, h.Disk), plan.Guard, disk.NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk, h.Disk), h.Held, h.Disk, plan.Guard)).Remove(found[0])
+	let did = NewRemover(now, clones.NewExtents(h.Disk, h.Disk), plan.Guard, disk.NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk, h.Disk), h.Held, h.Disk, plan.Guard)).Remove(found[0])
 	let has = func(p string) bool { memory.Has(h.Disk, p) }
 	match did {
 	case reclaim.Removed:

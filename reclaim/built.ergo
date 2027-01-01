@@ -252,7 +252,7 @@ let rowRefusals = []string{"a change that is not committed", "a commit no remote
 // not to be removed, or nothing: it was written to since cutoff, has a change
 // git does not have, a commit no remote branch has, a stash, a worktree of
 // another folder, or a file with a protected name that git ignores.
-func Unfinished(g Guard, paths []Path, cutoff int) string needs fs.Pages | clones.Clones | tools.Tools {
+func Unfinished(g Guard, paths []Path, cutoff int) string needs clones.Clones | tools.Tools {
 	if paths.Len() == 0 {
 		return "it names no clone"
 	}
@@ -265,7 +265,7 @@ func Unfinished(g Guard, paths []Path, cutoff int) string needs fs.Pages | clone
 			return "\(p.text) was written to"
 		}
 	}
-	if kids(clone+"/.git/worktrees").Len() > 0 {
+	if lookFor(clone+"/.git/worktrees", clones.Each(false)).Kids.Len() > 0 {
 		return "it has worktrees elsewhere"
 	}
 	let mut ignored = []string{}

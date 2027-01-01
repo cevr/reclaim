@@ -370,7 +370,7 @@ func linesOf(s Surveyed, rules []string) []string {
 			out = out.Append("\(c.ID) \(ActionOf(c)) \(ownOf(c))")
 		}
 	}
-	slices.SortFunc(out, strings.Compare)
+	slices.Sort(out)
 }
 
 // ATendTakesTheFullSurveysItems: a survey for some rules lists for them what the

@@ -230,21 +230,20 @@ func Survey(plan Plan) Surveyed needs fs.Pages | clones.Clones | host.System | h
 			}
 		}
 	}
+	let (procs, unread) = processesOf(plan)
 	match plan.Mac {
 	case option.Some[MacPlan] as m:
-		surveyMac(plan, m.Value, held, &out)
+		surveyMac(plan, m.Value, held, procs, &out)
 	case option.None:
 	}
 	if plan.Only != option.None {
-		out.Candidates = slices.SortFunc(out.Candidates, byOwnDescending)
+		out.Candidates = byOwnDescending(out.Candidates)
 		return out
 	}
-	let procs = surveyProcesses(plan) catch {
-	case host.Unavailable, host.Malformed:
+	if unread {
 		out.Problems = out.Problems.Append("cannot read the process table")
-		[]Candidate{}
 	}
-	out.Candidates = slices.SortFunc(out.Candidates, byOwnDescending).Concat(procs)
+	out.Candidates = byOwnDescending(out.Candidates).Concat(surveyProcesses(plan, procs))
 	out
 }
 
@@ -396,45 +395,21 @@ func goTrims(plan Plan, r Rule, p Path, root fs.Entry, out mut Surveyed) needs f
 	let mut files = []int{0, 0, 0, 0, 0}
 	for name in GoEntryDirs() {
 		let dir = p.text + "/" + name
-		let mut from = fs.DirStart()
-		let mut more = true
-		for more {
-			let page = fs.Pages.ReadDirPage(dir, from, pageLimit) catch {
-			case fs.NotFound, fs.Denied, fs.Failed:
-				break
+		let here = clones.Clones.ReadFolder(dir, clones.Each(exclusive)) catch {
+		case fs.NotFound, fs.Denied, fs.Failed:
+			continue
+		}
+		for c in here.Kids {
+			if !GoEntry(c.Name) || c.Kind != fs.FileEntry {
+				continue
 			}
-			for c in page.Children {
-				if !GoEntry(c.Name) {
-					continue
+			measured = measured && c.Owned.Method == fs.Extents
+			for j, d in trimAges {
+				if c.Changed < plan.Now-d.Seconds {
+					alloc[j] = alloc[j] + c.Allocated
+					own[j] = own[j] + c.Owned.Allocated - c.Owned.Shared
+					files[j] = files[j] + 1
 				}
-				match c.Entry.Kind {
-				case fs.FileEntry:
-				case fs.DirEntry, fs.SymlinkEntry, fs.OtherEntry:
-					continue
-				}
-				let used = int(c.Entry.ModTime.UnixSeconds())
-				let a = c.Entry.AllocatedBytes
-				let o = if exclusive { exclusiveOf(dir + "/" + c.Name) } else { option.Some[int]{Value: a} }
-				let mine = match o {
-				case option.Some[int] as got:
-					got.Value
-				case option.None:
-					measured = false
-					a
-				}
-				for j, d in trimAges {
-					if used < plan.Now-d.Seconds {
-						alloc[j] = alloc[j] + a
-						own[j] = own[j] + mine
-						files[j] = files[j] + 1
-					}
-				}
-			}
-			match page.Next {
-			case option.Some[fs.DirCursor] as next:
-				from = next.Value
-			case option.None:
-				more = false
 			}
 		}
 	}
@@ -570,21 +545,27 @@ func sharesExtents(path string) bool needs host.Volumes {
 	slices.Contains(sharingFileSystems, m.Info.FSType)
 }
 
+// processesOf is the process table, read once for all that asks of it, and
+// whether it could not be read: none of a plan of a few rules that asks nothing.
+func processesOf(plan Plan) ([]host.Process, bool) needs host.System {
+	if plan.Mac == option.None && plan.Only != option.None {
+		return ([]host.Process{}, false)
+	}
+	let all = host.System.Processes() catch {
+	case host.Unavailable, host.Malformed:
+		return ([]host.Process{}, true)
+	}
+	(all, false)
+}
+
 // surveyProcesses lists the plan's ProcessLimit processes with the most
 // resident memory. A protected process, and the surveying process, is
 // Held; under ListOnly every process is.
-func surveyProcesses(plan Plan) []Candidate fails host.Unavailable | host.Malformed needs host.System {
-	let all = try host.System.Processes()
-	let mut live = []host.Process{}
-	for p in all {
-		if p.RSSBytes > int64(0) {
-			live = live.Append(p)
-		}
-	}
-	let ranked = slices.SortFunc(live, byRSSDescending)
+func surveyProcesses(plan Plan, all []host.Process) []Candidate {
 	let mut out = []Candidate{}
-	for p in ranked {
-		if out.Len() >= plan.ProcessLimit {
+	for at in ranked(all.Len(), func(a int, b int) int { byRSSDescending(all[a], all[b]) }) {
+		let p = all[at]
+		if out.Len() >= plan.ProcessLimit || p.RSSBytes <= int64(0) {
 			break
 		}
 		out = out.Append(Candidate{
@@ -630,10 +611,22 @@ func ownOf(c Candidate) int {
 	}
 }
 
-func byOwnDescending(a Candidate, b Candidate) int {
-	let x = ownOf(a)
-	let y = ownOf(b)
-	if x > y { -1 } else if x < y { 1 } else { strings.Compare(a.ID, b.ID) }
+// byOwnDescending is all, the most own bytes first and then by id.
+func byOwnDescending(all []Candidate) []Candidate {
+	let own = slices.Transform(all, func(c Candidate) int { ownOf(c) })
+	slices.Transform(ranked(all.Len(), func(a int, b int) int { if own[a] != own[b] { own[b] - own[a] } else { strings.Compare(all[a].ID, all[b].ID) } }), func(i int) Candidate { all[i] })
+}
+
+// ranked is 0..n in the order compare gives them: the places of things too big to move about.
+func ranked(n int, compare func(a int, b int) int) []int { slices.SortFunc(upTo(n), compare) }
+
+// upTo is 0..n as a list.
+func upTo(n int) []int {
+	let mut out = []int{}
+	for i in 0..n {
+		out = out.Append(i)
+	}
+	out
 }
 
 func byRSSDescending(a host.Process, b host.Process) int {
@@ -781,7 +774,7 @@ func Resolve(l HomeLinks, path string) string fails fs.NotFound | fs.Denied | fs
 
 // SurveyHome is the survey of plan on the sample home h.
 func SurveyHome(h memory.Home, plan Plan) Surveyed {
-	with context { fs.Pages: h.Disk, clones.Clones: clones.NewExtents(h.Disk), holds.Holds: h.Held, tools.Tools: h.Tools, host.System: h.Table, host.Volumes: h.Table, Links: LinksOf(h) } {
+	with context { fs.Pages: h.Disk, clones.Clones: clones.NewExtents(h.Disk, h.Disk), holds.Holds: h.Held, tools.Tools: h.Tools, host.System: h.Table, host.Volumes: h.Table, Links: LinksOf(h) } {
 		Survey(plan)
 	}
 }

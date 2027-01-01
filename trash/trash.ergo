@@ -227,7 +227,7 @@ func lawOf(text string) (memory.Home, reclaim.Plan, reclaim.Surveyed) fails memo
 let lawBin = Bin{Home: lawHome, User: 501, Suffix: "3.04.05 PM"}
 
 func over(h memory.Home, plan reclaim.Plan, mover moves.Moves, bin Bin) Remover {
-	NewRemover(h.Disk, clones.NewExtents(h.Disk), h.Held, mover, plan.Guard, bin)
+	NewRemover(h.Disk, clones.NewExtents(h.Disk, h.Disk), h.Held, mover, plan.Guard, bin)
 }
 
 // textsBelow is every file at or below path, named from it, and its text.
@@ -312,7 +312,7 @@ func setAt(h memory.Home, g reclaim.Guard, texts []string) reclaim.Candidate fai
 			return memory.Broken{Reason: t}
 		})
 	}
-	with context { fs.Pages: h.Disk, clones.Clones: clones.NewExtents(h.Disk) } {
+	with context { fs.Pages: h.Disk, clones.Clones: clones.NewExtents(h.Disk, h.Disk) } {
 		let m = reclaim.MeasureFor(g, reclaim.ToTrash, reclaim.UserData, paths, false) catch {
 		case fs.NotFound, fs.Denied, fs.Failed:
 			return memory.Broken{Reason: "measure"}
@@ -468,7 +468,7 @@ law OnlyTheSurveyedMove(text string, kind uint8) {
 			return false
 		}, reclaim.EmptyConfig(), []reclaim.Path{kept})
 	}
-	let o = NewRemover(h.Disk, clones.NewExtents(h.Disk), held, moves.Memory{Disk: h.Disk}, guard, lawBin).Remove(c)
+	let o = NewRemover(h.Disk, clones.NewExtents(h.Disk, h.Disk), held, moves.Memory{Disk: h.Disk}, guard, lawBin).Remove(c)
 	let stayed = match o {
 	case reclaim.Stale:
 		int(kind)%3 < 2

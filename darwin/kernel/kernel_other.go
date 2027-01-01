@@ -5,7 +5,17 @@ package kernel
 
 //ergo:host
 //ergo:wait none
+func Here() bool { return false }
+
+//ergo:host
+//ergo:wait none
 func Owned(path string) string { return "78 " }
+
+//ergo:host
+//ergo:wait none
+func Folder(path string, watch []string, prefixes []string) string {
+	return "\x4e\x00\x00\x00\x00\x00\x00\x00"
+}
 
 //ergo:host
 //ergo:wait none

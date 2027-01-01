@@ -9,15 +9,12 @@ import strings
 // (a tree that holds one is never a candidate).
 type Measured { Size Size, Unreadable int, Refusal option.Option[Refusal] }
 
-// pageLimit is how many children of one folder a walk holds at once.
-let pageLimit = 1024
-
 // Measure sums the tree at root with clones.Tally: on its own file
 // system, without following links, allocated bytes (a hard-linked file
 // once), files, and with exclusive the bytes no other file shares (any
-// file it cannot measure makes the figure Blocks). The tally holds a page
-// of children and the folders still to read, never an entry per file, so
-// a folder of millions of files costs one page. It stops at the first
+// file it cannot measure makes the figure Blocks). The tally holds
+// the sums of a folder and the folders still to read, never an entry per
+// file. It stops at the first
 // name the guard protects; in a Regenerable cache (cache), at a secret
 // name only when it is a file (StopNames).
 func Measure(g Guard, root Path, exclusive bool, cache bool) Measured fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | clones.Clones {
@@ -28,7 +25,7 @@ func Measure(g Guard, root Path, exclusive bool, cache bool) Measured fails fs.N
 // files in several of them counts once when none lies outside them all.
 func MeasureAll(g Guard, roots []Path, exclusive bool, cache bool) Measured fails fs.NotFound | fs.Denied | fs.Failed needs fs.Pages | clones.Clones {
 	let (stop, files) = StopNames(g, cache)
-	try measured(roots, clones.Options{Exclusive: exclusive, Stop: stop, StopPrefixes: []string{".env."}, StopFiles: files, PageLimit: pageLimit})
+	try measured(roots, clones.Options{Exclusive: exclusive, Stop: stop, StopPrefixes: []string{".env."}, StopFiles: files})
 }
 
 // MeasureNamed is MeasureAll of trees the tool only names and never

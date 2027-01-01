@@ -14,7 +14,10 @@ import os/host
 import slices
 import strings
 
+// Here is whether this is a Mac, known as the program is built.
+extern go github.com/cevr/reclaim/darwin/kernel.Here func Here() bool needs go.Foreign
 extern go github.com/cevr/reclaim/darwin/kernel.Owned func rawOwned(path string) string needs go.Foreign
+extern go github.com/cevr/reclaim/darwin/kernel.Folder func rawFolder(path string, watch []string, prefixes []string) string needs go.Foreign
 extern go github.com/cevr/reclaim/darwin/kernel.RealName func rawRealName(path string) string needs go.Foreign
 extern go github.com/cevr/reclaim/darwin/kernel.Table func rawTable() string needs go.Foreign
 extern go github.com/cevr/reclaim/darwin/kernel.Task func rawTask(pid int) string needs go.Foreign
@@ -33,6 +36,57 @@ func NewFiles() Files { Files{made: true} }
 // APFS) leaves the file Unmeasured.
 func ReadOwned(_ Files, path string) clones.Owned fails fs.NotFound | fs.Denied | fs.Failed needs go.Foreign {
 	OwnedOf(try recordOf(path, rawOwned(path)))
+}
+
+// ReadFolder asks the kernel for the folder once (getattrlistbulk): a file costs
+// a record of its answer and no call of its own, so Own is always asked for.
+func ReadFolder(_ Files, path string, ask clones.Ask) clones.Folder fails fs.NotFound | fs.Denied | fs.Failed needs go.Foreign {
+	let answer = rawFolder(path, ask.Watch, ask.Prefixes)
+	let _ = try recordOf(path, "\(i64(answer, 0)) ")
+	FolderOf(answer)
+}
+
+// FolderOf decodes kernel.Folder's answer: ten i64 of the folder and its plain
+// files, eleven of each child by itself, then the names of those that have one.
+func FolderOf(answer string) clones.Folder {
+	let (named, ties) = (i64(answer, 64), i64(answer, 72))
+	let mut word = 80 + 88*(named+ties)
+	let mut kids = []clones.Kid{}
+	for i in 0..named {
+		let name = text(answer, word, answer.Len()-word)
+		kids = kids.Append(kidOf(name, answer, 80+88*i))
+		word = word + name.Len() + 1
+	}
+	let mut tied = []clones.Kid{}
+	for i in named..named+ties {
+		tied = tied.Append(kidOf("", answer, 80+88*i))
+	}
+	clones.Folder{Kids: kids, Tied: tied, Files: i64(answer, 8), Allocated: i64(answer, 16), Own: i64(answer, 24), Device: u64(answer, 32), Measured: i64(answer, 40) == 1, Newest: i64(answer, 48), NewestFile: i64(answer, 56)}
+}
+
+func kidOf(name string, answer string, at int) clones.Kid {
+	clones.Kid{
+		Name:      name,
+		Kind:      kindOf(i64(answer, at)),
+		Allocated: i64(answer, at+8),
+		Changed:   i64(answer, at+16),
+		Links:     i64(answer, at+24),
+		ID:        fs.NewFileID(u64(answer, at+32), u64(answer, at+40)),
+		Owned:     clones.Owned{Allocated: i64(answer, at+48), Shared: i64(answer, at+56), Method: if i64(answer, at+64) == 1 { fs.Extents } else { fs.Unmeasured }, Family: u64(answer, at+72), Refs: i64(answer, at+80)},
+	}
+}
+
+func kindOf(code int) fs.EntryKind {
+	match code {
+	case 0:
+		fs.FileEntry
+	case 1:
+		fs.DirEntry
+	case 2:
+		fs.SymlinkEntry
+	case _:
+		fs.OtherEntry
+	}
 }
 
 // RealName is the name the kernel has for what path leads to: links
@@ -133,20 +187,20 @@ let entryBytes = 648
 
 // EntriesOf decodes kern.proc.all, by ascending pid, without the kernel's own pid 0.
 func EntriesOf(table string) []Entry {
-	let mut out = []Entry{}
-	let mut at = (table.Len() / entryBytes) - 1
-	for at >= 0 {
-		let p = at * entryBytes
-		let pid = u32(table, p+40)
-		if pid > 0 {
-			out = out.Append(Entry{PID: pid, PPID: u32(table, p+560), Real: u32(table, p+392), Effective: u32(table, p+420), State: stateOf(int(table[p+36])), Comm: text(table, p+243, 17), StartTicks: int64(i64(table, p)*100 + u32(table, p+8)/10000)})
+	let pidAt = func(row int) int { u32(table, row*entryBytes+40) }
+	let mut rows = []int{}
+	for row in 0..table.Len()/entryBytes {
+		if pidAt(row) > 0 {
+			rows = rows.Append(row)
 		}
-		at = at - 1
 	}
-	sorted(out)
+	let mut out = []Entry{}
+	for row in slices.SortFunc(rows, func(a int, b int) int { pidAt(a) - pidAt(b) }) {
+		let p = row * entryBytes
+		out = out.Append(Entry{PID: pidAt(row), PPID: u32(table, p+560), Real: u32(table, p+392), Effective: u32(table, p+420), State: stateOf(int(table[p+36])), Comm: text(table, p+243, 17), StartTicks: int64(i64(table, p)*100 + u32(table, p+8)/10000)})
+	}
+	out
 }
-
-func sorted(all []Entry) []Entry { slices.SortFunc(all, func(a Entry, b Entry) int { a.PID - b.PID }) }
 
 func stateOf(code int) string {
 	match code {
@@ -247,6 +301,35 @@ law OwnedDecodes(blocks int, shared int, spare int, refs int) {
 	let full = OwnedOf(head + le(0x1108, 4) + tail)
 	let bare = OwnedOf(head + le(0, 4) + tail)
 	full == clones.Owned{Allocated: used + extra, Shared: s, Method: fs.Extents, Family: uint64(99), Refs: r} && bare.Method == fs.Unmeasured && bare.Allocated == used+extra
+}
+
+// FolderDecodes: each number of a folder, of its named children and of its
+// files that share blocks comes from its own place, and each name is its
+// child's, whatever bytes it has.
+law FolderDecodes(from uint32, bit bool, text string) {
+	let end = le(0, 1)
+	let name = strings.ReplaceAll(text, end, "") + "é"
+	let yes = if bit { 1 } else { 0 }
+	let n = func(i int) int { int(from) + i*1000003 }
+	let mut answer = le(0, 8) + le(n(0), 8) + le(n(1), 8) + le(n(2), 8) + le(n(3), 8) + le(yes, 8) + le(n(4), 8) + le(n(5), 8) + le(2, 8) + le(1, 8)
+	for child in 1..4 {
+		for i in 0..11 {
+			answer = answer + le(match i {
+			case 0:
+				child
+			case 8:
+				yes
+			case _:
+				n(20*child + i)
+			}, 8)
+		}
+	}
+	let f = FolderOf(answer + name + end + "b" + end)
+	let same = func(k clones.Kid, called string, child int) bool {
+		let at = 20 * child
+		k.Name == called && k.Kind == kindOf(child) && k.Allocated == n(at+1) && k.Changed == n(at+2) && k.Links == n(at+3) && k.ID == fs.NewFileID(uint64(n(at+4)), uint64(n(at+5))) && k.Owned == clones.Owned{Allocated: n(at + 6), Shared: n(at + 7), Method: if bit { fs.Extents } else { fs.Unmeasured }, Family: uint64(n(at + 9)), Refs: n(at + 10)}
+	}
+	f.Kids.Len() == 2 && f.Tied.Len() == 1 && same(f.Kids[0], name, 1) && same(f.Kids[1], "b", 2) && same(f.Tied[0], "", 3) && f.Files == n(0) && f.Allocated == n(1) && f.Own == n(2) && f.Device == uint64(n(3)) && f.Measured == bit && f.Newest == n(4) && f.NewestFile == n(5)
 }
 
 func abs(n int) int { if n < 0 { -n } else { n } }

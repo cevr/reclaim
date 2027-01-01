@@ -497,10 +497,19 @@ func spell(v node, out mut pile) {
 		}
 		out.items = out.items.Append("]")
 	case object as o:
-		let numbered = slices.SortFunc(slices.Filter(o.Members, func(m member) bool { index(m.Key) >= 0 }), func(a member, b member) int { index(a.Key) - index(b.Key) })
-		let named = slices.Filter(o.Members, func(m member) bool { index(m.Key) < 0 })
+		let mut numbered = []int{}
+		let mut named = []int{}
+		for at, m in o.Members {
+			if index(m.Key) >= 0 {
+				numbered = numbered.Append(at)
+			} else {
+				named = named.Append(at)
+			}
+		}
+		numbered = slices.SortFunc(numbered, func(a int, b int) int { index(o.Members[a].Key) - index(o.Members[b].Key) })
 		out.items = out.items.Append("{")
-		for i, m in numbered.Concat(named) {
+		for i, at in numbered.Concat(named) {
+			let m = o.Members[at]
 			out.items = out.items.Append((if i > 0 { "," } else { "" }) + m.Key + ":")
 			spell(m.Value, out)
 		}

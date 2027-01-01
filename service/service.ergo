@@ -52,7 +52,7 @@ func New(setup reclaim.Setup, p Providers) Service {
 
 // Survey surveys the host and saves the plan.
 func Survey(s Service, ask reclaim.SurveyAsk) reclaim.Report fails reclaim.PlanFailed {
-	with context { fs.Pages: s.pages, clones.Clones: s.owns, holds.Holds: s.held, tools.Tools: s.tools, host.System: s.system, host.Volumes: s.volumes, reclaim.Links: s.links, reclaim.Plans: s.plans } {
+	with context { fs.Pages: s.pages, clones.Clones: reclaim.Once(s.setup, s.owns), holds.Holds: s.held, tools.Tools: s.tools, host.System: s.system, host.Volumes: s.volumes, reclaim.Links: s.links, reclaim.Plans: s.plans } {
 		try reclaim.SurveyPlan(s.setup, ask, int(s.clock.Now().UnixSeconds()))
 	}
 }
@@ -67,7 +67,7 @@ func TendSurvey(s Service, grants []reclaim.Grant) (reclaim.Report, []string, Se
 		names = names.Append(g.Rule)
 	}
 	let plan = reclaim.Plan{..reclaim.PlanOf(s.setup, reclaim.Usual(), now), Only: option.Some[[]string]{Value: names}}
-	with context { fs.Pages: s.pages, clones.Clones: s.owns, holds.Holds: s.held, tools.Tools: s.tools, host.System: s.system, host.Volumes: s.volumes, reclaim.Links: s.links } {
+	with context { fs.Pages: s.pages, clones.Clones: reclaim.Once(s.setup, s.owns), holds.Holds: s.held, tools.Tools: s.tools, host.System: s.system, host.Volumes: s.volumes, reclaim.Links: s.links } {
 		let found = reclaim.Survey(plan)
 		let report = reclaim.ReportOf(found)
 		let saved = reclaim.Saved{Report: report, Config: s.setup.ConfigDigest, MadeUnix: now}

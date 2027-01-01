@@ -8,6 +8,7 @@ import option
 import os/host
 import slices
 import strings
+import tasks
 
 // What local builds leave, on either system: a Mac's Go build cache by age,
 // Ergo's own caches of its toolchain, the temp folders of builds, and the git
@@ -193,13 +194,19 @@ func buildTemp(plan Plan, all mut pile[found]) needs fs.Pages {
 
 // ── Finished clones ──
 
+// atOnce is what of answers for each of 0..n, in that order, asked for most at a time.
+func atOnce[R](n int, most int, of own func(i int) string needs R) []string needs R { tasks.Transform(upTo(n), if most < 1 { 1 } else { most }, of) }
+
+// clonesAtOnce is how many clones git is asked of at the same time.
+let clonesAtOnce = 4
+
 // scratchOf is what the scratch folder of the clone NAME is called, beside it.
 let scratchOf = "scratch-"
 
 // finishedClones lists, of each folder a clones line names, the git clones that
 // hold nothing their remote has not and that nobody wrote to for the line's
 // days, each with its scratch folder.
-func finishedClones(plan Plan, all mut pile[found], out mut Surveyed) needs fs.Pages | Links | tools.Tools {
+func finishedClones(plan Plan, all mut pile[found], out mut Surveyed) needs fs.Pages | clones.Clones | Links | tools.Tools {
 	for d in plan.Clones {
 		let dir = match resolveRoot(d.Path, out) {
 		case option.Some[Path] as at:
@@ -209,6 +216,8 @@ func finishedClones(plan Plan, all mut pile[found], out mut Surveyed) needs fs.P
 		}
 		let names = folders(dir)
 		let cutoff = plan.Now - d.Days*daySeconds
+		let mut asked = []string{}
+		let mut whole = [][]Path{}
 		for name in names {
 			let p = under(dir, name)
 			if strings.HasPrefix(name, scratchOf) || !slices.Contains(folders(p), ".git") || Protects(plan.Guard, Path{text: p}) != option.None {
@@ -218,21 +227,24 @@ func finishedClones(plan Plan, all mut pile[found], out mut Surveyed) needs fs.P
 			if slices.Contains(names, scratchOf+name) {
 				paths = paths.Append(Path{text: under(dir, scratchOf+name)})
 			}
-			if Unfinished(plan.Guard, paths, cutoff) != "" {
-				continue
+			asked = asked.Append(name)
+			whole = whole.Append(paths)
+		}
+		for i, why in atOnce(asked.Len(), clonesAtOnce, func(i int) string { Unfinished(plan.Guard, whole[i], cutoff) }) {
+			if why == "" {
+				let name = asked[i]
+				all.items = all.items.Append(found{..item(MacCache{Rule: "row-clone", Category: "worktrees", What: "Git clone \(name), all of it on its remote, untouched \(d.Days)+ days", Roots: []string{}, Tier: Costly, How: Finished{Cutoff: cutoff}, Running: NotAsked, Comes: "clone it again; what git ignores in it, and its scratch folder, do not"}, whole[i]), idle: d.Days, min: 0})
 			}
-			all.items = all.items.Append(found{..item(MacCache{Rule: "row-clone", Category: "worktrees", What: "Git clone \(name), all of it on its remote, untouched \(d.Days)+ days", Roots: []string{}, Tier: Costly, How: Finished{Cutoff: cutoff}, Running: NotAsked, Comes: "clone it again; what git ignores in it, and its scratch folder, do not"}, paths), idle: d.Days, min: 0})
 		}
 	}
 }
 
 // rowQuestions are what git is asked of a clone, and rowRefusals what an answer
-// to each of the first three says it holds; the last lists what git ignores.
+// to each says it holds; the first names what git ignores too, file by file.
 let rowQuestions = [][]string{
-	[]string{"status", "--porcelain", "--untracked-files=normal"},
+	[]string{"status", "--porcelain", "-z", "--untracked-files=all", "--ignored=traditional"},
 	[]string{"log", "--max-count=1", "--format=%H", "HEAD", "--branches", "--not", "--remotes"},
 	[]string{"for-each-ref", "--count=1", "refs/stash"},
-	[]string{"ls-files", "-z", "--others", "--ignored", "--exclude-standard"},
 }
 let rowRefusals = []string{"a change that is not committed", "a commit no remote branch has", "a stash"}
 
@@ -240,7 +252,7 @@ let rowRefusals = []string{"a change that is not committed", "a commit no remote
 // not to be removed, or nothing: it was written to since cutoff, has a change
 // git does not have, a commit no remote branch has, a stash, a worktree of
 // another folder, or a file with a protected name that git ignores.
-func Unfinished(g Guard, paths []Path, cutoff int) string needs fs.Pages | tools.Tools {
+func Unfinished(g Guard, paths []Path, cutoff int) string needs fs.Pages | clones.Clones | tools.Tools {
 	if paths.Len() == 0 {
 		return "it names no clone"
 	}
@@ -263,8 +275,14 @@ func Unfinished(g Guard, paths []Path, cutoff int) string needs fs.Pages | tools
 			if a.Value.Status != 0 {
 				return "git cannot read it"
 			}
-			if i == rowRefusals.Len() {
-				ignored = strings.Split(a.Value.Out, "\x00")
+			if i == 0 {
+				for entry in strings.Split(a.Value.Out, "\x00") {
+					if strings.HasPrefix(entry, "!! ") {
+						ignored = ignored.Append(strings.TrimPrefix(entry, "!! "))
+					} else if entry != "" {
+						return "it has \(rowRefusals[0])"
+					}
+				}
 			} else if strings.TrimSpace(a.Value.Out) != "" {
 				return "it has \(rowRefusals[i])"
 			}
@@ -385,7 +403,7 @@ law AHomeInACheckoutIsStillAHome(mac bool, above bool, inside bool, text string)
 func RowAnswers(p string, odd int) Map[string, tools.Answer] {
 	let mut out = Map[string, tools.Answer]{}
 	for i, args in rowQuestions {
-		out[tools.LineOf(gitAt(p).Concat(args))] = tools.Answer{Out: if i == odd { if i == 3 { ".env.local\x00" } else { "x\n" } } else if i == 3 { "node_modules/a/b.js\x00" } else { "" }, Status: if odd == 10+i { 128 } else { 0 }}
+		out[tools.LineOf(gitAt(p).Concat(args))] = tools.Answer{Out: if i == odd { "?? x\x00" } else if i > 0 { "" } else if odd == 3 { "!! .env.local\x00" } else { "!! node_modules/a/b.js\x00" }, Status: if odd == 10+i || (odd == 13 && i == 0) { 128 } else { 0 }}
 	}
 	out
 }

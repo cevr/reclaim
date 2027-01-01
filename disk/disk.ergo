@@ -192,25 +192,25 @@ func trimmed(r Remover, root string, cutoff int) reclaim.Outcome {
 	let mut failed = 0
 	for name in reclaim.GoEntryDirs() {
 		let dir = root + "/" + name
-		let children = r.pages.ReadDirEntries(dir) catch {
+		let here = r.owns.ReadFolder(dir, clones.Each(true)) catch {
 		case fs.NotFound, fs.Denied, fs.Failed:
 			continue
 		}
-		for ch in children {
-			if !reclaim.GoEntry(ch.Name) || int(ch.Entry.ModTime.UnixSeconds()) >= cutoff {
-				continue
-			}
-			match ch.Entry.Kind {
-			case fs.FileEntry:
-			case fs.DirEntry, fs.SymlinkEntry, fs.OtherEntry:
+		for ch in here.Kids {
+			if !reclaim.GoEntry(ch.Name) || ch.Kind != fs.FileEntry || ch.Changed >= cutoff {
 				continue
 			}
 			let p = dir + "/" + ch.Name
-			let mine = r.owns.ReadOwned(p) catch {
-			case fs.NotFound:
-				continue
-			case fs.Denied, fs.Failed:
-				clones.Owned{Allocated: ch.Entry.AllocatedBytes, Shared: 0, Method: fs.Unmeasured, Family: uint64(0), Refs: 1}
+			// What one shares may be its own by now: the other may have gone before it.
+			let mine = if ch.Owned.Shared == 0 {
+				ch.Owned
+			} else {
+				r.owns.ReadOwned(p) catch {
+				case fs.NotFound:
+					continue
+				case fs.Denied, fs.Failed:
+					clones.Owned{..ch.Owned, Method: fs.Unmeasured}
+				}
 			}
 			r.writes.Remove(p) catch {
 			case fs.NotFound:
@@ -223,9 +223,9 @@ func trimmed(r Remover, root string, cutoff int) reclaim.Outcome {
 			case fs.Extents:
 				mine.Allocated - mine.Shared
 			case fs.Unmeasured:
-				ch.Entry.AllocatedBytes
+				ch.Allocated
 			})
-			allocated = allocated + ch.Entry.AllocatedBytes
+			allocated = allocated + ch.Allocated
 			files = files + 1
 		}
 	}
@@ -457,7 +457,7 @@ func receiptOf(n int, text string, noise string) (reclaim.Report, reclaim.Applie
 	let store = planfile.NewStore(h.Disk, h.Disk, "/state/plans")
 	let report = try surveyAndSave(h, setup, store)
 	let plan = reclaim.PlanOf(setup, reclaim.Usual(), 1060)
-	let real = NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk), h.Held, h.Disk, plan.Guard)
+	let real = NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk, h.Disk), h.Held, h.Disk, plan.Guard)
 	let ask = reclaim.ApplyAsk{Plan: report.Plan, Yes: false, Force: true, StopProcesses: false, DryRun: false, Items: []string{}}
 	let applied = if noise == "" {
 		applyBy(h, setup, store, ask, real) catch {
@@ -525,13 +525,13 @@ law SetRemovedOnlyUnchanged(turn int, text string) {
 		let at = roots[(if turn < 0 { -(turn % 2) } else { turn % 2 })]
 		let paths = pathsAt(roots)
 		let guard = reclaim.MacGuard(pathsAt([]string{"/Users/u"})[0], reclaim.EmptyConfig(), []reclaim.Path{})
-		let c = with context { fs.Pages: h.Disk, clones.Clones: clones.NewExtents(h.Disk) } { setOf(guard, paths) }
+		let c = with context { fs.Pages: h.Disk, clones.Clones: clones.NewExtents(h.Disk, h.Disk) } { setOf(guard, paths) }
 		let held = if change == "held" { holds.Fixed{All: []holds.Hold{holds.Hold{PID: 7, Comm: "vim", Path: at + "/x", Cwd: false}}, Unread: false} } else { holds.Fixed{All: []holds.Hold{}, Unread: change == "unread"} }
 		changeIn(h.Disk, at, change) catch {
 		case memory.Broken:
 			return false
 		}
-		let o = NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk), held, h.Disk, guard).Remove(c)
+		let o = NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk, h.Disk), held, h.Disk, guard).Remove(c)
 		let mut left = 0
 		for r in roots {
 			let _ = h.Disk.ReadEntry(r) catch {
@@ -621,7 +621,7 @@ law GoTrimKeepsRecent(text string) {
 	case memory.Broken:
 		return false
 	}
-	let applied = applyAt(h, setup, store, reclaim.ApplyAsk{Plan: report.Plan, Yes: true, Force: false, StopProcesses: false, DryRun: false, Items: []string{id}}, NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk), h.Held, h.Disk, plan.Guard), now+60) catch {
+	let applied = applyAt(h, setup, store, reclaim.ApplyAsk{Plan: report.Plan, Yes: true, Force: false, StopProcesses: false, DryRun: false, Items: []string{id}}, NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk, h.Disk), h.Held, h.Disk, plan.Guard), now+60) catch {
 	case reclaim.NoPlan, reclaim.StalePlan, reclaim.BadPlan, reclaim.NeedsConsent, reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
 		return false
 	}
@@ -693,13 +693,13 @@ func surveyAndSave(h memory.Home, setup reclaim.Setup, store planfile.Store) rec
 }
 
 func surveyAndSaveAt(h memory.Home, setup reclaim.Setup, store planfile.Store, now int) reclaim.Report fails reclaim.PlanFailed {
-	with context { fs.Pages: h.Disk, clones.Clones: clones.NewExtents(h.Disk), holds.Holds: h.Held, tools.Tools: h.Tools, host.System: h.Table, host.Volumes: h.Table, reclaim.Links: reclaim.LinksOf(h), reclaim.Plans: store } {
+	with context { fs.Pages: h.Disk, clones.Clones: clones.NewExtents(h.Disk, h.Disk), holds.Holds: h.Held, tools.Tools: h.Tools, host.System: h.Table, host.Volumes: h.Table, reclaim.Links: reclaim.LinksOf(h), reclaim.Plans: store } {
 		try reclaim.SurveyPlan(setup, reclaim.SurveyAsk{..reclaim.Usual(), Processes: reclaim.Count{N: 5}}, now)
 	}
 }
 
 func applyWith(h memory.Home, setup reclaim.Setup, store planfile.Store, ask reclaim.ApplyAsk) reclaim.Applied fails reclaim.NoPlan | reclaim.StalePlan | reclaim.BadPlan | reclaim.NeedsConsent | reclaim.Unknown | reclaim.NotRemovable | reclaim.Refused {
-	try applyBy(h, setup, store, ask, NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk), h.Held, h.Disk, reclaim.PlanOf(setup, reclaim.Usual(), 1060).Guard))
+	try applyBy(h, setup, store, ask, NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk, h.Disk), h.Held, h.Disk, reclaim.PlanOf(setup, reclaim.Usual(), 1060).Guard))
 }
 
 func applyBy(h memory.Home, setup reclaim.Setup, store planfile.Store, ask reclaim.ApplyAsk, remover reclaim.Remover) reclaim.Applied fails reclaim.NoPlan | reclaim.StalePlan | reclaim.BadPlan | reclaim.NeedsConsent | reclaim.Unknown | reclaim.NotRemovable | reclaim.Refused {
@@ -751,7 +751,7 @@ law AProcessTakesItsOwnConsent(count uint8, force bool, text string) {
 	}
 	let store = planfile.NewStore(h.Disk, h.Disk, "/state/plans")
 	let listed = func(setup reclaim.Setup, p reclaim.HowMany) (string, []string) {
-		let report = with context { fs.Pages: h.Disk, clones.Clones: clones.NewExtents(h.Disk), holds.Holds: h.Held, tools.Tools: h.Tools, host.System: h.Table, host.Volumes: h.Table, reclaim.Links: reclaim.LinksOf(h), reclaim.Plans: store } {
+		let report = with context { fs.Pages: h.Disk, clones.Clones: clones.NewExtents(h.Disk, h.Disk), holds.Holds: h.Held, tools.Tools: h.Tools, host.System: h.Table, host.Volumes: h.Table, reclaim.Links: reclaim.LinksOf(h), reclaim.Plans: store } {
 			reclaim.SurveyPlan(setup, reclaim.SurveyAsk{..reclaim.Usual(), Processes: p}, 1000) catch {
 			case reclaim.PlanFailed:
 				return ("", []string{"refused"})
@@ -853,7 +853,7 @@ func applyOne(h memory.Home, plan reclaim.Plan, s reclaim.Surveyed, c reclaim.Ca
 	case reclaim.Unknown, reclaim.NotRemovable, reclaim.Refused:
 		return reclaim.Broke{Reason: "not approved"}
 	}
-	let receipt = with context { reclaim.Remover: NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk), h.Held, h.Disk, plan.Guard), reclaim.Stopper: noStop, reclaim.Gauge: memGauge{disk: h.Disk} } {
+	let receipt = with context { reclaim.Remover: NewRemover(h.Disk, h.Disk, clones.NewExtents(h.Disk, h.Disk), h.Held, h.Disk, plan.Guard), reclaim.Stopper: noStop, reclaim.Gauge: memGauge{disk: h.Disk} } {
 		reclaim.Apply(a, plan.Guard, true)
 	}
 	if receipt.Results.Len() != 1 {
